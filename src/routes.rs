@@ -1,6 +1,6 @@
 //! Read-only Axum router: GET/HEAD only, SSR pages, JSON API and SSE streams.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -41,7 +41,8 @@ use crate::rbac::{Permission, PluginActionClaim, Role, Scope, TargetScope};
 use crate::rollback::PreviewRequest;
 use crate::state::{AppState, MAX_SSE_CONNECTIONS};
 use crate::store::{
-    LogRecord, MAX_STEP_UP_TTL_SECS, SESSION_ABSOLUTE_TTL_SECS, now_ms, step_up_fingerprint,
+    LogRecord, MAX_STEP_UP_TTL_SECS, SESSION_ABSOLUTE_TTL_SECS, make_uuidv7, now_ms,
+    step_up_fingerprint,
 };
 use crate::wire::{self, ActionRequest, PanelDescriptor};
 
@@ -90,6 +91,10 @@ pub const ROUTE_TABLE: &[(&str, &str)] = &[
     ("GET", "/api/v1/servers/{server_id}/mods"),
     ("GET", "/api/v1/servers/{server_id}/datapacks"),
     ("GET", "/api/v1/servers/{server_id}/resource-packs"),
+    ("GET", "/api/v1/servers/{server_id}/config/properties"),
+    ("GET", "/api/v1/servers/{server_id}/backups"),
+    ("GET", "/api/v1/servers/{server_id}/files"),
+    ("GET", "/api/v1/servers/{server_id}/files/read"),
     ("GET", "/api/v1/stream"),
     ("GET", "/manifest.webmanifest"),
     ("GET", "/sw.js"),
@@ -188,6 +193,34 @@ pub fn app(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/files", get(api_files_list))
         .route("/api/v1/files/read", get(api_files_read))
+        .route(
+            "/api/v1/servers/{server_id}/files",
+            get(api_server_files_list).post(api_server_files_write),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/files/read",
+            get(api_server_files_read),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/files/write",
+            post(api_server_files_write),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/config/properties",
+            get(api_properties_view).post(api_properties_apply),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/config/properties/preview",
+            post(api_properties_preview),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/backups",
+            get(api_backups_view).post(api_backups_create),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/backups/{backup_id}/preview",
+            post(api_backup_preview),
+        )
         .route(
             "/api/v1/panels/{panel_id}/actions/{action_id}",
             post(action_handler).layer(DefaultBodyLimit::max(96 * 1024 * 1024)),
@@ -367,6 +400,16 @@ fn is_f3_resourcepacks_mutation_path(path: &str) -> bool {
             || path.ends_with("/resource-packs/properties/preview"))
 }
 
+fn is_h3_mutation_path(path: &str) -> bool {
+    path.starts_with("/api/v1/servers/")
+        && (path.ends_with("/files")
+            || path.ends_with("/files/write")
+            || path.ends_with("/config/properties")
+            || path.ends_with("/config/properties/preview")
+            || path.ends_with("/backups")
+            || (path.contains("/backups/") && path.ends_with("/preview")))
+}
+
 fn is_h2_auth_mutation_path(path: &str) -> bool {
     matches!(
         path,
@@ -385,6 +428,7 @@ async fn method_guard(request: Request, next: Next) -> Response {
             || is_e1f_mods_mutation_path(&path)
             || is_f2_datapacks_mutation_path(&path)
             || is_f3_resourcepacks_mutation_path(&path)
+            || is_h3_mutation_path(&path)
             || is_h2_auth_mutation_path(&path))
     {
         return next.run(request).await;
@@ -1678,6 +1722,562 @@ async fn api_files_read(
     }
 }
 
+async fn api_server_files_list(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    Query(q): Query<FileQuery>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) =
+        require_server_permission(&state, &principal, Permission::PanelFilesRead, &server_id)
+    {
+        return res;
+    }
+    let root = state.server_data_root().join(&server_id);
+    let _ = std::fs::create_dir_all(&root);
+    let jail = match FileJail::open(&root) {
+        Ok(j) => j,
+        Err(e) => {
+            return api_error(
+                StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                e.code(),
+                &e.message(),
+            );
+        }
+    };
+    match jail.list(q.path.as_deref().unwrap_or("")) {
+        Ok(listing) => (
+            StatusCode::OK,
+            Json(json!({
+                "schema_version": 1,
+                "server_id": server_id,
+                "listing": listing,
+            })),
+        )
+            .into_response(),
+        Err(e) => api_error(
+            StatusCode::from_u16(e.status()).unwrap_or(StatusCode::BAD_REQUEST),
+            e.code(),
+            &e.message(),
+        ),
+    }
+}
+
+async fn api_server_files_read(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    Query(q): Query<FileQuery>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) =
+        require_server_permission(&state, &principal, Permission::PanelFilesRead, &server_id)
+    {
+        return res;
+    }
+    let root = state.server_data_root().join(&server_id);
+    let _ = std::fs::create_dir_all(&root);
+    let jail = match FileJail::open(&root) {
+        Ok(j) => j,
+        Err(e) => {
+            return api_error(
+                StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                e.code(),
+                &e.message(),
+            );
+        }
+    };
+    let Some(path) = q.path.filter(|p| !p.trim().is_empty()) else {
+        return (
+            StatusCode::OK,
+            Json(json!({ "schema_version": 1, "server_id": server_id, "file": null })),
+        )
+            .into_response();
+    };
+    match jail.read_text(&path) {
+        Ok(file) => (
+            StatusCode::OK,
+            Json(json!({ "schema_version": 1, "server_id": server_id, "file": file })),
+        )
+            .into_response(),
+        Err(e) => api_error(
+            StatusCode::from_u16(e.status()).unwrap_or(StatusCode::BAD_REQUEST),
+            e.code(),
+            &e.message(),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerFileWriteBody {
+    path: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    content_b64: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default)]
+    step_up_token: Option<String>,
+}
+
+async fn api_server_files_write(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    body: Result<Json<ServerFileWriteBody>, JsonRejection>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    let Ok(Json(body)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed file write request body",
+        );
+    };
+    let content_b64 = match (body.content_b64, body.content) {
+        (Some(b64), _) => b64,
+        (None, Some(text)) => crate::mods::encode_base64(text.as_bytes()),
+        (None, None) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                "file content is required",
+            );
+        }
+    };
+    let now = now_ms();
+    let revision = body
+        .expected_revision
+        .unwrap_or_else(|| state.revision_for(&format!("files:{server_id}:{}", body.path)));
+    let request = ActionRequest {
+        schema_version: 1,
+        panel_id: "files.panel".into(),
+        action_id: "write".into(),
+        kind: wire::ActionKind::FileWrite,
+        target: wire::ActionTarget::File {
+            server_id: server_id.clone(),
+            path: body.path.clone(),
+        },
+        expected_revision: revision,
+        idempotency_key: body
+            .idempotency_key
+            .filter(|k| !k.trim().is_empty())
+            .unwrap_or_else(|| make_uuidv7(now)),
+        reason: body.reason,
+        step_up_token: body.step_up_token,
+        input: wire::ActionInput::FileWrite {
+            path: body.path,
+            content_b64,
+        },
+    };
+    finish_action_response(&state, &principal, &request)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PropertiesBody {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(
+        default,
+        alias = "changes",
+        alias = "properties",
+        alias = "patch",
+        alias = "edits"
+    )]
+    updates: BTreeMap<String, Option<String>>,
+    base_sha256: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default)]
+    step_up_token: Option<String>,
+}
+
+async fn api_properties_view(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) =
+        require_server_permission(&state, &principal, Permission::PanelConfigRead, &server_id)
+    {
+        return res;
+    }
+    match state.server_properties_view(&server_id) {
+        Ok(view) => (
+            StatusCode::OK,
+            Json(json!({ "schema_version": 1, "view": view })),
+        )
+            .into_response(),
+        Err(err) => api_error(
+            StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_REQUEST),
+            err.code.as_str(),
+            &err.message,
+        ),
+    }
+}
+
+async fn api_properties_preview(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    body: Result<Json<PropertiesBody>, JsonRejection>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) =
+        require_server_permission(&state, &principal, Permission::PanelConfigRead, &server_id)
+    {
+        return res;
+    }
+    let Ok(Json(body)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed server.properties preview request body",
+        );
+    };
+    match state.preview_server_properties(
+        &server_id,
+        body.content.as_deref(),
+        &body.updates,
+        &body.base_sha256,
+    ) {
+        Ok(preview) => (
+            StatusCode::OK,
+            Json(json!({ "schema_version": 1, "preview": preview })),
+        )
+            .into_response(),
+        Err(err) => api_error(
+            StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_REQUEST),
+            err.code.as_str(),
+            &err.message,
+        ),
+    }
+}
+
+async fn api_properties_apply(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    body: Result<Json<PropertiesBody>, JsonRejection>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    let Ok(Json(body)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed server.properties apply request body",
+        );
+    };
+    let now = now_ms();
+    let revision = body
+        .expected_revision
+        .unwrap_or_else(|| state.revision_for(&format!("config:{server_id}:server.properties")));
+    let request = ActionRequest {
+        schema_version: 1,
+        panel_id: "config.panel".into(),
+        action_id: "properties".into(),
+        kind: wire::ActionKind::ServerPropertiesApply,
+        target: wire::ActionTarget::Server {
+            server_id: server_id.clone(),
+        },
+        expected_revision: revision,
+        idempotency_key: body
+            .idempotency_key
+            .filter(|k| !k.trim().is_empty())
+            .unwrap_or_else(|| make_uuidv7(now)),
+        reason: body.reason,
+        step_up_token: body.step_up_token,
+        input: wire::ActionInput::ServerPropertiesApply {
+            server_id,
+            content: body.content,
+            updates: body.updates,
+            base_sha256: Some(body.base_sha256),
+        },
+    };
+    finish_action_response(&state, &principal, &request)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupCreateBody {
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default)]
+    step_up_token: Option<String>,
+}
+
+async fn api_backups_view(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) =
+        require_server_permission(&state, &principal, Permission::PanelBackupRead, &server_id)
+    {
+        return res;
+    }
+    let backups: Vec<_> = state
+        .backups()
+        .into_iter()
+        .filter(|b| b.server_id == server_id)
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "schema_version": 1,
+            "server_id": server_id,
+            "revision": state.revision_for(&format!("backups:{server_id}")),
+            "backups": backups,
+        })),
+    )
+        .into_response()
+}
+
+async fn api_backups_create(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    body: Result<Json<BackupCreateBody>, JsonRejection>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    let Ok(Json(body)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed backup create request body",
+        );
+    };
+    let now = now_ms();
+    let revision = body
+        .expected_revision
+        .unwrap_or_else(|| state.revision_for(&format!("backups:{server_id}")));
+    let request = ActionRequest {
+        schema_version: 1,
+        panel_id: "backup.panel".into(),
+        action_id: "create".into(),
+        kind: wire::ActionKind::BackupCreate,
+        target: wire::ActionTarget::Server {
+            server_id: server_id.clone(),
+        },
+        expected_revision: revision,
+        idempotency_key: body
+            .idempotency_key
+            .filter(|k| !k.trim().is_empty())
+            .unwrap_or_else(|| make_uuidv7(now)),
+        reason: body.reason.filter(|r| !r.trim().is_empty()),
+        step_up_token: body.step_up_token,
+        input: wire::ActionInput::BackupCreate {
+            server_id,
+            label: body.label.filter(|l| !l.trim().is_empty()),
+        },
+    };
+    finish_action_response(&state, &principal, &request)
+}
+
+async fn api_backup_preview(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path((server_id, backup_id)): Path<(String, String)>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    let req = PreviewRequest::BackupRestore {
+        server_id,
+        backup_id,
+    };
+    match state.create_preview(&principal, &req) {
+        Ok(preview) => (
+            StatusCode::OK,
+            Json(json!({ "schema_version": 1, "preview": preview })),
+        )
+            .into_response(),
+        Err(outcome) => {
+            let status =
+                StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            (status, Json(outcome.body)).into_response()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn action_button(
+    label: &str,
+    class: &str,
+    panel: &str,
+    action_id: &str,
+    kind: &str,
+    server_id: &str,
+    revision: u64,
+    input: Value,
+    target: Option<Value>,
+    reason_mode: &str,
+    confirm: Option<&str>,
+    preview: Option<&str>,
+) -> String {
+    let url = format!("/api/v1/panels/{panel}/actions/{action_id}");
+    let mut attrs = format!(
+        "type=\"button\" class=\"{}\" data-action=\"{}\" data-panel=\"{}\" data-action-id=\"{}\" data-kind=\"{}\" data-server=\"{}\" data-revision=\"{}\" data-input=\"{}\" data-reason=\"{}\"",
+        html::esc(class),
+        html::esc(&url),
+        html::esc(panel),
+        html::esc(action_id),
+        html::esc(kind),
+        html::esc(server_id),
+        revision,
+        html::esc(&input.to_string()),
+        html::esc(reason_mode),
+    );
+    if let Some(t) = target {
+        attrs.push_str(&format!(" data-target=\"{}\"", html::esc(&t.to_string())));
+    }
+    if let Some(c) = confirm {
+        attrs.push_str(&format!(" data-confirm=\"{}\"", html::esc(c)));
+    }
+    if let Some(p) = preview {
+        attrs.push_str(&format!(" data-preview=\"{}\"", html::esc(p)));
+    }
+    format!("<button {attrs}>{}</button>", html::clean(label, 80))
+}
+
+fn lifecycle_controls(state: &AppState, principal: &Principal, server_id: &str) -> String {
+    if !can_at_server(
+        state,
+        principal,
+        Permission::PanelLifecycleExecute,
+        server_id,
+    ) {
+        return "<p class=\"muted\">Lifecycle controls require panel.lifecycle.execute.</p>".into();
+    }
+    let revision = state.lifecycle_revision(server_id);
+    let mut out = String::from("<div class=\"action-toolbar\">");
+    for (label, action, op, class, confirm) in [
+        ("Start", "start", "start", "btn-primary btn-sm", None),
+        (
+            "Stop",
+            "stop",
+            "graceful_stop",
+            "btn-secondary btn-sm",
+            Some("Gracefully stop this server?"),
+        ),
+        (
+            "Restart",
+            "restart",
+            "restart",
+            "btn-secondary btn-sm",
+            Some("Restart this server?"),
+        ),
+        (
+            "Kill",
+            "kill",
+            "kill",
+            "btn-danger btn-sm",
+            Some("Force kill this server? Unsaved state may be lost."),
+        ),
+    ] {
+        let input = json!({
+            "kind": "server_lifecycle",
+            "server_id": server_id,
+            "op": op,
+            "countdown_secs": 0,
+        });
+        out.push_str(&action_button(
+            label,
+            class,
+            "lifecycle.panel",
+            action,
+            "server_lifecycle",
+            server_id,
+            revision,
+            input,
+            None,
+            "required",
+            confirm,
+            None,
+        ));
+        out.push(' ');
+    }
+    out.push_str("</div>");
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn action_form_open(
+    class: &str,
+    panel: &str,
+    action_id: &str,
+    kind: &str,
+    server_id: &str,
+    revision: u64,
+    target: Option<&Value>,
+    input_json: Option<&Value>,
+    reason_mode: &str,
+    confirm: Option<&str>,
+    preview: Option<&str>,
+) -> String {
+    let url = format!("/api/v1/panels/{panel}/actions/{action_id}");
+    let mut attrs = format!(
+        "class=\"{}\" data-action-form data-action=\"{}\" data-panel=\"{}\" data-action-id=\"{}\" data-kind=\"{}\" data-server=\"{}\" data-revision=\"{}\" data-reason=\"{}\"",
+        html::esc(class),
+        html::esc(&url),
+        html::esc(panel),
+        html::esc(action_id),
+        html::esc(kind),
+        html::esc(server_id),
+        revision,
+        html::esc(reason_mode),
+    );
+    if let Some(t) = target {
+        attrs.push_str(&format!(" data-target=\"{}\"", html::esc(&t.to_string())));
+    }
+    if let Some(i) = input_json {
+        attrs.push_str(&format!(" data-input=\"{}\"", html::esc(&i.to_string())));
+    }
+    if let Some(c) = confirm {
+        attrs.push_str(&format!(" data-confirm=\"{}\"", html::esc(c)));
+    }
+    if let Some(p) = preview {
+        attrs.push_str(&format!(" data-preview=\"{}\"", html::esc(p)));
+    }
+    format!("<form {attrs}>")
+}
+
 async fn config_page(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
@@ -1690,6 +2290,71 @@ async fn config_page(
     if !can_at_server(&state, &principal, Permission::PanelConfigRead, &server_id) {
         return forbidden_page(&state, &identity, "panel.config.read is required");
     }
+    let can_edit_props = can_at_server(&state, &principal, Permission::PanelConfigEdit, &server_id);
+    let props_html = match state.server_properties_view(&server_id) {
+        Ok(view) => {
+            let base = view["base_sha256"].as_str().unwrap_or("").to_string();
+            let rev = view["revision"].as_u64().unwrap_or(1);
+            let redacted = view["content_redacted"].as_str().unwrap_or("");
+            let form_html = if can_edit_props {
+                let mut open = action_form_open(
+                    "form-grid",
+                    "config.panel",
+                    "properties",
+                    "server_properties_apply",
+                    &server_id,
+                    rev,
+                    None,
+                    None,
+                    "required",
+                    Some("Apply server.properties change?"),
+                    None,
+                );
+                open.push_str(&format!(
+                    "<input type=\"hidden\" name=\"server_id\" value=\"{}\"><input type=\"hidden\" name=\"base_sha256\" value=\"{}\">\
+<div class=\"field\"><label>Lossless property updates (one key=value per line; prefix key with ! to remove)<textarea name=\"updates\" data-type=\"kv-lines\" placeholder=\"motd=Hello Sunrise\"></textarea></label></div>\
+<button type=\"submit\" class=\"btn-primary\">Apply property updates</button></form>",
+                    html::esc(&server_id),
+                    html::esc(&base)
+                ));
+                let mut full = action_form_open(
+                    "form-grid",
+                    "config.panel",
+                    "properties-content",
+                    "server_properties_apply",
+                    &server_id,
+                    rev,
+                    None,
+                    None,
+                    "required",
+                    Some("Replace server.properties content?"),
+                    None,
+                );
+                full.push_str(&format!(
+                    "<input type=\"hidden\" name=\"server_id\" value=\"{}\"><input type=\"hidden\" name=\"base_sha256\" value=\"{}\">\
+<div class=\"field\"><label>Full file editor (lossless) <textarea name=\"content\" rows=\"8\" placeholder=\"Full server.properties content\"></textarea></label></div>\
+<button type=\"submit\" class=\"btn-secondary\">Save full file</button></form>",
+                    html::esc(&server_id),
+                    html::esc(&base)
+                ));
+                format!("{open}{full}")
+            } else {
+                "<p class=\"muted\">Your role can view server.properties but not edit it (panel.config.edit required).</p>".into()
+            };
+            format!(
+                "<section class=\"card\"><div class=\"card-head\"><h2>server.properties (lossless)</h2><span class=\"muted\">revision {rev} · base SHA-256 <code>{base}</code></span></div>\
+<p class=\"muted\">Preserves comments, ordering, line endings and untouched keys. Secrets such as <code>rcon.password</code> are redacted below; updates use CAS + pre-change snapshot + audit-before-apply.</p>\
+<pre class=\"logfeed\">{redacted}</pre>{form_html}</section>",
+                rev = rev,
+                base = html::esc(&base),
+                redacted = html::clean(redacted, 8192),
+            )
+        }
+        Err(err) => format!(
+            "<section class=\"card\"><div class=\"card-head\"><h2>server.properties (lossless)</h2></div><p class=\"muted\">server.properties unavailable: {}</p></section>",
+            html::clean(&err.message, 300)
+        ),
+    };
     let content = match state.config_form_view(&server_id, "server.toml") {
         Ok(view) => {
             let rows: String = view
@@ -1715,6 +2380,7 @@ async fn config_page(
                 "<header class=\"page-head\"><h1>ConfigForm · {}</h1><p class=\"muted\">Schema-validated config editor · revision {} · base SHA-256 <code>{}</code></p></header>\
 <section class=\"card\"><div class=\"card-head\"><h2>server.toml</h2></div>\
 <table class=\"data-table\"><thead><tr><th scope=\"col\">Field</th><th scope=\"col\">Type</th><th scope=\"col\">Value</th><th scope=\"col\">Requirement</th></tr></thead><tbody>{rows}</tbody></table></section>\
+{props_html}\
 <section class=\"card\"><div class=\"card-head\"><h2>Apply / Undo API</h2></div><p class=\"muted\">Use the typed <code>config_apply</code> and <code>config_undo</code> actions with base_sha256, expected_revision, step-up and reason. Pre-edit snapshots are stored as EvidenceRefs.</p></section>",
                 html::esc(&view.server_id),
                 view.revision,
@@ -1723,7 +2389,7 @@ async fn config_page(
         }
         Err(err) => format!(
             "<header class=\"page-head\"><h1>ConfigForm · {}</h1><p class=\"muted\">No editable config loaded: {}</p></header>\
-<section class=\"card\"><p>{}</p></section>",
+<section class=\"card\"><p>{}</p></section>{props_html}",
             html::esc(&server_id),
             html::clean(&err.message, 200),
             html::clean(&err.message, 400),
@@ -1847,8 +2513,8 @@ async fn server_permissions_page(
     .into_response()
 }
 
-fn files_content(state: &AppState) -> String {
-    let listing = FileJail::open(state.server_data_root())
+fn files_content_at(root: &std::path::Path) -> String {
+    let listing = FileJail::open(root)
         .and_then(|jail| jail.list(""))
         .map(|l| l.entries)
         .unwrap_or_default();
@@ -1868,12 +2534,16 @@ fn files_content(state: &AppState) -> String {
             )
         })
         .collect();
-    let rows = if rows.is_empty() {
+    if rows.is_empty() {
         "<tr><td colspan=\"4\" class=\"muted\">No files in the server data root yet.</td></tr>"
             .to_string()
     } else {
         rows
-    };
+    }
+}
+
+fn files_content(state: &AppState) -> String {
+    let rows = files_content_at(&state.server_data_root());
     format!(
         "<header class=\"page-head\"><h1>File Browser</h1><p class=\"muted\">Sandboxed to the server data root; traversal, symlink escapes, NUL bytes and disallowed extensions are rejected.</p></header>\
 <section class=\"card\"><div class=\"card-head\"><h2>Root listing</h2></div>\
@@ -1913,7 +2583,49 @@ async fn server_files_page(
     if !can_at_server(&state, &principal, Permission::PanelFilesRead, &server_id) {
         return forbidden_page(&state, &identity, "panel.files.read is required");
     }
-    let content = files_content(&state);
+    let root = state.server_data_root().join(&server_id);
+    let _ = std::fs::create_dir_all(&root);
+    let rows = files_content_at(&root);
+    let can_write = can_at_server(&state, &principal, Permission::PanelFilesWrite, &server_id);
+    let editor = if can_write {
+        let mut open = action_form_open(
+            "form-grid",
+            "files.panel",
+            "write",
+            "file_write",
+            &server_id,
+            1,
+            Some(&json!({
+                "kind": "file",
+                "server_id": server_id,
+                "path": ""
+            })),
+            Some(&json!({ "content_b64": "" })),
+            "required",
+            Some("Save file into this server's data root?"),
+            None,
+        );
+        // target path is derived from the path field in app.js
+        open = open.replace(
+            "data-action-form",
+            "data-action-form data-target-path-field=\"path\"",
+        );
+        format!(
+            "{open}\
+<div class=\"field\"><label>Relative path <input name=\"path\" maxlength=\"512\" placeholder=\"config/paper.toml\" required></label></div>\
+<div class=\"field\"><label>File content <textarea name=\"content_b64\" data-b64-text rows=\"8\"></textarea></label></div>\
+<button type=\"submit\" class=\"btn-primary\">Save file</button></form>",
+        )
+    } else {
+        "<p class=\"muted\">Your role can read files but not write them (panel.files.write required).</p>".into()
+    };
+    let content = format!(
+        "<header class=\"page-head\"><h1>File Browser · {sid}</h1><p class=\"muted\">Server-scoped sandbox rooted at <code>server/{sid}</code>; traversal, symlink escapes, NUL bytes and disallowed extensions are rejected.</p></header>\
+<section class=\"card\"><div class=\"card-head\"><h2>Server files</h2></div>\
+<div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Name</th><th scope=\"col\">Kind</th><th scope=\"col\">Size</th><th scope=\"col\">Extensions</th></tr></thead><tbody>{rows}</tbody></table></div></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Save / create file</h2></div>{editor}</section>",
+        sid = html::esc(&server_id),
+    );
     render_server(
         &state,
         &identity,
@@ -1939,19 +2651,57 @@ async fn backups_page(
     if !can_at_server(&state, &principal, Permission::PanelBackupRead, &server_id) {
         return forbidden_page(&state, &identity, "panel.backup.read is required");
     }
+    let can_execute = can_at_server(
+        &state,
+        &principal,
+        Permission::PanelBackupExecute,
+        &server_id,
+    );
+    let revision = state.revision_for(&format!("backups:{server_id}"));
     let mut rows = String::new();
     for backup in state
         .backups()
         .into_iter()
         .filter(|b| b.server_id == server_id)
     {
+        let actions = if can_execute {
+            let input = json!({
+                "kind": "backup_restore",
+                "server_id": server_id,
+                "backup_id": backup.backup_id,
+                "confirm_sha256": backup.manifest_sha256,
+            });
+            let confirm = format!(
+                "Preview and restore backup {}? A pre-change snapshot and checksum verification run first.",
+                backup.backup_id
+            );
+            format!(
+                "<td>{}</td>",
+                action_button(
+                    "Preview & Restore",
+                    "btn-secondary btn-sm",
+                    "backup.panel",
+                    "restore",
+                    "backup_restore",
+                    &server_id,
+                    revision,
+                    input,
+                    None,
+                    "required",
+                    Some(&confirm),
+                    Some("backup_restore"),
+                )
+            )
+        } else {
+            "<td class=\"muted\">read-only</td>".into()
+        };
         rows.push_str(&format!(
-            "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>",
+            "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td>{actions}</tr>",
             html::esc(&backup.backup_id),
             html::clean(backup.label.as_deref().unwrap_or("—"), 100),
             html::esc(&html::fmt_ts(backup.created_at_ms)),
             html::badge(
-                if backup.status == "ready" || backup.status == "completed" {
+                if backup.status == "ready" || backup.status == "completed" || backup.status == "restored" {
                     "ok"
                 } else if backup.status == "failed" {
                     "crit"
@@ -1966,13 +2716,40 @@ async fn backups_page(
     }
     if rows.is_empty() {
         rows.push_str(
-            "<tr><td colspan=\"6\" class=\"muted\">No backups recorded for this server yet.</td></tr>",
+            "<tr><td colspan=\"7\" class=\"muted\">No backups recorded for this server yet.</td></tr>",
         );
     }
+    let create_form = if can_execute {
+        let mut form = action_form_open(
+            "form-grid",
+            "backup.panel",
+            "create",
+            "backup_create",
+            &server_id,
+            revision,
+            None,
+            Some(&json!({ "server_id": server_id })),
+            "optional",
+            None,
+            None,
+        );
+        form.push_str(&format!(
+            "<input type=\"hidden\" name=\"server_id\" value=\"{}\">\
+<div class=\"field\"><label>Backup label (optional) <input name=\"label\" maxlength=\"128\" placeholder=\"pre-deploy\"></label></div>\
+<button type=\"submit\" class=\"btn-primary\">Create Backup</button></form>",
+            html::esc(&server_id)
+        ));
+        format!(
+            "<section class=\"card\"><div class=\"card-head\"><h2>Create backup</h2></div>{form}<p class=\"muted\">Creates an immutable archive snapshot with a SHA-256 manifest.</p></section>"
+        )
+    } else {
+        String::new()
+    };
     let content = format!(
-        "<header class=\"page-head\"><h1>Backups · {sid}</h1><p class=\"muted\">Immutable backup records and manifest hashes; restore runs through typed audited actions.</p></header>\
+        "<header class=\"page-head\"><h1>Backups · {sid}</h1><p class=\"muted\">Immutable backup archives and manifest checksums; restore verifies checksums, snapshots the pre-change state, locks the server and audits before applying.</p></header>\
+{create_form}\
 <section class=\"card\"><div class=\"card-head\"><h2>Backup records</h2></div>\
-<div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Backup</th><th scope=\"col\">Label</th><th scope=\"col\">Created</th><th scope=\"col\">Status</th><th scope=\"col\">Size</th><th scope=\"col\">Manifest SHA-256</th></tr></thead><tbody>{rows}</tbody></table></div></section>",
+<div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Backup</th><th scope=\"col\">Label</th><th scope=\"col\">Created</th><th scope=\"col\">Status</th><th scope=\"col\">Size</th><th scope=\"col\">Manifest SHA-256</th><th scope=\"col\">Actions</th></tr></thead><tbody>{rows}</tbody></table></div></section>",
         sid = html::esc(&server_id)
     );
     render_server(
@@ -2483,9 +3260,11 @@ async fn server_detail(
         quick_links
             .push_str("<span class=\"muted\">No additional views available in your scope.</span>");
     }
+    let lifecycle = lifecycle_controls(&state, &principal, &server_id);
     let content = format!(
         "<header class=\"page-head\"><h1>{label}</h1><p>{} · {}</p></header>\
 <div class=\"kpi-row\">{}</div>\
+<section class=\"card\"><div class=\"card-head\"><h2>Server lifecycle</h2><span class=\"muted\">reason required; stop/restart/kill are destructive step-up actions</span></div>{lifecycle}</section>\
 <section class=\"card\"><div class=\"card-head\"><h2>TPS / MSPT / RSS TimeSeries</h2></div>{charts}</section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Quick links</h2></div>\
 <p>{quick_links}</p></section>\
@@ -2541,11 +3320,48 @@ async fn console_page(
             html::clean(&l.message, 2048)
         ));
     }
+    let can_write = can_at_server(
+        &state,
+        &principal,
+        Permission::PanelConsoleWrite,
+        &server_id,
+    );
+    let console_form = if can_write {
+        let rev = state.revision_for(&format!("console:{server_id}"));
+        let mut form = action_form_open(
+            "form-grid",
+            "console.panel",
+            "command",
+            "console_command",
+            &server_id,
+            rev,
+            None,
+            None,
+            "required",
+            Some("Dispatch this console command to the server?"),
+            None,
+        );
+        form.push_str(&format!(
+            "<input type=\"hidden\" name=\"server_id\" value=\"{sid}\">\
+<div class=\"field\"><label>Console command <input name=\"command\" maxlength=\"512\" placeholder=\"say Hello Sunrise\" required></label></div>\
+<button type=\"submit\" class=\"btn-primary\">Send command</button></form>\
+<p class=\"muted\">Commands are validated server-side (no CR/LF/NUL/control characters), audited before dispatch, and never executed through a shell.</p>",
+            sid = html::esc(&server_id)
+        ));
+        format!(
+            "<section class=\"card\"><div class=\"card-head\"><h2>Console Command</h2><span class=\"muted\">panel.console.write · audited</span></div>{form}</section>"
+        )
+    } else {
+        "<section class=\"card\"><div class=\"card-head\"><h2>Console Command</h2></div><p class=\"muted\">Panel.console.write is required to send console commands.</p></section>".into()
+    };
+    let lifecycle = lifecycle_controls(&state, &principal, &server_id);
     let content = format!(
-        "<header class=\"page-head\"><h1>Live Console · {label}</h1><p class=\"muted\">Read-only log tail over SSE (<code>/api/v1/servers/{sid}/logs/stream</code>). Console input is not available in this view.</p></header>\
+        "<header class=\"page-head\"><h1>Live Console · {label}</h1><p class=\"muted\">Live log tail over SSE (<code>/api/v1/servers/{sid}/logs/stream</code>) with session/Origin/CSRF binding.</p></header>\
+<section class=\"card\"><div class=\"card-head\"><h2>Server lifecycle</h2></div>{lifecycle}</section>\
+{console_form}\
 <section class=\"card\"><div class=\"card-head\"><h2>Console output</h2>{}<span class=\"muted\" data-live=\"stream-state\">SSE connecting…</span></div>\
 <pre id=\"console-log\" class=\"logfeed\" tabindex=\"0\" data-stream=\"/api/v1/servers/{sid}/logs/stream?after_seq={last_seq}\">{lines}</pre></section>",
-        html::badge("unknown", "read-only"),
+        html::badge("ok", "live console"),
         label = html::clean(&server.label, 120),
         sid = html::esc(&server_id),
     );
@@ -2842,8 +3658,104 @@ async fn player_page(
             linked.push_str("</ul>");
         }
     }
+    let mut controls = String::new();
+    if allow_unmasked {
+        let unmask_rev = state.revision_for(&format!("player_unmask:{server_id}:{player_id}"));
+        controls.push_str(&action_button(
+            "Unmask IP",
+            "btn-danger btn-sm",
+            "players.panel",
+            "unmask",
+            "player_ip_unmask",
+            &server_id,
+            unmask_rev,
+            json!({"kind": "player_ip_unmask", "server_id": server_id, "player_id": player_id}),
+            Some(json!({"kind": "server", "server_id": server_id})),
+            "required",
+            Some("Reveal and audit this player's IP address?"),
+            None,
+        ));
+    }
+    let ptarget = json!({
+        "kind": "player",
+        "server_id": server_id,
+        "player_id": player_id,
+    });
+    for (label, op, perm, ability, duration, class) in [
+        (
+            "Warn",
+            "warn",
+            Permission::PanelModerationKick,
+            "moderation_warn",
+            None,
+            "btn-secondary btn-sm",
+        ),
+        (
+            "Kick",
+            "kick",
+            Permission::PanelModerationKick,
+            "moderation_kick",
+            None,
+            "btn-secondary btn-sm",
+        ),
+        (
+            "Mute",
+            "mute",
+            Permission::PanelModerationMute,
+            "moderation_mute",
+            Some(600u32),
+            "btn-secondary btn-sm",
+        ),
+        (
+            "Tempban",
+            "tempban",
+            Permission::PanelModerationBan,
+            "moderation_tempban",
+            Some(3600u32),
+            "btn-danger btn-sm",
+        ),
+        (
+            "Ban",
+            "ban",
+            Permission::PanelModerationBan,
+            "moderation_ban",
+            None,
+            "btn-danger btn-sm",
+        ),
+    ] {
+        if can_at_server(&state, &principal, perm, &server_id) {
+            controls.push(' ');
+            controls.push_str(&action_button(
+                &format!("Punish · {label}"),
+                class,
+                "moderation.panel",
+                "moderate",
+                ability,
+                &server_id,
+                state.revision_for(&format!("moderation:{server_id}")),
+                json!({
+                    "kind": "moderation",
+                    "player_id": player_id,
+                    "op": op,
+                    "duration_secs": duration,
+                }),
+                Some(ptarget.clone()),
+                "required",
+                Some("Apply this moderation punishment?"),
+                None,
+            ));
+        }
+    }
+    let controls_section = if controls.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<section class=\"card\"><div class=\"card-head\"><h2>Player controls</h2></div><div class=\"action-toolbar\">{controls}</div></section>"
+        )
+    };
     let content = format!(
-        "<header class=\"page-head\"><h1>Player 360 · {}</h1><p class=\"muted\">read-only profile and inventory evidence</p></header>\
+        "<header class=\"page-head\"><h1>Player 360 · {}</h1><p class=\"muted\">profile and inventory evidence</p></header>\
+{controls_section}\
 <section class=\"card\"><dl class=\"kv\">\
 <dt>Name</dt><dd>{}</dd><dt>UUID</dt><dd><code>{}</code></dd>\
 <dt>Status</dt><dd>{}</dd><dt>Last seen</dt><dd>{}</dd>\
@@ -3255,6 +4167,8 @@ async fn mods_page(
     if !can_at_server(&state, &principal, Permission::PanelModsRead, &server_id) {
         return forbidden_page(&state, &identity, "panel.mods.read is required");
     }
+    let can_manage = can_at_server(&state, &principal, Permission::PanelModsManage, &server_id);
+    let revision = state.revision_for(&format!("mods:{server_id}"));
     let view = state.mods_view(&server_id);
     let pending_badge = if view.pending_restart {
         html::badge("warn", "pending restart")
@@ -3265,8 +4179,49 @@ async fn mods_page(
         .installed
         .iter()
         .map(|m| {
+            let actions = if can_manage {
+                let mut controls = String::new();
+                let (label, action, kind, enabled_target, class) = if m.enabled {
+                    ("Disable", "disable", "mod_disable", false, "btn-secondary btn-sm")
+                } else {
+                    ("Enable", "enable", "mod_enable", true, "btn-primary btn-sm")
+                };
+                let _ = enabled_target;
+                controls.push_str(&action_button(
+                    label,
+                    class,
+                    "mods.panel",
+                    action,
+                    kind,
+                    &server_id,
+                    revision,
+                    json!({"kind": kind, "server_id": server_id, "mod_id": m.mod_id}),
+                    None,
+                    "required",
+                    None,
+                    None,
+                ));
+                controls.push(' ');
+                controls.push_str(&action_button(
+                    "Remove",
+                    "btn-danger btn-sm",
+                    "mods.panel",
+                    "remove",
+                    "mod_remove",
+                    &server_id,
+                    revision,
+                    json!({"kind": "mod_remove", "server_id": server_id, "mod_id": m.mod_id}),
+                    None,
+                    "required",
+                    Some("Remove this mod from the server?"),
+                    None,
+                ));
+                format!("<td><div class=\"action-toolbar\">{controls}</div></td>")
+            } else {
+                "<td class=\"muted\">read-only</td>".into()
+            };
             format!(
-                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td></tr>",
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td>{actions}</tr>",
                 html::esc(&m.mod_id),
                 html::clean(&m.version, 32),
                 html::clean(&m.api, 16),
@@ -3285,7 +4240,7 @@ async fn mods_page(
         })
         .collect();
     let desired_rows = if desired_rows.is_empty() {
-        "<tr><td colspan=\"7\" class=\"muted\">No desired mods configured for this server.</td></tr>".to_string()
+        "<tr><td colspan=\"8\" class=\"muted\">No desired mods configured for this server.</td></tr>".to_string()
     } else {
         desired_rows
     };
@@ -3311,8 +4266,29 @@ async fn mods_page(
         .snapshots
         .iter()
         .map(|s| {
+            let actions = if can_manage {
+                format!(
+                    "<td>{}</td>",
+                    action_button(
+                        "Rollback",
+                        "btn-secondary btn-sm",
+                        "mods.panel",
+                        "rollback",
+                        "mod_rollback",
+                        &server_id,
+                        revision,
+                        json!({"kind": "mod_rollback", "server_id": server_id, "snapshot_id": s.snapshot_id}),
+                        None,
+                        "required",
+                        Some("Rollback mods to this snapshot?"),
+                        None,
+                    )
+                )
+            } else {
+                "<td class=\"muted\">read-only</td>".into()
+            };
             format!(
-                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>{actions}</tr>",
                 html::esc(&s.snapshot_id),
                 html::fmt_ts(s.created_at_ms),
                 html::clean(&s.reason, 120),
@@ -3322,10 +4298,59 @@ async fn mods_page(
         })
         .collect();
     let snap_rows = if snap_rows.is_empty() {
-        "<tr><td colspan=\"5\" class=\"muted\">No pre-change mod snapshots yet.</td></tr>"
+        "<tr><td colspan=\"6\" class=\"muted\">No pre-change mod snapshots yet.</td></tr>"
             .to_string()
     } else {
         snap_rows
+    };
+    let controls_html = if can_manage {
+        let mut upload = action_form_open(
+            "form-grid",
+            "mods.panel",
+            "upload",
+            "mod_upload_install",
+            &server_id,
+            revision,
+            None,
+            None,
+            "required",
+            Some("Upload and install this mod package?"),
+            None,
+        );
+        upload.push_str(&format!(
+            "<input type=\"hidden\" name=\"server_id\" value=\"{sid}\">\
+<div class=\"field\"><label>Filename (.smod) <input name=\"filename\" maxlength=\"255\" placeholder=\"example.smod\" required></label></div>\
+<div class=\"field\"><label>Mod archive <input type=\"file\" name=\"content_b64\" data-b64-file accept=\".smod,.zip\" required></label></div>\
+<button type=\"submit\" class=\"btn-primary\">Upload &amp; Install</button></form>",
+            sid = html::esc(&server_id)
+        ));
+        let mut catalog = action_form_open(
+            "form-grid",
+            "mods.panel",
+            "install",
+            "mod_install_catalog",
+            &server_id,
+            revision,
+            None,
+            None,
+            "required",
+            Some("Install this mod from the pinned catalog?"),
+            None,
+        );
+        catalog.push_str(&format!(
+            "<input type=\"hidden\" name=\"server_id\" value=\"{sid}\">\
+<div class=\"field\"><label>Mod ID <input name=\"mod_id\" maxlength=\"64\" required></label></div>\
+<div class=\"field\"><label>SHA-256 <input name=\"sha256\" maxlength=\"64\" required></label></div>\
+<div class=\"field\"><label>Optional catalog artifact base64 <textarea name=\"content_b64\" rows=\"2\"></textarea></label></div>\
+<button type=\"submit\" class=\"btn-secondary\">Install from catalog</button></form>",
+            sid = html::esc(&server_id)
+        ));
+        format!(
+            "<section class=\"card\"><div class=\"card-head\"><h2>Upload &amp; install mod</h2></div>{upload}</section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Install pinned catalog mod</h2></div>{catalog}</section>"
+        )
+    } else {
+        String::new()
     };
     let rollout_html = view
         .last_rollout
@@ -3350,10 +4375,11 @@ async fn mods_page(
         .unwrap_or_else(|| "<p class=\"muted\">No fleet rollout recorded.</p>".into());
     let content = format!(
         "<header class=\"page-head\"><h1>.smod Manager · {sid}</h1><p>{label} · desired vs applied {pending}</p></header>\
-<section class=\"card\"><div class=\"card-head\"><h2>Desired mods</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Mod</th><th scope=\"col\">Version</th><th scope=\"col\">API</th><th scope=\"col\">Side</th><th scope=\"col\">Provenance</th><th scope=\"col\">SHA-256</th><th scope=\"col\">State</th></tr></thead><tbody>{desired_rows}</tbody></table></div></section>\
+{controls_html}\
+<section class=\"card\"><div class=\"card-head\"><h2>Desired mods</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Mod</th><th scope=\"col\">Version</th><th scope=\"col\">API</th><th scope=\"col\">Side</th><th scope=\"col\">Provenance</th><th scope=\"col\">SHA-256</th><th scope=\"col\">State</th><th scope=\"col\">Actions</th></tr></thead><tbody>{desired_rows}</tbody></table></div></section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Applied runtime</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Mod</th><th scope=\"col\">Version</th><th scope=\"col\">SHA-256</th><th scope=\"col\">Provenance</th></tr></thead><tbody>{applied_rows}</tbody></table></div></section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Fleet rollout</h2></div>{rollout_html}</section>\
-<section class=\"card\"><div class=\"card-head\"><h2>Pre-change snapshots</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Snapshot</th><th scope=\"col\">Created</th><th scope=\"col\">Reason</th><th scope=\"col\">Mods</th><th scope=\"col\">Files</th></tr></thead><tbody>{snap_rows}</tbody></table></div></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Pre-change snapshots</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Snapshot</th><th scope=\"col\">Created</th><th scope=\"col\">Reason</th><th scope=\"col\">Mods</th><th scope=\"col\">Files</th><th scope=\"col\">Actions</th></tr></thead><tbody>{snap_rows}</tbody></table></div></section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Actions API</h2></div><p class=\"muted\">Use typed actions <code>mod_install_catalog</code>, <code>mod_upload_install</code>, <code>mod_enable</code>, <code>mod_disable</code>, <code>mod_update</code>, <code>mod_remove</code>, <code>mod_rollback</code>, <code>mod_fleet_rollout</code> with exact <code>expected_revision</code>, step-up, reason and audit-before-apply. Custom uploads stay permanently tagged <code>untrusted</code>; native cdylib only, zero WASM.</p></section>",
         sid = html::esc(&server_id),
         label = html::clean(&server.label, 100),
@@ -3576,6 +4602,13 @@ async fn datapacks_page(
         })
         .collect::<Vec<_>>()
         .join(" · ");
+    let can_manage = can_at_server(
+        &state,
+        &principal,
+        Permission::PanelDatapacksManage,
+        &server_id,
+    );
+    let revision = view.revision;
     let mode_badge = if view.pending_restart {
         html::badge("warn", "pending restart")
     } else if view.hot_reload_supported {
@@ -3587,8 +4620,53 @@ async fn datapacks_page(
         .packs
         .iter()
         .map(|p| {
+            let actions = if can_manage {
+                let mut controls = String::new();
+                let (label, action, kind, class) = if p.enabled {
+                    (
+                        "Disable",
+                        "disable",
+                        "datapack_disable",
+                        "btn-secondary btn-sm",
+                    )
+                } else {
+                    ("Enable", "enable", "datapack_enable", "btn-primary btn-sm")
+                };
+                controls.push_str(&action_button(
+                    label,
+                    class,
+                    "datapacks.panel",
+                    action,
+                    kind,
+                    &server_id,
+                    revision,
+                    json!({"kind": kind, "server_id": server_id, "world_id": world, "pack_id": p.pack_id}),
+                    None,
+                    "required",
+                    None,
+                    None,
+                ));
+                controls.push(' ');
+                controls.push_str(&action_button(
+                    "Remove",
+                    "btn-danger btn-sm",
+                    "datapacks.panel",
+                    "remove",
+                    "datapack_remove",
+                    &server_id,
+                    revision,
+                    json!({"kind": "datapack_remove", "server_id": server_id, "world_id": world, "pack_id": p.pack_id}),
+                    None,
+                    "required",
+                    Some("Remove this datapack from the world?"),
+                    None,
+                ));
+                format!("<td><div class=\"action-toolbar\">{controls}</div></td>")
+            } else {
+                "<td class=\"muted\">read-only</td>".into()
+            };
             format!(
-                "<tr><td>{order}</td><td><code>{pack}</code></td><td>{file}</td><td>{state_badge}</td><td>{fmt}</td><td>{desc}</td><td><code>{sha}</code></td><td>{size}</td><td>{entries}</td></tr>",
+                "<tr><td>{order}</td><td><code>{pack}</code></td><td>{file}</td><td>{state_badge}</td><td>{fmt}</td><td>{desc}</td><td><code>{sha}</code></td><td>{size}</td><td>{entries}</td>{actions}</tr>",
                 order = p
                     .order_index
                     .map(|i| (i + 1).to_string())
@@ -3605,7 +4683,7 @@ async fn datapacks_page(
         })
         .collect();
     let pack_rows = if pack_rows.is_empty() {
-        "<tr><td colspan=\"9\" class=\"muted\">No datapacks found in this world.</td></tr>"
+        "<tr><td colspan=\"10\" class=\"muted\">No datapacks found in this world.</td></tr>"
             .to_string()
     } else {
         pack_rows
@@ -3637,8 +4715,29 @@ async fn datapacks_page(
         .snapshots
         .iter()
         .map(|s| {
+            let actions = if can_manage {
+                format!(
+                    "<td>{}</td>",
+                    action_button(
+                        "Rollback",
+                        "btn-secondary btn-sm",
+                        "datapacks.panel",
+                        "rollback",
+                        "datapack_rollback",
+                        &server_id,
+                        revision,
+                        json!({"kind": "datapack_rollback", "server_id": server_id, "world_id": world, "snapshot_id": s.snapshot_id}),
+                        None,
+                        "required",
+                        Some("Rollback datapacks to this snapshot?"),
+                        None,
+                    )
+                )
+            } else {
+                "<td class=\"muted\">read-only</td>".into()
+            };
             format!(
-                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>{actions}</tr>",
                 html::esc(&s.snapshot_id),
                 html::fmt_ts(s.created_at_ms),
                 html::clean(&s.reason, 120),
@@ -3648,17 +4747,62 @@ async fn datapacks_page(
         })
         .collect();
     let snapshot_rows = if snapshot_rows.is_empty() {
-        "<tr><td colspan=\"5\" class=\"muted\">No pre-change datapack snapshots yet.</td></tr>"
+        "<tr><td colspan=\"6\" class=\"muted\">No pre-change datapack snapshots yet.</td></tr>"
             .to_string()
     } else {
         snapshot_rows
     };
+    let controls_html = if can_manage {
+        let mut upload = action_form_open(
+            "form-grid",
+            "datapacks.panel",
+            "upload",
+            "datapack_install",
+            &server_id,
+            revision,
+            None,
+            None,
+            "required",
+            Some("Upload and install this datapack?"),
+            None,
+        );
+        upload.push_str(&format!(
+            "<input type=\"hidden\" name=\"server_id\" value=\"{sid}\">\
+<input type=\"hidden\" name=\"world_id\" value=\"{world}\">\
+<div class=\"field\"><label>Filename (.zip) <input name=\"filename\" maxlength=\"128\" placeholder=\"my-pack.zip\" required></label></div>\
+<div class=\"field\"><label>Datapack archive <input type=\"file\" name=\"content_b64\" data-b64-file accept=\".zip\" required></label></div>\
+<button type=\"submit\" class=\"btn-primary\">Upload &amp; Install</button></form>",
+            sid = html::esc(&server_id),
+            world = html::esc(&world)
+        ));
+        let reload = action_button(
+            "Reload Datapacks",
+            "btn-secondary btn-sm",
+            "datapacks.panel",
+            "reload",
+            "datapack_reload",
+            &server_id,
+            revision,
+            json!({"kind": "datapack_reload", "server_id": server_id, "world_id": world}),
+            None,
+            "required",
+            Some("Reload datapacks for this world?"),
+            None,
+        );
+        format!(
+            "<section class=\"card\"><div class=\"card-head\"><h2>Upload &amp; install datapack</h2></div>{upload}</section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Reload</h2></div><div class=\"action-toolbar\">{reload}</div></section>"
+        )
+    } else {
+        String::new()
+    };
     let content = format!(
         "<header class=\"page-head\"><h1>Datapacks Manager · {sid}</h1><p>{label} · world <code>{world}</code> · revision {rev} · apply mode <strong>{mode}</strong> {badge}</p></header>\
+{controls_html}\
 <section class=\"card\"><div class=\"card-head\"><h2>World selector</h2></div><p>{selector}</p><p class=\"muted\">Per-world staged semantics under <code>&lt;world&gt;/datapacks/</code> with <code>.zip</code>/<code>.zip.disabled</code> and atomic <code>datapack_order.json</code>. Live <code>level.dat</code> is never written.</p></section>\
-<section class=\"card\"><div class=\"card-head\"><h2>Load order &amp; packs</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Order</th><th scope=\"col\">Pack</th><th scope=\"col\">File</th><th scope=\"col\">State</th><th scope=\"col\">Format</th><th scope=\"col\">Description</th><th scope=\"col\">SHA-256</th><th scope=\"col\">Bytes</th><th scope=\"col\">Entries</th></tr></thead><tbody>{pack_rows}</tbody></table></div></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Load order &amp; packs</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Order</th><th scope=\"col\">Pack</th><th scope=\"col\">File</th><th scope=\"col\">State</th><th scope=\"col\">Format</th><th scope=\"col\">Description</th><th scope=\"col\">SHA-256</th><th scope=\"col\">Bytes</th><th scope=\"col\">Entries</th><th scope=\"col\">Actions</th></tr></thead><tbody>{pack_rows}</tbody></table></div></section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Conflicts &amp; worldgen warnings</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Kind</th><th scope=\"col\">Packs</th><th scope=\"col\">Paths</th><th scope=\"col\">Detail</th></tr></thead><tbody>{warning_rows}</tbody></table></div></section>\
-<section class=\"card\"><div class=\"card-head\"><h2>Pre-change snapshots</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Snapshot</th><th scope=\"col\">Created</th><th scope=\"col\">Reason</th><th scope=\"col\">Packs</th><th scope=\"col\">Files</th></tr></thead><tbody>{snapshot_rows}</tbody></table></div></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Pre-change snapshots</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Snapshot</th><th scope=\"col\">Created</th><th scope=\"col\">Reason</th><th scope=\"col\">Packs</th><th scope=\"col\">Files</th><th scope=\"col\">Actions</th></tr></thead><tbody>{snapshot_rows}</tbody></table></div></section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Actions API</h2></div><p class=\"muted\">Use typed actions <code>datapack_install</code>, <code>datapack_enable</code>, <code>datapack_disable</code>, <code>datapack_reorder</code>, <code>datapack_remove</code>, <code>datapack_rollback</code> and <code>datapack_reload</code> with exact <code>expected_revision</code>, step-up, reason and audit-before-apply. <code>/reload</code> requires runtime-confirmed hot-reload support; otherwise the action is rejected with <code>requires_restart</code>.</p></section>",
         sid = html::esc(&server_id),
         label = html::clean(&server.label, 100),
@@ -3917,8 +5061,15 @@ async fn resourcepacks_page(
                 .into_response();
         }
     };
+    let can_manage = can_at_server(
+        &state,
+        &principal,
+        Permission::PanelResourcepacksManage,
+        &server_id,
+    );
+    let revision = view.revision;
     let version_rows: String = if view.versions.is_empty() {
-        "<tr><td colspan=\"8\" class=\"muted\">No hosted resource pack versions yet.</td></tr>"
+        "<tr><td colspan=\"9\" class=\"muted\">No hosted resource pack versions yet.</td></tr>"
             .into()
     } else {
         view.versions
@@ -3929,8 +5080,45 @@ async fn resourcepacks_page(
                 } else {
                     html::badge("unknown", "inactive")
                 };
+                let actions = if can_manage {
+                    let mut controls = String::new();
+                    if !v.active {
+                        controls.push_str(&action_button(
+                            "Activate",
+                            "btn-primary btn-sm",
+                            "resourcepacks.panel",
+                            "activate",
+                            "resource_pack_activate",
+                            &server_id,
+                            revision,
+                            json!({"kind": "resource_pack_activate", "server_id": server_id, "version_id": v.version_id, "base_sha256": view.properties_sha256}),
+                            None,
+                            "required",
+                            Some("Activate this resource pack on the server?"),
+                            None,
+                        ));
+                        controls.push(' ');
+                    }
+                    controls.push_str(&action_button(
+                        "Remove",
+                        "btn-danger btn-sm",
+                        "resourcepacks.panel",
+                        "remove",
+                        "resource_pack_remove",
+                        &server_id,
+                        revision,
+                        json!({"kind": "resource_pack_remove", "server_id": server_id, "version_id": v.version_id, "base_sha256": view.state_sha256}),
+                        None,
+                        "required",
+                        Some("Remove this hosted resource pack version?"),
+                        None,
+                    ));
+                    format!("<td><div class=\"action-toolbar\">{controls}</div></td>")
+                } else {
+                    "<td class=\"muted\">read-only</td>".into()
+                };
                 format!(
-                    "<tr><td><code>{id}</code></td><td>{file}</td><td>{active}</td><td><a href=\"{dl}\">download</a></td><td><code>{sha1}</code></td><td><code>{sha256}</code></td><td>{fmt}</td><td>{size} · {desc}</td></tr>",
+                    "<tr><td><code>{id}</code></td><td>{file}</td><td>{active}</td><td><a href=\"{dl}\">download</a></td><td><code>{sha1}</code></td><td><code>{sha256}</code></td><td>{fmt}</td><td>{size} · {desc}</td>{actions}</tr>",
                     id = html::esc(&v.version_id),
                     file = html::clean(&v.filename, 160),
                     active = active,
@@ -3945,13 +5133,34 @@ async fn resourcepacks_page(
             .collect()
     };
     let snapshot_rows: String = if view.snapshots.is_empty() {
-        "<tr><td colspan=\"5\" class=\"muted\">No pre-change snapshots yet.</td></tr>".into()
+        "<tr><td colspan=\"6\" class=\"muted\">No pre-change snapshots yet.</td></tr>".into()
     } else {
         view.snapshots
             .iter()
             .map(|s| {
+                let actions = if can_manage {
+                    format!(
+                        "<td>{}</td>",
+                        action_button(
+                            "Rollback",
+                            "btn-secondary btn-sm",
+                            "resourcepacks.panel",
+                            "rollback",
+                            "resource_pack_rollback",
+                            &server_id,
+                            revision,
+                            json!({"kind": "resource_pack_rollback", "server_id": server_id, "snapshot_id": s.snapshot_id, "base_sha256": view.properties_sha256}),
+                            None,
+                            "required",
+                            Some("Rollback server.properties to this snapshot?"),
+                            None,
+                        )
+                    )
+                } else {
+                    "<td class=\"muted\">read-only</td>".into()
+                };
                 format!(
-                    "<tr><td><code>{id}</code></td><td>{ts}</td><td>{reason}</td><td><code>{sha}</code></td><td>{size}</td></tr>",
+                    "<tr><td><code>{id}</code></td><td>{ts}</td><td>{reason}</td><td><code>{sha}</code></td><td>{size}</td>{actions}</tr>",
                     id = html::esc(&s.snapshot_id),
                     ts = html::fmt_ts(s.created_at_ms),
                     reason = html::clean(&s.reason, 120),
@@ -3976,13 +5185,82 @@ async fn resourcepacks_page(
     } else {
         html::badge("ok", "external fetch disabled")
     };
+    let upload_html = if can_manage {
+        let mut upload = action_form_open(
+            "form-grid",
+            "resourcepacks.panel",
+            "upload",
+            "resource_pack_upload",
+            &server_id,
+            revision,
+            None,
+            None,
+            "required",
+            Some("Upload this resource pack archive?"),
+            None,
+        );
+        upload.push_str(&format!(
+            "<input type=\"hidden\" name=\"server_id\" value=\"{sid}\">\
+<input type=\"hidden\" name=\"base_sha256\" value=\"{state_sha}\">\
+<div class=\"field\"><label>Filename (.zip) <input name=\"filename\" maxlength=\"255\" placeholder=\"pack.zip\" required></label></div>\
+<div class=\"field\"><label>Resource pack archive <input type=\"file\" name=\"content_b64\" data-b64-file accept=\".zip\" required></label></div>\
+<button type=\"submit\" class=\"btn-primary\">Upload resource pack</button></form>",
+            sid = html::esc(&server_id),
+            state_sha = html::esc(&view.state_sha256)
+        ));
+        format!(
+            "<section class=\"card\"><div class=\"card-head\"><h2>Upload resource pack</h2></div>{upload}</section>"
+        )
+    } else {
+        String::new()
+    };
+    let external_form = if can_manage {
+        let mut open = action_form_open(
+            "resource-pack-form",
+            "resourcepacks.panel",
+            "external-url",
+            "resource_pack_external_url_set",
+            &server_id,
+            revision,
+            None,
+            None,
+            "required",
+            Some("Set external resource pack URL?"),
+            None,
+        );
+        open.push_str(&format!(
+            "<input type=\"hidden\" name=\"server_id\" value=\"{sid}\">\
+<input type=\"hidden\" name=\"base_sha256\" value=\"{prop_sha}\">\
+<p><label>External HTTPS URL <input type=\"url\" name=\"url\" maxlength=\"2048\" required value=\"{url_value}\"></label></p>\
+<p><label>SHA-1 (40 hex) <input type=\"text\" name=\"sha1\" maxlength=\"40\" value=\"{sha1_value}\"></label></p>\
+<p><label>Prompt <input type=\"text\" name=\"prompt\" maxlength=\"512\"></label></p>\
+<p><label><input type=\"checkbox\" name=\"require_resource_pack\" value=\"true\"{checked}> Require resource pack</label></p>\
+<p class=\"muted\">Strict HTTPS-only, allowlisted hosts ({hosts}). External fetching is {fetch_state}; lockout guard requires a verified archive and matching SHA-1 whenever require-resource-pack=true. Submitted as JSON via sunriseAction.</p>\
+<button type=\"submit\" class=\"btn-primary\">Set external URL</button></form>",
+            sid = html::esc(&server_id),
+            prop_sha = html::esc(&view.properties_sha256),
+            url_value = html::esc(view.resource_pack.as_deref().unwrap_or("")),
+            sha1_value = html::esc(view.resource_pack_sha1.as_deref().unwrap_or("")),
+            checked = if view.require_resource_pack { " checked" } else { "" },
+            hosts = html::clean(&view.external_host_allowlist.join(", "), 200),
+            fetch_state = if view.external_fetch_enabled {
+                "enabled by explicit privileged config"
+            } else {
+                "disabled by default"
+            },
+        ));
+        open
+    } else {
+        "<p class=\"muted\">Your role can view resource pack settings but not modify them (panel.resourcepacks.manage required).</p>".into()
+    };
     let content = format!(
         "<header class=\"page-head\"><h1>Resource Packs Manager · {sid}</h1><p>{label} · revision {rev} · {external_badge}</p></header>\
 <section class=\"card\"><div class=\"card-head\"><h2>Active resource pack</h2></div><dl class=\"kv\"><dt>resource-pack</dt><dd>{url}</dd><dt>resource-pack-sha1</dt><dd>{sha1}</dd><dt>require-resource-pack</dt><dd>{require}</dd></dl><p class=\"muted\">Changing the resource pack requires players to reconnect (or restart their client) before the new pack is downloaded. With <code>require-resource-pack=true</code>, players who decline or fail the download are disconnected until they accept the pack.</p></section>\
-<section class=\"card\"><div class=\"card-head\"><h2>Hosted versions</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Version</th><th scope=\"col\">Filename</th><th scope=\"col\">State</th><th scope=\"col\">Download</th><th scope=\"col\">SHA-1</th><th scope=\"col\">SHA-256</th><th scope=\"col\">Format</th><th scope=\"col\">Size / description</th></tr></thead><tbody>{version_rows}</tbody></table></div><p class=\"muted\">Hosted archives are immutable, content-versioned and stored under an opaque ID. The currently active version cannot be deleted until <code>server.properties</code> points elsewhere.</p></section>\
-<section class=\"card\"><div class=\"card-head\"><h2>External URL form</h2></div><form method=\"post\" action=\"/api/v1/servers/{sid}/resource-packs/external-url\" class=\"resource-pack-form\"><p><label>External HTTPS URL <input type=\"url\" name=\"url\" maxlength=\"2048\" required value=\"{url_value}\"></label></p><p><label>SHA-1 (40 hex) <input type=\"text\" name=\"sha1\" maxlength=\"40\" value=\"{sha1_value}\"></label></p><p><label>Prompt <input type=\"text\" name=\"resource-pack-prompt\" maxlength=\"512\"></label></p><p><label><input type=\"checkbox\" name=\"require_resource_pack\" value=\"true\"> Require resource pack</label></p><input type=\"hidden\" name=\"base_sha256\" value=\"{prop_sha}\"><input type=\"hidden\" name=\"expected_revision\" value=\"{rev}\"><p class=\"muted\">Strict HTTPS-only, allowlisted hosts ({hosts}). External fetching is {fetch_state}; lockout guard requires a verified archive and matching SHA-1 whenever require-resource-pack=true.</p><button type=\"submit\">Set external URL</button></form></section>\
+{upload_html}\
+<section class=\"card\"><div class=\"card-head\"><h2>Hosted versions</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Version</th><th scope=\"col\">Filename</th><th scope=\"col\">State</th><th scope=\"col\">Download</th><th scope=\"col\">SHA-1</th><th scope=\"col\">SHA-256</th><th scope=\"col\">Format</th><th scope=\"col\">Size / description</th><th scope=\"col\">Actions</th></tr></thead><tbody>{version_rows}</tbody></table></div><p class=\"muted\">Hosted archives are immutable, content-versioned and stored under an opaque ID. The currently active version cannot be deleted until <code>server.properties</code> points elsewhere.</p></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>External URL form</h2></div>{external_form}<p class=\"muted\">Strict HTTPS-only, allowlisted hosts ({hosts}). External fetching is {fetch_state}; lockout guard requires a verified archive and matching SHA-1 whenever require-resource-pack=true.</p></section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Preview diff</h2></div><p class=\"muted\">POST <code>/api/v1/servers/{sid}/resource-packs/properties/preview</code> with <code>base_sha256</code> to preview the lossless diff before applying. Secrets such as <code>rcon.password</code> are always redacted in previews and audit; CR/LF/NUL injection is rejected.</p><pre class=\"evidence-body\">{redacted}</pre><p><a href=\"/api/v1/servers/{sid}/resource-packs\">JSON view</a></p></section>\
-<section class=\"card\"><div class=\"card-head\"><h2>Rollback</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Snapshot</th><th scope=\"col\">Created</th><th scope=\"col\">Reason</th><th scope=\"col\">Properties SHA-256</th><th scope=\"col\">Size</th></tr></thead><tbody>{snapshot_rows}</tbody></table></div><p class=\"muted\">Use <code>resource_pack_rollback</code> with <code>snapshot_id</code>, <code>base_sha256</code>, <code>expected_revision</code>, step-up and reason. Rollback verifies the snapshot SHA-256, preserves mode/permissions and fsyncs the parent directory.</p></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Rollback</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Snapshot</th><th scope=\"col\">Created</th><th scope=\"col\">Reason</th><th scope=\"col\">Properties SHA-256</th><th scope=\"col\">Size</th><th scope=\"col\">Actions</th></tr></thead><tbody>{snapshot_rows}</tbody></table></div><p class=\"muted\">Use <code>resource_pack_rollback</code> with <code>snapshot_id</code>, <code>base_sha256</code>, <code>expected_revision</code>, step-up and reason. Rollback verifies the snapshot SHA-256, preserves mode/permissions and fsyncs the parent directory.</p></section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Actions API</h2></div><p class=\"muted\">Typed actions <code>resource_pack_upload</code>, <code>resource_pack_activate</code>, <code>resource_pack_external_url_set</code>, <code>resource_pack_remove</code> and <code>resource_pack_rollback</code> are closed, destructive, require a reason, bounded step-up, <code>expected_revision</code>, <code>base_sha256</code> CAS and audit-before-apply.</p></section>",
         sid = html::esc(&server_id),
         label = html::clean(&server.label, 100),
@@ -3995,9 +5273,6 @@ async fn resourcepacks_page(
         } else {
             "false"
         },
-        url_value = html::esc(view.resource_pack.as_deref().unwrap_or("")),
-        sha1_value = html::esc(view.resource_pack_sha1.as_deref().unwrap_or("")),
-        prop_sha = html::esc(&view.properties_sha256),
         hosts = html::clean(&view.external_host_allowlist.join(", "), 200),
         fetch_state = if view.external_fetch_enabled {
             "enabled by explicit privileged config"
@@ -4783,13 +6058,162 @@ async fn report_detail_page(
             ev.size_bytes
         ));
     }
+    let can_triage = can_at_server(
+        &state,
+        &principal,
+        Permission::PanelReportsTriage,
+        &report.server_id,
+    );
+    let revision = report.revision;
+    let report_target = json!({"kind": "report", "report_id": report.report_id});
+    let player_target = json!({
+        "kind": "player",
+        "server_id": report.server_id,
+        "player_id": report.subject_player_id,
+    });
+    let mut controls = String::new();
+    if can_triage {
+        controls.push_str(&action_button(
+            "Claim",
+            "btn-primary btn-sm",
+            "reports.panel",
+            "claim",
+            "report_claim",
+            &report.server_id,
+            revision,
+            json!({"kind": "report_claim", "report_id": report.report_id}),
+            Some(report_target.clone()),
+            "required",
+            None,
+            None,
+        ));
+        controls.push(' ');
+        controls.push_str(&action_button(
+            "Escalate",
+            "btn-secondary btn-sm",
+            "reports.panel",
+            "escalate",
+            "report_escalate",
+            &report.server_id,
+            revision,
+            json!({"kind": "report_escalate", "report_id": report.report_id}),
+            Some(report_target.clone()),
+            "required",
+            None,
+            None,
+        ));
+        controls.push(' ');
+        controls.push_str(&action_button(
+            "Close",
+            "btn-danger btn-sm",
+            "reports.panel",
+            "close",
+            "report_close",
+            &report.server_id,
+            revision,
+            json!({"kind": "report_close", "report_id": report.report_id, "disposition": "actioned"}),
+            Some(report_target.clone()),
+            "required",
+            Some("Close this report as actioned?"),
+            None,
+        ));
+        let comment_extra = json!({ "report_id": report.report_id });
+        let mut comment_form = action_form_open(
+            "stack-form",
+            "reports.panel",
+            "comment",
+            "report_comment",
+            &report.server_id,
+            revision,
+            Some(&report_target),
+            Some(&comment_extra),
+            "required",
+            None,
+            None,
+        );
+        comment_form.push_str(
+            "<div class=\"field\"><label>Comment <textarea name=\"comment\" maxlength=\"1024\" required></textarea></label></div>\
+<button type=\"submit\" class=\"btn-secondary\">Comment</button></form>",
+        );
+        controls.push_str(&comment_form);
+    }
+    let mod_controls = [
+        (
+            "Warn",
+            "warn",
+            "Warn",
+            Permission::PanelModerationKick,
+            None,
+        ),
+        (
+            "Kick",
+            "kick",
+            "Kick",
+            Permission::PanelModerationKick,
+            None,
+        ),
+        (
+            "Mute",
+            "mute",
+            "Mute",
+            Permission::PanelModerationMute,
+            Some(600u32),
+        ),
+        (
+            "Tempban",
+            "tempban",
+            "Tempban",
+            Permission::PanelModerationBan,
+            Some(3600u32),
+        ),
+        ("Ban", "ban", "Ban", Permission::PanelModerationBan, None),
+    ];
+    let mut punish_controls = String::new();
+    for (label, op, _kind_suffix, perm, duration) in mod_controls {
+        if !can_at_server(&state, &principal, perm, &report.server_id) {
+            continue;
+        }
+        let ability = match op {
+            "warn" => "moderation_warn",
+            "kick" => "moderation_kick",
+            "mute" => "moderation_mute",
+            "tempban" => "moderation_tempban",
+            "ban" => "moderation_ban",
+            _ => "moderation_warn",
+        };
+        punish_controls.push_str(&action_button(
+            &format!("Punish · {label}"),
+            if op == "ban" || op == "tempban" {
+                "btn-danger btn-sm"
+            } else {
+                "btn-secondary btn-sm"
+            },
+            "moderation.panel",
+            "moderate",
+            ability,
+            &report.server_id,
+            state.revision_for(&format!("moderation:{}", report.server_id)),
+            json!({
+                "kind": "moderation",
+                "player_id": report.subject_player_id,
+                "op": op,
+                "duration_secs": duration,
+            }),
+            Some(player_target.clone()),
+            "required",
+            Some("Apply this moderation punishment?"),
+            None,
+        ));
+        punish_controls.push(' ');
+    }
     let content = format!(
         "<header class=\"page-head\"><h1>Report {}</h1><p class=\"muted\">revision {} · state {}</p></header>\
+<section class=\"card\"><div class=\"card-head\"><h2>Triage controls</h2></div><div class=\"action-toolbar\">{controls}</div></section>\
 <section class=\"card\"><h2>Summary</h2><dl class=\"kv\"><dt>Server</dt><dd>{}</dd><dt>Reporter</dt><dd>{}</dd><dt>Subject</dt><dd>{} <a href=\"/servers/{}/players/{}\">Player 360</a></dd><dt>Category</dt><dd>{}</dd><dt>Priority</dt><dd>{:?}</dd><dt>Reason</dt><dd>{}</dd><dt>Assigned</dt><dd>{}</dd><dt>Created</dt><dd>{}</dd><dt>SLA age</dt><dd>{} min (first response overdue: {}, resolution overdue: {})</dd><dt>Disposition</dt><dd>{}</dd></dl></section>\
 <section class=\"card\"><h2>Frozen context</h2>{}</section>\
 <section class=\"card\"><h2>Evidence (immutable)</h2><ul>{}</ul></section>\
 <section class=\"card\"><h2>Comments (append-only)</h2><ul>{}</ul></section>\
-<section class=\"card\"><h2>Quick punishment prefill</h2><p class=\"muted\">Typed moderation action <code>moderation</code> for player <code>{}</code> on server <code>{}</code>; use reason: {}</p></section>",
+<section class=\"card\"><h2>Punish</h2><div class=\"action-toolbar\">{punish_controls}</div><p class=\"muted\">Typed moderation actions are RBAC-gated and audited; use reason: {}</p></section>",
         html::esc(&report.report_id),
         report.revision,
         report.state.as_str(),
@@ -4821,8 +6245,6 @@ async fn report_detail_page(
         } else {
             comments
         },
-        html::esc(&report.subject_player_id),
-        html::esc(&report.server_id),
         html::clean(&report.reason, 120)
     );
     render(&state, &identity, &principal, "Report", "reports", &content).into_response()
@@ -4852,8 +6274,52 @@ async fn anticheat_page(
     let rows: String = groups
         .iter()
         .map(|g| {
+            let can_review = can_at_server(
+                &state,
+                &principal,
+                Permission::PanelAnticheatReview,
+                &g.server_id,
+            );
+            let actions = if can_review {
+                let target = json!({
+                    "kind": "player",
+                    "server_id": g.server_id,
+                    "player_id": g.suspect_id,
+                });
+                let revision = state.revision_for(&format!("anticheat:{}", g.group_key));
+                let mut controls = String::new();
+                for (label, decision, class, confirm) in [
+                    ("Confirm", "confirmed", "btn-danger btn-sm", Some("Confirm this anti-cheat verdict?")),
+                    ("Dismiss", "false_positive", "btn-secondary btn-sm", None),
+                    ("Escalate", "inconclusive", "btn-secondary btn-sm", None),
+                ] {
+                    controls.push_str(&action_button(
+                        label,
+                        class,
+                        "anticheat.panel",
+                        "decide",
+                        "anticheat_decision",
+                        &g.server_id,
+                        revision,
+                        json!({
+                            "kind": "anticheat_decision",
+                            "item_id": g.group_key,
+                            "decision": decision,
+                            "evidence_ids": [],
+                        }),
+                        Some(target.clone()),
+                        "required",
+                        confirm,
+                        None,
+                    ));
+                    controls.push(' ');
+                }
+                format!("<td><div class=\"action-toolbar\">{controls}</div></td>")
+            } else {
+                "<td class=\"muted\">read-only</td>".into()
+            };
             format!(
-                "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td><td>{} → {}</td><td>{} ms</td><td>{:.1}</td><td>{}</td><td>{}</td></tr>",
+                "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td><td>{} → {}</td><td>{} ms</td><td>{:.1}</td><td>{}</td><td>{}</td>{actions}</tr>",
                 html::clean(&g.suspect_name, 64),
                 html::esc(&g.server_id),
                 html::clean(&g.check, 64),
@@ -4868,13 +6334,13 @@ async fn anticheat_page(
         })
         .collect();
     let rows = if rows.is_empty() {
-        "<tr><td colspan=\"9\" class=\"muted\">No anti-cheat evidence groups in your scope.</td></tr>".to_string()
+        "<tr><td colspan=\"10\" class=\"muted\">No anti-cheat evidence groups in your scope.</td></tr>".to_string()
     } else {
         rows
     };
     let content = format!(
         "<header class=\"page-head\"><h1>Anti-Cheat Evidence Queue</h1><p class=\"muted\">Human-in-the-loop review grouped by (suspect, check) · no auto-ban path · now {}</p></header>\
-<section class=\"card\"><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Suspect</th><th scope=\"col\">Server</th><th scope=\"col\">Check</th><th scope=\"col\">Count</th><th scope=\"col\">First → last seen</th><th scope=\"col\">Ping</th><th scope=\"col\">TPS</th><th scope=\"col\">Latest</th><th scope=\"col\">Verdict</th></tr></thead><tbody>{rows}</tbody></table></div></section>",
+<section class=\"card\"><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Suspect</th><th scope=\"col\">Server</th><th scope=\"col\">Check</th><th scope=\"col\">Count</th><th scope=\"col\">First → last seen</th><th scope=\"col\">Ping</th><th scope=\"col\">TPS</th><th scope=\"col\">Latest</th><th scope=\"col\">Verdict</th><th scope=\"col\">Actions</th></tr></thead><tbody>{rows}</tbody></table></div></section>",
         html::esc(&html::fmt_ts(now))
     );
     render(
@@ -5982,6 +7448,73 @@ async fn api_metrics(
 struct LogQuery {
     after_seq: Option<u64>,
     limit: Option<usize>,
+    #[serde(default)]
+    csrf: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StreamQuery {
+    #[serde(default)]
+    csrf: Option<String>,
+}
+
+fn validate_stream_binding(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    query_csrf: Option<&str>,
+) -> Result<(), Response> {
+    let expected = state.cfg.public_origin.trim().trim_end_matches('/');
+    let origin = headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().trim_end_matches('/'));
+    let fetch_site = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase());
+    if fetch_site.as_deref().is_some_and(|s| s != "same-origin") {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "origin_rejected",
+            "cross-site stream request rejected",
+        ));
+    }
+    if let Some(origin) = origin
+        && origin != expected
+    {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "origin_rejected",
+            "request origin check failed",
+        ));
+    }
+    if let AuthMethod::Session { csrf_token, .. } = &principal.method {
+        if origin.is_none() {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "origin_rejected",
+                "stream session requests require a same-origin Origin header",
+            ));
+        }
+        let provided = headers
+            .get("x-sunrise-csrf")
+            .or_else(|| headers.get("x-csrf-token"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .or_else(|| query_csrf.map(str::to_string))
+            .unwrap_or_default();
+        if provided.is_empty()
+            || !crate::store::constant_time_eq(provided.as_bytes(), csrf_token.as_bytes())
+        {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "csrf_failed",
+                "stream request CSRF/session binding failed",
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn api_logs(
@@ -6050,7 +7583,11 @@ async fn api_log_stream(
     Extension(principal): Extension<Principal>,
     Path(server_id): Path<String>,
     Query(q): Query<LogQuery>,
+    headers: HeaderMap,
 ) -> Response {
+    if let Err(res) = validate_stream_binding(&state, &principal, &headers, q.csrf.as_deref()) {
+        return res;
+    }
     if state.server(&server_id).is_none() {
         return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
     }
@@ -6112,7 +7649,12 @@ async fn api_log_stream(
 async fn api_event_stream(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
+    Query(q): Query<StreamQuery>,
+    headers: HeaderMap,
 ) -> Response {
+    if let Err(res) = validate_stream_binding(&state, &principal, &headers, q.csrf.as_deref()) {
+        return res;
+    }
     let guard = match acquire_sse(&state) {
         Ok(g) => g,
         Err(res) => return res,

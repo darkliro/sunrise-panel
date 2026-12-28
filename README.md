@@ -36,7 +36,7 @@ plugin ticks, chat, economy and world saves are unaffected.
 | `/` | **Flight Board**: status strip, KPIs, TPS/MSPT/RSS TimeSeries charts, Host & Disk Guardian with EWMA disk-full forecast (insufficient data until ≥30 min), Server Doctor incident cards, plugin panel summary |
 | `/nodes/{node_id}` | Node detail: CPU/steal/RAM/swap/disk/inodes/NVMe util, per-directory breakdown (errors shown, never zero), forecast, doctor |
 | `/servers/{server_id}` | Server overview: metrics, quick links, doctor, players |
-| `/servers/{server_id}/console` | **Live Console** read-only log tail (SSR + SSE, no command input) |
+| `/servers/{server_id}/console` | **Live Console** log tail (SSR + SSE) with audited `console_command` input, lifecycle controls and session/Origin/CSRF binding |
 | `/servers/{server_id}/chunks` | **ChunkHeatmap** (table with text values, forced-chunk hatch + label, accessible) |
 | `/servers/{server_id}/chunks/{cx}/{cz}` | **ChunkReport** breakdown reconciling with census totals |
 | `/servers/{server_id}/players/{player_id}` | **Player 360** + read-only **InventoryGrid** (inventory, ender chest, armor, modded 256-slot, offline snapshot with evidence SHA; zero edit controls) |

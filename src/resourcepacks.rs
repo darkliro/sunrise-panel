@@ -1000,6 +1000,19 @@ pub fn is_secret_key(key: &str) -> bool {
         || lower.ends_with(".token")
 }
 
+pub fn validate_property_key(key: &str) -> Result<String, ResourcepacksError> {
+    let key = key.trim();
+    if key.is_empty()
+        || key.len() > 128
+        || key
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '=' || c == ':' || c == '#')
+    {
+        return Err(ResourcepacksError::invalid("invalid server.properties key"));
+    }
+    Ok(key.to_string())
+}
+
 pub fn validate_property_value(key: &str, value: &str) -> Result<String, ResourcepacksError> {
     if value.len() > MAX_URL_LEN {
         return Err(ResourcepacksError::invalid(format!(
@@ -1271,6 +1284,14 @@ pub enum ResourcepacksPlan {
         snapshot_id: String,
         pre_snapshot_id: String,
         base_sha256: String,
+        reason: String,
+        new_revision: u64,
+    },
+    PropertiesApply {
+        server_id: String,
+        content: String,
+        base_sha256: String,
+        snapshot_id: String,
         reason: String,
         new_revision: u64,
     },
@@ -2682,6 +2703,40 @@ impl ResourcepacksManager {
                     version_id: after_state.active_version_id.clone(),
                     properties_sha256: Some(new_sha),
                     new_content_redacted: Some(restored_doc.redacted_text()),
+                    revision: *new_revision,
+                })
+            }
+            ResourcepacksPlan::PropertiesApply {
+                server_id,
+                content,
+                base_sha256,
+                snapshot_id,
+                reason,
+                new_revision,
+            } => {
+                let server_id = validate_server_id(server_id)?;
+                let state = self.state(&server_id)?;
+                if content.contains('\0') {
+                    return Err(ResourcepacksError::invalid(
+                        "server.properties content contains NUL bytes",
+                    ));
+                }
+                let base = self.read_properties(&server_id)?;
+                if base.sha256 != *base_sha256 {
+                    return Err(ResourcepacksError::conflict(
+                        "base_sha256 does not match the current server.properties",
+                    ));
+                }
+                let after_doc = PropertiesDoc::parse(content);
+                self.validate_lockout_properties(&server_id, &after_doc, &state)?;
+                self.create_snapshot(&server_id, snapshot_id, reason, &base, now)?;
+                let new_sha = self.write_properties(&server_id, content, base.mode)?;
+                Ok(ResourcepacksOutcome {
+                    snapshot_id: Some(snapshot_id.clone()),
+                    restored_snapshot_id: None,
+                    version_id: state.active_version_id.clone(),
+                    properties_sha256: Some(new_sha),
+                    new_content_redacted: Some(after_doc.redacted_text()),
                     revision: *new_revision,
                 })
             }

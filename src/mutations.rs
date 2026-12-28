@@ -273,6 +273,26 @@ enum StateMutation {
     ApplyResourcepacks {
         plan: ResourcepacksPlan,
     },
+    ConsoleDispatch {
+        server_id: String,
+        command: String,
+    },
+    WriteFile {
+        server_id: String,
+        path: String,
+        content: String,
+    },
+    WriteBackupArchive {
+        server_id: String,
+        backup_id: String,
+        manifest_json: String,
+        files: Vec<(String, Vec<u8>)>,
+    },
+    RestoreBackupArchive {
+        server_id: String,
+        backup_id: String,
+        pre_snapshot_id: String,
+    },
 }
 
 struct PreparedAction {
@@ -472,6 +492,7 @@ pub fn action_kind_name(kind: ActionKind) -> &'static str {
         ActionKind::ResourcePackExternalUrlSet => "resource_pack_external_url_set",
         ActionKind::ResourcePackRemove => "resource_pack_remove",
         ActionKind::ResourcePackRollback => "resource_pack_rollback",
+        ActionKind::ServerPropertiesApply => "server_properties_apply",
     }
 }
 
@@ -681,6 +702,294 @@ fn slot_matches(slot: &Option<crate::wire::ItemStack>, expected: &SlotExpectatio
 
 fn slots_hash(slots: &[Option<crate::wire::ItemStack>]) -> String {
     sha256_hex(&serde_json::to_vec(slots).unwrap_or_default())
+}
+
+const MAX_BACKUP_FILES: usize = 4096;
+const MAX_BACKUP_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_BACKUP_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupFileEntry {
+    path: String,
+    size_bytes: u64,
+    sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupManifest {
+    server_id: String,
+    created_at_ms: u64,
+    files: Vec<BackupFileEntry>,
+}
+
+fn safe_backup_rel(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 512
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains('\0')
+        && !path.chars().any(|c| c.is_control())
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn backup_dir(root: &std::path::Path, server_id: &str, backup_id: &str) -> PathBuf {
+    root.join("backups").join(server_id).join(backup_id)
+}
+
+type BackupFileBytes = Vec<(String, Vec<u8>)>;
+
+fn collect_backup_entries(
+    root: &std::path::Path,
+) -> Result<(Vec<BackupFileEntry>, BackupFileBytes), String> {
+    fn walk(
+        base: &std::path::Path,
+        dir: &std::path::Path,
+        entries: &mut Vec<BackupFileEntry>,
+        files: &mut Vec<(String, Vec<u8>)>,
+        total: &mut u64,
+    ) -> Result<(), String> {
+        let rd = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(_) => return Ok(()),
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let md = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if md.file_type().is_symlink() {
+                continue;
+            }
+            if md.is_dir() {
+                walk(base, &path, entries, files, total)?;
+                continue;
+            }
+            if !md.is_file() {
+                continue;
+            }
+            if entries.len() >= MAX_BACKUP_FILES {
+                return Err("backup file count cap exceeded".into());
+            }
+            if md.len() > MAX_BACKUP_FILE_BYTES {
+                return Err("backup file size cap exceeded".into());
+            }
+            *total = total.saturating_add(md.len());
+            if *total > MAX_BACKUP_TOTAL_BYTES {
+                return Err("backup total size cap exceeded".into());
+            }
+            let rel = path
+                .strip_prefix(base)
+                .ok()
+                .and_then(|p| p.to_str())
+                .map(|p| p.replace('\\', "/"))
+                .ok_or_else(|| "backup path is not valid UTF-8".to_string())?;
+            if !safe_backup_rel(&rel) {
+                return Err("backup contains unsafe relative path".into());
+            }
+            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+            entries.push(BackupFileEntry {
+                path: rel.clone(),
+                size_bytes: bytes.len() as u64,
+                sha256: sha256_hex(&bytes),
+            });
+            files.push((rel, bytes));
+        }
+        Ok(())
+    }
+    let mut entries = Vec::new();
+    let mut files = Vec::new();
+    let mut total = 0u64;
+    if root.exists() {
+        walk(root, root, &mut entries, &mut files, &mut total)?;
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((entries, files))
+}
+
+fn build_backup_manifest(
+    server_id: &str,
+    now: u64,
+    entries: Vec<BackupFileEntry>,
+) -> Result<(String, String), MutationError> {
+    let manifest = BackupManifest {
+        server_id: server_id.to_string(),
+        created_at_ms: now,
+        files: entries,
+    };
+    let manifest_json = serde_json::to_string(&manifest)
+        .map_err(|e| MutationError::invalid(format!("backup manifest encode failed: {e}")))?;
+    let sha = sha256_hex(manifest_json.as_bytes());
+    Ok((manifest_json, sha))
+}
+
+fn write_backup_archive(
+    root: &std::path::Path,
+    server_id: &str,
+    backup_id: &str,
+    manifest_json: &str,
+    files: &[(String, Vec<u8>)],
+) -> Result<(), String> {
+    let dir = backup_dir(root, server_id, backup_id);
+    std::fs::create_dir_all(dir.join("files")).map_err(|e| e.to_string())?;
+    for (rel, bytes) in files {
+        if !safe_backup_rel(rel) {
+            return Err("unsafe backup file path".into());
+        }
+        let dest = dir.join("files").join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(dir.join("manifest.json"), manifest_json).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn verify_backup_archive(
+    root: &std::path::Path,
+    server_id: &str,
+    backup: &BackupRecord,
+) -> Result<(), MutationError> {
+    let dir = backup_dir(root, server_id, &backup.backup_id);
+    let manifest_path = dir.join("manifest.json");
+    let raw = std::fs::read(&manifest_path).map_err(|_| {
+        MutationError::new(
+            409,
+            ErrorCode::Conflict,
+            "backup archive is missing or corrupt; integrity verification failed",
+        )
+    })?;
+    if sha256_hex(&raw) != backup.manifest_sha256 {
+        return Err(MutationError::new(
+            409,
+            ErrorCode::Conflict,
+            "backup archive checksum mismatch; refusing restore",
+        ));
+    }
+    let manifest: BackupManifest = serde_json::from_slice(&raw).map_err(|_| {
+        MutationError::new(
+            409,
+            ErrorCode::Conflict,
+            "backup manifest is corrupt; refusing restore",
+        )
+    })?;
+    if manifest.server_id != server_id {
+        return Err(MutationError::new(
+            409,
+            ErrorCode::Conflict,
+            "backup archive belongs to another server",
+        ));
+    }
+    for entry in &manifest.files {
+        if !safe_backup_rel(&entry.path) {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "backup manifest contains an unsafe path",
+            ));
+        }
+        let bytes = std::fs::read(dir.join("files").join(&entry.path)).map_err(|_| {
+            MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "backup archive file is missing; integrity verification failed",
+            )
+        })?;
+        if bytes.len() as u64 != entry.size_bytes || sha256_hex(&bytes) != entry.sha256 {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "backup archive file checksum mismatch; refusing restore",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn restore_backup_archive(
+    root: &std::path::Path,
+    server_id: &str,
+    backup_id: &str,
+    pre_snapshot_id: &str,
+) -> Result<(), String> {
+    let backup = backup_dir(root, server_id, backup_id);
+    let raw = std::fs::read(backup.join("manifest.json")).map_err(|e| e.to_string())?;
+    let manifest: BackupManifest =
+        serde_json::from_slice(&raw).map_err(|e| format!("corrupt backup manifest: {e}"))?;
+    let server_root = root.join(server_id);
+    let (current_entries, current_files) = collect_backup_entries(&server_root)?;
+    let (pre_manifest, _) =
+        build_backup_manifest(server_id, now_ms(), current_entries).map_err(|e| e.message)?;
+    let pre_dir = backup_dir(root, server_id, pre_snapshot_id);
+    write_backup_archive(
+        root,
+        server_id,
+        pre_snapshot_id,
+        &pre_manifest,
+        &current_files,
+    )?;
+    let _ = pre_dir;
+    std::fs::create_dir_all(&server_root).map_err(|e| e.to_string())?;
+    for entry in &manifest.files {
+        if !safe_backup_rel(&entry.path) {
+            return Err("unsafe backup manifest path".into());
+        }
+        let bytes =
+            std::fs::read(backup.join("files").join(&entry.path)).map_err(|e| e.to_string())?;
+        let dest = server_root.join(&entry.path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+    }
+    let keep: std::collections::HashSet<&str> =
+        manifest.files.iter().map(|e| e.path.as_str()).collect();
+    fn prune(
+        base: &std::path::Path,
+        dir: &std::path::Path,
+        keep: &std::collections::HashSet<&str>,
+    ) -> Result<(), String> {
+        let rd = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(_) => return Ok(()),
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let md = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if md.file_type().is_symlink() {
+                continue;
+            }
+            if md.is_dir() {
+                prune(base, &path, keep)?;
+                continue;
+            }
+            if !md.is_file() {
+                continue;
+            }
+            let rel = match path
+                .strip_prefix(base)
+                .ok()
+                .and_then(|p| p.to_str())
+                .map(|p| p.replace('\\', "/"))
+            {
+                Some(rel) => rel,
+                None => continue,
+            };
+            if !keep.contains(rel.as_str()) {
+                std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+    prune(&server_root, &server_root, &keep)?;
+    Ok(())
 }
 
 fn next_revision(
@@ -980,7 +1289,7 @@ impl MutationEngine {
                 &plugin_requested,
             );
         }
-        let target_scope = match resolve_request_scope(request, resolve_node) {
+        let target_scope = match resolve_request_scope(request, resolve_node, &self.reports) {
             Ok(s) => s,
             Err(err) => {
                 return self.deny(
@@ -1001,7 +1310,7 @@ impl MutationEngine {
         let scope_label = target_scope.label();
         let subtype_floor = match &request.input {
             ActionInput::ServerLifecycle {
-                op: LifecycleOp::GracefulStop | LifecycleOp::Kill,
+                op: LifecycleOp::GracefulStop | LifecycleOp::Restart | LifecycleOp::Kill,
                 ..
             } => Some(DangerLevel::Destructive),
             ActionInput::AppealDecide {
@@ -1500,6 +1809,71 @@ impl MutationEngine {
                         );
                     }
                 }
+                StateMutation::ConsoleDispatch { server_id, command } => {
+                    store.append_log(
+                        &server_id,
+                        "info",
+                        "panel",
+                        &format!("[panel] dispatched console command: {command}"),
+                    );
+                }
+                StateMutation::WriteFile {
+                    server_id,
+                    path,
+                    content,
+                } => {
+                    let root = self.files_root.join(&server_id);
+                    let res = crate::files::FileJail::open(&root)
+                        .and_then(|jail| jail.write_text_atomic(&path, &content).map(|_| ()));
+                    if let Err(e) = res {
+                        return self.audit_append_failed(
+                            store,
+                            &audit,
+                            &format!("file write failed: {}", e.message()),
+                            &request.action_id,
+                        );
+                    }
+                }
+                StateMutation::WriteBackupArchive {
+                    server_id,
+                    backup_id,
+                    manifest_json,
+                    files,
+                } => {
+                    if let Err(e) = write_backup_archive(
+                        &self.files_root,
+                        &server_id,
+                        &backup_id,
+                        &manifest_json,
+                        &files,
+                    ) {
+                        return self.audit_append_failed(
+                            store,
+                            &audit,
+                            &format!("backup archive write failed: {e}"),
+                            &request.action_id,
+                        );
+                    }
+                }
+                StateMutation::RestoreBackupArchive {
+                    server_id,
+                    backup_id,
+                    pre_snapshot_id,
+                } => {
+                    if let Err(e) = restore_backup_archive(
+                        &self.files_root,
+                        &server_id,
+                        &backup_id,
+                        &pre_snapshot_id,
+                    ) {
+                        return self.audit_append_failed(
+                            store,
+                            &audit,
+                            &format!("backup restore failed: {e}"),
+                            &request.action_id,
+                        );
+                    }
+                }
             }
         }
         self.consume_preview_for_request(request);
@@ -1826,13 +2200,313 @@ impl MutationEngine {
             | ActionInput::ResourcePackRollback { .. } => {
                 self.prepare_resourcepacks_action(request, target_scope, now)
             }
-            ActionInput::ConsoleCommand { .. }
-            | ActionInput::FileWrite { .. }
-            | ActionInput::FileDelete { .. }
-            | ActionInput::FileRename { .. } => Err(MutationError::invalid(
-                "action kind is not enabled in this slice",
-            )),
+            ActionInput::ConsoleCommand { server_id, command } => {
+                self.prepare_console_command(request, server_id, command, target_scope)
+            }
+            ActionInput::FileWrite { path, content_b64 } => {
+                self.prepare_file_write(request, path, content_b64, target_scope)
+            }
+            ActionInput::ServerPropertiesApply {
+                server_id,
+                content,
+                updates,
+                base_sha256,
+            } => self.prepare_server_properties_apply(
+                request,
+                server_id,
+                content.as_deref(),
+                updates,
+                base_sha256.as_deref(),
+                target_scope,
+                now,
+            ),
+            ActionInput::FileDelete { .. } | ActionInput::FileRename { .. } => Err(
+                MutationError::invalid("action kind is not enabled in this slice"),
+            ),
         }
+    }
+
+    fn prepare_console_command(
+        &self,
+        request: &ActionRequest,
+        server_id: &str,
+        command: &str,
+        target_scope: &TargetScope,
+    ) -> Result<PreparedAction, MutationError> {
+        if server_id.is_empty() || server_id.len() > 64 || server_id.chars().any(|c| c.is_control())
+        {
+            return Err(MutationError::invalid("invalid server_id"));
+        }
+        if let TargetScope::Server { server_id: s, .. } = target_scope
+            && s != server_id
+        {
+            return Err(MutationError::invalid("target scope mismatch"));
+        }
+        if let ActionTarget::Server { server_id: t } = &request.target
+            && t != server_id
+        {
+            return Err(MutationError::invalid("target server mismatch"));
+        }
+        if command.trim().is_empty() {
+            return Err(MutationError::invalid("console command is required"));
+        }
+        if command.len() > 512 {
+            return Err(MutationError::invalid(
+                "console command exceeds 512 byte cap",
+            ));
+        }
+        if command
+            .chars()
+            .any(|c| c == '\r' || c == '\n' || c == '\0' || c.is_control())
+        {
+            return Err(MutationError::invalid(
+                "console command must not contain CR, LF, NUL or control characters",
+            ));
+        }
+        let command = command.trim_matches(' ').to_string();
+        let key = format!("console:{server_id}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let before_json = "null".to_string();
+        let after_json = json!({
+            "server_id": server_id,
+            "command": command,
+            "revision": new_revision,
+        })
+        .to_string();
+        let result = json!({
+            "server_id": server_id,
+            "command": command,
+            "dispatched": true,
+            "transport": "server-console",
+            "shell_executed": false,
+            "revision": new_revision,
+            "audit_before_dispatch": true,
+        });
+        Ok(PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::ConsoleDispatch {
+                    server_id: server_id.to_string(),
+                    command,
+                },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        })
+    }
+
+    fn prepare_file_write(
+        &self,
+        request: &ActionRequest,
+        path: &str,
+        content_b64: &str,
+        target_scope: &TargetScope,
+    ) -> Result<PreparedAction, MutationError> {
+        let ActionTarget::File {
+            server_id,
+            path: target_path,
+        } = &request.target
+        else {
+            return Err(MutationError::invalid(
+                "file_write requires a file target with server_id and path",
+            ));
+        };
+        if target_path != path {
+            return Err(MutationError::invalid("target file path mismatch"));
+        }
+        if let TargetScope::Server { server_id: s, .. } = target_scope
+            && s != server_id
+        {
+            return Err(MutationError::invalid("target scope mismatch"));
+        }
+        let bytes = crate::mods::decode_base64(content_b64)
+            .map_err(|e| MutationError::invalid(e.message))?;
+        if bytes.len() > crate::files::MAX_WRITE_BYTES {
+            return Err(MutationError::invalid("file content exceeds write cap"));
+        }
+        let content = String::from_utf8(bytes)
+            .map_err(|_| MutationError::invalid("file content must be valid UTF-8 text"))?;
+        let root = self.files_root.join(server_id);
+        let jail = crate::files::FileJail::open(&root).map_err(|e| {
+            MutationError::new(e.status(), ErrorCode::InvalidInput, e.message().to_string())
+        })?;
+        jail.validate_write_text(path, &content).map_err(|e| {
+            MutationError::new(e.status(), ErrorCode::InvalidInput, e.message().to_string())
+        })?;
+        let existed = jail.exists(path);
+        let content_sha = sha256_hex(content.as_bytes());
+        let key = format!("files:{server_id}:{path}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let before_json = json!({ "path": path, "exists": existed }).to_string();
+        let after_json = json!({
+            "path": path,
+            "size_bytes": content.len(),
+            "sha256": content_sha,
+            "created": !existed,
+            "revision": new_revision,
+        })
+        .to_string();
+        let result = json!({
+            "server_id": server_id,
+            "path": path,
+            "size_bytes": content.len(),
+            "sha256": content_sha,
+            "atomic": true,
+            "created": !existed,
+            "revision": new_revision,
+        });
+        Ok(PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::WriteFile {
+                    server_id: server_id.clone(),
+                    path: path.to_string(),
+                    content,
+                },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_server_properties_apply(
+        &self,
+        request: &ActionRequest,
+        server_id: &str,
+        content: Option<&str>,
+        updates: &BTreeMap<String, Option<String>>,
+        base_sha256: Option<&str>,
+        target_scope: &TargetScope,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        if let TargetScope::Server { server_id: s, .. } = target_scope
+            && s != server_id
+        {
+            return Err(MutationError::invalid("target scope mismatch"));
+        }
+        let base_sha = require_base_sha256(base_sha256)?;
+        let base = self
+            .resourcepacks
+            .read_properties(server_id)
+            .map_err(resourcepacks_error)?;
+        if base.sha256 != base_sha {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "base_sha256 does not match the current server.properties",
+            ));
+        }
+        if content.is_none() && updates.is_empty() {
+            return Err(MutationError::invalid(
+                "server.properties update requires content or updates",
+            ));
+        }
+        if content.is_some() && !updates.is_empty() {
+            return Err(MutationError::invalid(
+                "provide either content or updates for server.properties",
+            ));
+        }
+        let after_doc = if let Some(raw) = content {
+            if raw.len() > 4 * 1024 * 1024 {
+                return Err(MutationError::invalid(
+                    "server.properties exceeds the 4 MiB cap",
+                ));
+            }
+            if raw.contains('\0') {
+                return Err(MutationError::invalid(
+                    "server.properties content contains NUL bytes",
+                ));
+            }
+            if raw
+                .chars()
+                .any(|c| c != '\r' && c != '\n' && c != '\t' && c.is_control())
+            {
+                return Err(MutationError::invalid(
+                    "server.properties contains forbidden control characters",
+                ));
+            }
+            resourcepacks::PropertiesDoc::parse(raw)
+        } else {
+            let mut changes: BTreeMap<String, Option<String>> = BTreeMap::new();
+            for (key, value) in updates {
+                let key = resourcepacks::validate_property_key(key).map_err(resourcepacks_error)?;
+                let normalized = match value {
+                    Some(v) => Some(
+                        resourcepacks::validate_property_value(&key, v)
+                            .map_err(resourcepacks_error)?,
+                    ),
+                    None => None,
+                };
+                changes.insert(key, normalized);
+            }
+            base.doc.apply_changes(&changes)
+        };
+        let new_content = after_doc.render();
+        if new_content.len() > 4 * 1024 * 1024 {
+            return Err(MutationError::invalid(
+                "server.properties exceeds the 4 MiB cap",
+            ));
+        }
+        let state = self
+            .resourcepacks
+            .state(server_id)
+            .map_err(resourcepacks_error)?;
+        self.resourcepacks
+            .validate_lockout_properties(server_id, &after_doc, &state)
+            .map_err(resourcepacks_error)?;
+        let new_sha = sha256_hex(new_content.as_bytes());
+        let key = format!("config:{server_id}:server.properties");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let snapshot_id = resourcepacks::new_snapshot_id(now);
+        let result = json!({
+            "server_id": server_id,
+            "file": "server.properties",
+            "revision": new_revision,
+            "base_sha256": base.sha256,
+            "new_sha256": new_sha,
+            "snapshot_id": snapshot_id,
+            "diff_before": base.doc.redacted_text(),
+            "diff_after": after_doc.redacted_text(),
+        });
+        Ok(PreparedAction {
+            before_sha: base.sha256.clone(),
+            after_sha: new_sha,
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::ApplyResourcepacks {
+                    plan: ResourcepacksPlan::PropertiesApply {
+                        server_id: server_id.to_string(),
+                        content: new_content,
+                        base_sha256: base.sha256,
+                        snapshot_id,
+                        reason: request.reason.clone().unwrap_or_default(),
+                        new_revision,
+                    },
+                },
+            ],
+            diff_before: base.doc.redacted_text(),
+            diff_after: after_doc.redacted_text(),
+        })
     }
 
     fn prepare_mods_action(
@@ -3511,22 +4185,29 @@ impl MutationEngine {
         ];
         let mut backup_id = None;
         if matches!(updated.action, CronActionKind::BackupCreate) {
-            let bkey = format!("backups:{server_id}");
-            let _ = bkey;
             let id = format!("b-{}", make_uuidv7(now));
-            let manifest = sha256_hex(format!("{server_id}|cron|{job_id}|{now}|{id}").as_bytes());
+            let (entries, files) = collect_backup_entries(&self.files_root.join(&server_id))
+                .map_err(MutationError::invalid)?;
+            let size_bytes = entries.iter().map(|e| e.size_bytes).sum();
+            let (manifest_json, manifest) = build_backup_manifest(&server_id, now, entries)?;
             let record = BackupRecord {
                 backup_id: id.clone(),
                 server_id: server_id.clone(),
                 label: Some(format!("cron:{}", updated.name)),
                 manifest_sha256: manifest,
-                size_bytes: 0,
+                size_bytes,
                 created_at_ms: now,
                 status: "available".into(),
                 restored_at_ms: None,
             };
-            backup_id = Some(id);
+            backup_id = Some(id.clone());
             mutations.push(StateMutation::PutBackup { backup: record });
+            mutations.push(StateMutation::WriteBackupArchive {
+                server_id: server_id.clone(),
+                backup_id: id,
+                manifest_json,
+                files,
+            });
         }
         let result = json!({
             "job_id": job_id,
@@ -3573,14 +4254,17 @@ impl MutationEngine {
         let key = format!("backups:{server_id}");
         let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
         let id = format!("b-{}", make_uuidv7(now));
-        let manifest =
-            sha256_hex(format!("{server_id}|{}|{now}|{id}", label.unwrap_or("")).as_bytes());
+        let (entries, files) = collect_backup_entries(&self.files_root.join(server_id))
+            .map_err(MutationError::invalid)?;
+        let file_count = entries.len();
+        let size_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
+        let (manifest_json, manifest) = build_backup_manifest(server_id, now, entries)?;
         let record = BackupRecord {
             backup_id: id.clone(),
             server_id: server_id.to_string(),
             label: label.map(str::to_string),
             manifest_sha256: manifest.clone(),
-            size_bytes: 0,
+            size_bytes,
             created_at_ms: now,
             status: "available".into(),
             restored_at_ms: None,
@@ -3590,6 +4274,8 @@ impl MutationEngine {
             "backup_id": id,
             "server_id": server_id,
             "manifest_sha256": manifest,
+            "file_count": file_count,
+            "size_bytes": size_bytes,
             "revision": new_revision,
         });
         Ok(PreparedAction {
@@ -3603,6 +4289,12 @@ impl MutationEngine {
                     revision: new_revision,
                 },
                 StateMutation::PutBackup { backup: record },
+                StateMutation::WriteBackupArchive {
+                    server_id: server_id.to_string(),
+                    backup_id: id,
+                    manifest_json,
+                    files,
+                },
             ],
             diff_before: "[]".into(),
             diff_after: after_json,
@@ -3662,6 +4354,8 @@ impl MutationEngine {
                 "confirm_sha256 does not match backup manifest",
             ));
         }
+        verify_backup_archive(&self.files_root, server_id, &backup)?;
+        let pre_snapshot_id = format!("pre-restore-{}", make_uuidv7(now));
         let key = format!("backups:{server_id}");
         let before_json = serde_json::to_string(&backup).unwrap_or_default();
         let current_revision = self.revisions.get(&key).copied().unwrap_or(1);
@@ -3698,6 +4392,7 @@ impl MutationEngine {
             "revision": new_revision,
             "phases": ["stop", "verify_sha256", "swap", "start"],
             "verified_sha256": backup.manifest_sha256,
+            "pre_change_snapshot_id": pre_snapshot_id,
             "evidence": evidence,
         });
         Ok(PreparedAction {
@@ -3714,6 +4409,11 @@ impl MutationEngine {
                 StateMutation::PutEvidence {
                     evidence,
                     body: evidence_body,
+                },
+                StateMutation::RestoreBackupArchive {
+                    server_id: server_id.to_string(),
+                    backup_id: backup_id.to_string(),
+                    pre_snapshot_id,
                 },
             ],
             diff_before: before_json,
@@ -5013,6 +5713,84 @@ impl MutationEngine {
             .preview_properties(server_id, patch, base_sha256)
     }
 
+    pub fn server_properties_view(
+        &self,
+        server_id: &str,
+    ) -> Result<serde_json::Value, ResourcepacksError> {
+        let props = self.resourcepacks.read_properties(server_id)?;
+        let revision = self
+            .revisions
+            .get(&format!("config:{server_id}:server.properties"))
+            .copied()
+            .unwrap_or(1);
+        Ok(json!({
+            "server_id": server_id,
+            "file": "server.properties",
+            "exists": props.exists,
+            "path": props.path.display().to_string(),
+            "base_sha256": props.sha256,
+            "revision": revision,
+            "content_redacted": props.doc.redacted_text(),
+        }))
+    }
+
+    pub fn preview_server_properties(
+        &self,
+        server_id: &str,
+        content: Option<&str>,
+        updates: &BTreeMap<String, Option<String>>,
+        base_sha256: &str,
+    ) -> Result<serde_json::Value, MutationError> {
+        let base = self
+            .resourcepacks
+            .read_properties(server_id)
+            .map_err(resourcepacks_error)?;
+        if base.sha256 != base_sha256 {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "base_sha256 does not match the current server.properties",
+            ));
+        }
+        let after_doc = if let Some(raw) = content {
+            if raw.len() > 4 * 1024 * 1024 || raw.contains('\0') {
+                return Err(MutationError::invalid("invalid server.properties content"));
+            }
+            resourcepacks::PropertiesDoc::parse(raw)
+        } else {
+            let mut changes: BTreeMap<String, Option<String>> = BTreeMap::new();
+            for (key, value) in updates {
+                let key = resourcepacks::validate_property_key(key).map_err(resourcepacks_error)?;
+                let normalized = match value {
+                    Some(v) => Some(
+                        resourcepacks::validate_property_value(&key, v)
+                            .map_err(resourcepacks_error)?,
+                    ),
+                    None => None,
+                };
+                changes.insert(key, normalized);
+            }
+            base.doc.apply_changes(&changes)
+        };
+        let new_content = after_doc.render();
+        let state = self
+            .resourcepacks
+            .state(server_id)
+            .map_err(resourcepacks_error)?;
+        self.resourcepacks
+            .validate_lockout_properties(server_id, &after_doc, &state)
+            .map_err(resourcepacks_error)?;
+        Ok(json!({
+            "server_id": server_id,
+            "file": "server.properties",
+            "base_sha256": base.sha256,
+            "new_sha256": sha256_hex(new_content.as_bytes()),
+            "diff_before": base.doc.redacted_text(),
+            "diff_after": after_doc.redacted_text(),
+            "valid": true,
+        }))
+    }
+
     pub fn catalog_entries(&self) -> Vec<mods::CatalogEntryView> {
         self.mods.catalog_entries()
     }
@@ -6045,6 +6823,8 @@ impl MutationEngine {
                             None,
                         ));
                     }
+                    verify_backup_archive(&self.files_root, server_id, &backup)
+                        .map_err(|e| mutation_failure(e.status, e.code, &e.message, None))?;
                     let key = format!("backups:{server_id}");
                     let revision = self.revisions.get(&key).copied().unwrap_or(1);
                     let before_json = serde_json::to_string(&backup).unwrap_or_default();
@@ -7215,6 +7995,7 @@ fn desired_active_map(mods: &BTreeMap<String, ModRecord>) -> BTreeMap<String, Ap
 fn resolve_request_scope(
     request: &ActionRequest,
     resolve_node: &dyn Fn(&str) -> Option<String>,
+    reports: &BTreeMap<String, ReportRecord>,
 ) -> Result<TargetScope, MutationError> {
     match &request.input {
         ActionInput::AnnouncementSend { scope, .. } => match scope {
@@ -7262,6 +8043,7 @@ fn resolve_request_scope(
         ActionInput::ConsoleCommand { server_id, .. }
         | ActionInput::ConfigApply { server_id, .. }
         | ActionInput::ConfigUndo { server_id, .. }
+        | ActionInput::ServerPropertiesApply { server_id, .. }
         | ActionInput::PermissionTreeApply { server_id, .. }
         | ActionInput::PermissionTreeUndo { server_id, .. } => Ok(TargetScope::Server {
             server_id: server_id.clone(),
@@ -7320,7 +8102,14 @@ fn resolve_request_scope(
         | ActionInput::ReportEscalate { report_id, .. }
         | ActionInput::ReportComment { report_id, .. } => match &request.target {
             ActionTarget::Report { report_id: target } if target == report_id => {
-                Ok(TargetScope::Network)
+                if let Some(existing) = reports.get(report_id) {
+                    Ok(TargetScope::Server {
+                        server_id: existing.server_id.clone(),
+                        node_id: resolve_node(&existing.server_id),
+                    })
+                } else {
+                    Ok(TargetScope::Network)
+                }
             }
             ActionTarget::Report { .. } => Err(MutationError::invalid("target report mismatch")),
             ActionTarget::Panel => Ok(TargetScope::Network),
@@ -7533,11 +8322,47 @@ impl AppState {
         request: &ActionRequest,
         plugin: Option<&PluginActionClaim>,
     ) -> MutationHttpOutcome {
-        let mut guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
-        let mut engine = std::mem::take(&mut *guard);
-        let resolve = |server_id: &str| self.server(server_id).map(|s| s.node_id.clone());
-        let outcome = engine.execute(&self.store, principal, request, &resolve, plugin);
-        *guard = engine;
+        let backup_lock_key = match request.kind {
+            crate::wire::ActionKind::BackupCreate
+            | crate::wire::ActionKind::BackupRestore
+            | crate::wire::ActionKind::BackupDelete => match &request.input {
+                crate::wire::ActionInput::BackupCreate { server_id, .. }
+                | crate::wire::ActionInput::BackupRestore { server_id, .. }
+                | crate::wire::ActionInput::BackupDelete { server_id, .. } => {
+                    Some(server_id.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(server_id) = &backup_lock_key {
+            let mut locks = self.backup_locks.lock().unwrap_or_else(|p| p.into_inner());
+            if !locks.insert(server_id.clone()) {
+                return MutationHttpOutcome {
+                    status: 409,
+                    body: serde_json::json!({
+                        "schema_version": 1,
+                        "ok": false,
+                        "code": "conflict",
+                        "message": "another backup or restore operation is already in progress for this server",
+                    }),
+                };
+            }
+        }
+        let outcome = {
+            let mut guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+            let mut engine = std::mem::take(&mut *guard);
+            let resolve = |server_id: &str| self.server(server_id).map(|s| s.node_id.clone());
+            let outcome = engine.execute(&self.store, principal, request, &resolve, plugin);
+            *guard = engine;
+            outcome
+        };
+        if let Some(server_id) = &backup_lock_key {
+            self.backup_locks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(server_id);
+        }
         outcome
     }
 }

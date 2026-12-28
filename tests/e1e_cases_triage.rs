@@ -188,8 +188,10 @@ async fn e1e_player360_aggregation_masked_ip_and_audited_unmask() {
     assert!(html.contains("CoreProtect summary"));
     assert!(html.contains("203.0.113.•••"));
     assert!(html.contains("OFFLINE SNAPSHOT"));
-    assert!(!html.contains("<button"));
-    assert!(!html.contains("<form"));
+    assert!(!html.contains("onclick="));
+    assert!(!html.contains("<script>"));
+    assert!(!html.contains("Unmask IP"));
+    assert!(html.contains("data-action="));
 
     // Moderator lacks panel.ip.unmask -> 403 and no audit entry.
     let audit_before = state.store.list_audit(500, None).len();

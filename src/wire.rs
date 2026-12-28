@@ -1,6 +1,6 @@
 //! Read-only panel wire contract (spec §4) with fail-closed cap validation.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -755,6 +755,7 @@ pub enum ActionKind {
     ResourcePackExternalUrlSet,
     ResourcePackRemove,
     ResourcePackRollback,
+    ServerPropertiesApply,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1694,6 +1695,15 @@ pub enum ActionInput {
         #[serde(default)]
         base_sha256: Option<String>,
     },
+    ServerPropertiesApply {
+        server_id: String,
+        #[serde(default)]
+        content: Option<String>,
+        #[serde(default)]
+        updates: BTreeMap<String, Option<String>>,
+        #[serde(default)]
+        base_sha256: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1777,6 +1787,7 @@ impl ActionInput {
             Self::ResourcePackExternalUrlSet { .. } => ActionKind::ResourcePackExternalUrlSet,
             Self::ResourcePackRemove { .. } => ActionKind::ResourcePackRemove,
             Self::ResourcePackRollback { .. } => ActionKind::ResourcePackRollback,
+            Self::ServerPropertiesApply { .. } => ActionKind::ServerPropertiesApply,
         }
     }
 }

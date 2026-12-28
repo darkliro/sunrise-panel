@@ -1,6 +1,6 @@
 //! Shared read-only application state, bounded in-memory rings and fixtures.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -76,6 +76,7 @@ pub struct AppState {
     pub tick_seq: AtomicU64,
     pub mutations: Mutex<MutationEngine>,
     pub auth_limiter: Mutex<FailureLimiter>,
+    pub backup_locks: Mutex<HashSet<String>>,
 }
 
 impl AppState {
@@ -178,6 +179,7 @@ impl AppState {
             tick_seq: AtomicU64::new(0),
             mutations: Mutex::new(MutationEngine::default()),
             auth_limiter: Mutex::new(FailureLimiter::new()),
+            backup_locks: Mutex::new(HashSet::new()),
         });
 
         // Seed runtime rings.
@@ -705,6 +707,40 @@ impl AppState {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .economy_case(case_id)
+    }
+
+    pub fn revision_for(&self, key: &str) -> u64 {
+        self.mutations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .aggregate_revision(key)
+    }
+
+    pub fn lifecycle_revision(&self, server_id: &str) -> u64 {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .lifecycle_state(server_id)
+            .map(|s| s.revision)
+            .unwrap_or(1)
+    }
+
+    pub fn server_properties_view(
+        &self,
+        server_id: &str,
+    ) -> Result<serde_json::Value, crate::resourcepacks::ResourcepacksError> {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.server_properties_view(server_id)
+    }
+
+    pub fn preview_server_properties(
+        &self,
+        server_id: &str,
+        content: Option<&str>,
+        updates: &std::collections::BTreeMap<String, Option<String>>,
+        base_sha256: &str,
+    ) -> Result<serde_json::Value, MutationError> {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.preview_server_properties(server_id, content, updates, base_sha256)
     }
 
     pub fn backups(&self) -> Vec<crate::mutations::BackupRecord> {

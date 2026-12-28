@@ -559,6 +559,7 @@ pub fn action_permission(kind: ActionKind) -> Option<Permission> {
         | ActionKind::ResourcePackExternalUrlSet
         | ActionKind::ResourcePackRemove
         | ActionKind::ResourcePackRollback => Permission::PanelResourcepacksManage,
+        ActionKind::ServerPropertiesApply => Permission::PanelConfigEdit,
     })
 }
 
@@ -611,7 +612,9 @@ pub fn base_action_policy(kind: ActionKind) -> ActionPolicy {
             (DangerLevel::High, true, false)
         }
         ActionKind::RollbackExecute => (DangerLevel::Destructive, true, true),
-        ActionKind::ConfigApply | ActionKind::ConfigUndo => (DangerLevel::Destructive, true, true),
+        ActionKind::ConfigApply | ActionKind::ConfigUndo | ActionKind::ServerPropertiesApply => {
+            (DangerLevel::Destructive, true, true)
+        }
         ActionKind::PermissionTreeApply | ActionKind::PermissionTreeUndo => {
             (DangerLevel::Destructive, true, true)
         }

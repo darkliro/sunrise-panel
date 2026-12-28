@@ -370,6 +370,38 @@ impl FileJail {
         })
     }
 
+    pub fn validate_write_text(&self, rel: &str, content: &str) -> Result<(), FileError> {
+        let (path, parts) = self.resolve(rel)?;
+        if !Self::extension_allowed(rel) {
+            return Err(FileError::DisallowedExtension);
+        }
+        if content.len() > MAX_WRITE_BYTES {
+            return Err(FileError::TooLarge);
+        }
+        if content.contains('\0') {
+            return Err(FileError::BinaryRejected);
+        }
+        if parts.is_empty() {
+            return Err(FileError::InvalidPath("a file path is required".into()));
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| FileError::InvalidPath("missing parent".into()))?;
+        let parent_canon = fs::canonicalize(parent).map_err(|_| FileError::NotFound)?;
+        if !parent_canon.starts_with(&self.root) {
+            return Err(FileError::SymlinkEscape);
+        }
+        if let Ok(md) = fs::symlink_metadata(&path) {
+            if md.file_type().is_symlink() {
+                return Err(FileError::SymlinkEscape);
+            }
+            if !md.is_file() {
+                return Err(FileError::NotAFile);
+            }
+        }
+        Ok(())
+    }
+
     pub fn exists(&self, rel: &str) -> bool {
         self.resolve(rel).map(|(p, _)| p.exists()).unwrap_or(false)
     }
