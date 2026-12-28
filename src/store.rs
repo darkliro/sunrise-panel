@@ -752,7 +752,7 @@ impl Store {
     ) -> Result<(), String> {
         self.lock()
             .execute(
-                "INSERT OR REPLACE INTO evidence(id, kind, server_id, sha256, size_bytes, media_type, body, created_at_ms)
+                "INSERT INTO evidence(id, kind, server_id, sha256, size_bytes, media_type, body, created_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     id,

@@ -387,10 +387,9 @@ impl AppState {
         &self,
         node_id: &str,
         signature: Option<&str>,
-        mtls_cn: Option<&str>,
         body: &[u8],
     ) -> Result<HeartbeatAck, FleetError> {
-        let ack = fleet::ingest_heartbeat(&self.store, node_id, signature, mtls_cn, body)?;
+        let ack = fleet::ingest_heartbeat(&self.store, node_id, signature, body)?;
         if let Some(stored) = self.store.get_node_heartbeat(&ack.node_id)
             && let Ok(hb) = serde_json::from_str::<NodeHeartbeat>(&stored.payload)
         {

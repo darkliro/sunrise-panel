@@ -267,7 +267,22 @@ async fn e1d_node_enrollment_heartbeat_revocation_and_stale_persistence() {
     assert!(html.contains("sunrise-node-agent.service"));
     assert!(html.contains("smp-e1d"));
 
-    // mTLS identity path works when the ingress verified the node cert CN.
+    // Spoofed identity headers never bypass HMAC verification.
+    for header in ["x-sunrise-client-cert-cn", "x-sunrise-mtls-node-id"] {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/node-agent/heartbeat")
+            .header("host", "127.0.0.1")
+            .header(CONTENT_TYPE, "application/json")
+            .header("x-sunrise-node-id", "node-e1d-a")
+            .header(header, "node-e1d-a")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41234))));
+        let (status, _, text) = send(&app, req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{header}: {text}");
+    }
     let mut req = Request::builder()
         .method("POST")
         .uri("/api/v1/node-agent/heartbeat")
@@ -279,7 +294,7 @@ async fn e1d_node_enrollment_heartbeat_revocation_and_stale_persistence() {
     req.extensions_mut()
         .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41234))));
     let (status, _, text) = send(&app, req).await;
-    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
 
     // Revoked node is rejected and marked revoked in fleet view.
     assert!(state.revoke_node("node-e1d-a"));

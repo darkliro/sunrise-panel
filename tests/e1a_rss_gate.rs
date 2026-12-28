@@ -87,7 +87,7 @@ fn e1a_rss_idle_gate() {
         "/healthz",
         "/api/v1/flight",
         "/panels/spark.tps",
-        "/audit",
+        "/servers/smp-main/chunks",
         "/servers/smp-main/console",
     ] {
         let resp = http_get(port, path).expect("request succeeded");

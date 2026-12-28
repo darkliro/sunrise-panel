@@ -584,7 +584,19 @@ async fn e1a_no_raw_html_js_xss() {
     assert!(report.contains("1412"));
     assert!(report.contains("320"));
     assert!(report.contains("armor_stand"));
-    let (status, _, audit) = get_text(&app, "/audit").await;
+    let (owner_token, _) = state
+        .store
+        .issue_scoped_token("audit-view", "owner", "network", "", 3600)
+        .unwrap();
+    let (status, _, audit) = common::send(&app, {
+        let mut req = common::request("GET", "/audit");
+        req.headers_mut().insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_str(&format!("Bearer {owner_token}")).unwrap(),
+        );
+        req
+    })
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert!(audit.contains("hash chain verified"));
     let (status, _, plugins) = get_text(&app, "/plugins").await;

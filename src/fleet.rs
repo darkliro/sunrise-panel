@@ -108,7 +108,6 @@ pub fn verify_ingest(
     store: &Store,
     node_id: &str,
     signature: Option<&str>,
-    mtls_cn: Option<&str>,
     body: &[u8],
 ) -> Result<(NodeHeartbeat, u64), FleetError> {
     if body.len() > HEARTBEAT_MAX_BYTES {
@@ -136,21 +135,23 @@ pub fn verify_ingest(
             "node agent certificate is revoked",
         ));
     }
-    if let Some(sig) = signature.filter(|s| !s.trim().is_empty()) {
-        let sig = sig.trim().strip_prefix("sha256=").unwrap_or(sig.trim());
-        let expected = heartbeat_signature(&agent.secret, body);
-        if !constant_time_eq(sig.as_bytes(), expected.as_bytes()) {
-            return Err(FleetError::new(
+    let sig = signature
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            FleetError::new(
                 401,
                 "unauthorized",
-                "invalid node heartbeat signature",
-            ));
-        }
-    } else if !mtls_cn.is_some_and(|cn| cn.trim() == node_id) {
+                "node heartbeat requires HMAC signature",
+            )
+        })?;
+    let sig = sig.strip_prefix("sha256=").unwrap_or(sig);
+    let expected = heartbeat_signature(&agent.secret, body);
+    if !constant_time_eq(sig.as_bytes(), expected.as_bytes()) {
         return Err(FleetError::new(
             401,
             "unauthorized",
-            "node heartbeat requires HMAC signature or verified mTLS identity",
+            "invalid node heartbeat signature",
         ));
     }
     let heartbeat: NodeHeartbeat = serde_json::from_slice(body)
@@ -225,10 +226,9 @@ pub fn ingest_heartbeat(
     store: &Store,
     node_id: &str,
     signature: Option<&str>,
-    mtls_cn: Option<&str>,
     body: &[u8],
 ) -> Result<HeartbeatAck, FleetError> {
-    let (hb, received_at_ms) = verify_ingest(store, node_id, signature, mtls_cn, body)?;
+    let (hb, received_at_ms) = verify_ingest(store, node_id, signature, body)?;
     let payload = serde_json::to_string(&hb)
         .map_err(|_| FleetError::new(500, "internal", "serialize heartbeat failed"))?;
     let last_seen_ms = if hb.sent_at_ms > 0 {

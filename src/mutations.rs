@@ -1385,7 +1385,8 @@ impl MutationEngine {
                 StateMutation::PutLiveOps { schedule } => {
                     self.liveops.insert(schedule.schedule_id.clone(), schedule);
                 }
-                StateMutation::PutUnmask { key, record } => {
+                StateMutation::PutUnmask { key, mut record } => {
+                    record.audit_event_id = audit.event_id.clone();
                     self.unmask_records.insert(key, record);
                 }
             }
@@ -3144,9 +3145,22 @@ impl MutationEngine {
         let key = format!("player_unmask:{server_id}:{player_id}");
         let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
         let ip = crate::e1e::unmask_ip_for(player_id, crate::e1e::masked_ip_for_player(player_id));
-        let before_json =
-            serde_json::to_string(&self.unmask_records.get(&format!("{server_id}:{player_id}")))
-                .unwrap_or_default();
+        let masked_ip = crate::e1e::masked_ip_for_player(player_id);
+        let prior = self.unmask_records.get(&format!("{server_id}:{player_id}"));
+        let before_json = match prior {
+            Some(r) => json!({
+                "server_id": r.server_id,
+                "player_id": r.player_id,
+                "ip_masked": masked_ip,
+                "ip_sha256": sha256_hex(r.ip.as_bytes()),
+                "actor_id": r.actor_id,
+                "reason": r.reason,
+                "unmasked_at_ms": r.unmasked_at_ms,
+                "audit_event_id": r.audit_event_id,
+            })
+            .to_string(),
+            None => "null".into(),
+        };
         let record = UnmaskRecord {
             server_id: server_id.to_string(),
             player_id: player_id.to_string(),
@@ -3156,7 +3170,17 @@ impl MutationEngine {
             unmasked_at_ms: now,
             audit_event_id: String::new(),
         };
-        let after_json = serde_json::to_string(&record).unwrap_or_default();
+        let after_json = json!({
+            "server_id": record.server_id,
+            "player_id": record.player_id,
+            "ip_masked": masked_ip,
+            "ip_sha256": sha256_hex(ip.as_bytes()),
+            "actor_id": record.actor_id,
+            "reason": record.reason,
+            "unmasked_at_ms": record.unmasked_at_ms,
+            "audit_event_id": record.audit_event_id,
+        })
+        .to_string();
         let result = json!({
             "server_id": server_id,
             "player_id": player_id,
@@ -4740,6 +4764,15 @@ impl MutationEngine {
         let new_sha = sha256_hex(new_content.as_bytes());
         let key = format!("config:{server_id}:{file_norm}");
         let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let diff = config_form::diff_values(&before, &after, &schema);
+        let redacted_before = config_form::redact(&schema, &before);
+        let redacted_after = config_form::redact(&schema, &after);
+        let pre_evidence_body = config_form::serialize_config(&file_norm, &redacted_before)
+            .map_err(MutationError::invalid)?
+            .into_bytes();
+        let post_evidence_body = config_form::serialize_config(&file_norm, &redacted_after)
+            .map_err(MutationError::invalid)?
+            .into_bytes();
         let snapshot_id = format!("cs-{}", make_uuidv7(now));
         let pre_evidence_id = make_uuidv7(now);
         let post_evidence_id = make_uuidv7(now);
@@ -4747,7 +4780,7 @@ impl MutationEngine {
             pre_evidence_id.clone(),
             EvidenceKind::ConfigSnapshot,
             server_id,
-            read.content.as_bytes(),
+            &pre_evidence_body,
             "text/plain",
             now,
         );
@@ -4755,7 +4788,7 @@ impl MutationEngine {
             post_evidence_id.clone(),
             EvidenceKind::ConfigSnapshot,
             server_id,
-            new_content.as_bytes(),
+            &post_evidence_body,
             "text/plain",
             now,
         );
@@ -4769,9 +4802,6 @@ impl MutationEngine {
             created_at_ms: now,
             evidence_id: pre_evidence_id,
         };
-        let diff = config_form::diff_values(&before, &after, &schema);
-        let redacted_before = config_form::redact(&schema, &before);
-        let redacted_after = config_form::redact(&schema, &after);
         let result = json!({
             "server_id": server_id,
             "file": file_norm,
@@ -4805,11 +4835,11 @@ impl MutationEngine {
                 StateMutation::PutConfigSnapshot { record: snapshot },
                 StateMutation::PutEvidence {
                     evidence: pre_evidence,
-                    body: read.content.into_bytes(),
+                    body: pre_evidence_body,
                 },
                 StateMutation::PutEvidence {
                     evidence: post_evidence,
-                    body: new_content.into_bytes(),
+                    body: post_evidence_body,
                 },
             ],
             diff_before: redacted_before.to_string(),
@@ -4877,6 +4907,20 @@ impl MutationEngine {
             .as_ref()
             .map(|v| config_form::redact(&schema, v))
             .unwrap_or(Value::Null);
+        let pre_evidence_body = if before_val.is_some() {
+            config_form::serialize_config(&file_norm, &redacted_before)
+                .map_err(MutationError::invalid)?
+                .into_bytes()
+        } else {
+            b"[unparseable config redacted]".to_vec()
+        };
+        let post_evidence_body = if after_val.is_some() {
+            config_form::serialize_config(&file_norm, &redacted_after)
+                .map_err(MutationError::invalid)?
+                .into_bytes()
+        } else {
+            b"[unparseable config redacted]".to_vec()
+        };
         let pre_snapshot_id = format!("cs-{}", make_uuidv7(now));
         let pre_evidence_id = make_uuidv7(now);
         let post_evidence_id = make_uuidv7(now);
@@ -4884,7 +4928,7 @@ impl MutationEngine {
             pre_evidence_id.clone(),
             EvidenceKind::ConfigSnapshot,
             server_id,
-            read.content.as_bytes(),
+            &pre_evidence_body,
             "text/plain",
             now,
         );
@@ -4892,7 +4936,7 @@ impl MutationEngine {
             post_evidence_id.clone(),
             EvidenceKind::ConfigSnapshot,
             server_id,
-            snapshot.content.as_bytes(),
+            &post_evidence_body,
             "text/plain",
             now,
         );
@@ -4936,11 +4980,11 @@ impl MutationEngine {
                 },
                 StateMutation::PutEvidence {
                     evidence: pre_evidence,
-                    body: read.content.into_bytes(),
+                    body: pre_evidence_body,
                 },
                 StateMutation::PutEvidence {
                     evidence: post_evidence,
-                    body: snapshot.content.into_bytes(),
+                    body: post_evidence_body,
                 },
             ],
             diff_before: redacted_before.to_string(),

@@ -1,6 +1,6 @@
 mod common;
 
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header::AUTHORIZATION};
 use common::{fixture_state, get_text, request, router, send};
 use sunrise_panel::routes::{CSP, ROUTE_TABLE, mutation_surface_closed};
 
@@ -29,6 +29,10 @@ async fn e1a_route_inventory_read_only() {
     assert!(ROUTE_TABLE.iter().all(|(m, _)| *m == "GET"));
 
     let (_dir, state) = fixture_state("readonly");
+    let (owner_token, _) = state
+        .store
+        .issue_scoped_token("readonly-sweep", "owner", "network", "", 3600)
+        .unwrap();
     let app = router(state);
 
     // Every mutating method fails closed with 405 (or 403) before auth.
@@ -68,7 +72,15 @@ async fn e1a_route_inventory_read_only() {
     assert!(body.is_empty());
 
     // Every enumerated GET route is reachable and returns 200 (read-only).
-    let (_, _, audit_body) = get_text(&app, "/api/v1/audit?limit=1").await;
+    let authed_get = |path: &str| {
+        let mut req = request("GET", path);
+        req.headers_mut().insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {owner_token}")).unwrap(),
+        );
+        req
+    };
+    let (_, _, audit_body) = send(&app, authed_get("/api/v1/audit?limit=1")).await;
     let audit_json: serde_json::Value = serde_json::from_str(&audit_body).unwrap();
     let event_id = audit_json["events"][0]["event_id"]
         .as_str()
@@ -84,7 +96,7 @@ async fn e1a_route_inventory_read_only() {
             .replace("{id}", "0195f1f2-0000-7000-8000-0000000000a1")
             .replace("{cx}", "3")
             .replace("{cz}", "-2");
-        let res = app.clone().oneshot(request("GET", &path)).await.unwrap();
+        let res = app.clone().oneshot(authed_get(&path)).await.unwrap();
         let status = res.status();
         assert_eq!(status, StatusCode::OK, "GET {path} returned {status}");
     }

@@ -735,7 +735,9 @@ async fn api_files_list(
     Extension(principal): Extension<Principal>,
     Query(q): Query<FileQuery>,
 ) -> Response {
-    if let Err(res) = require_network_permission(&principal, Permission::PanelFilesRead) {
+    if let Err(res) =
+        require_server_permission(&state, &principal, Permission::PanelFilesRead, "smp-main")
+    {
         return res;
     }
     let jail = match FileJail::open(state.server_data_root()) {
@@ -767,7 +769,9 @@ async fn api_files_read(
     Extension(principal): Extension<Principal>,
     Query(q): Query<FileQuery>,
 ) -> Response {
-    if let Err(res) = require_network_permission(&principal, Permission::PanelFilesRead) {
+    if let Err(res) =
+        require_server_permission(&state, &principal, Permission::PanelFilesRead, "smp-main")
+    {
         return res;
     }
     let path = q.path.unwrap_or_default();
@@ -798,8 +802,15 @@ async fn api_files_read(
 async fn config_page(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
     Path(server_id): Path<String>,
 ) -> Response {
+    if state.server(&server_id).is_none() {
+        return not_found_page(&state, &identity, &format!("unknown server {server_id}"));
+    }
+    if !can_at_server(&state, &principal, Permission::PanelConfigRead, &server_id) {
+        return forbidden_page(&state, &identity, "panel.config.read is required");
+    }
     let content = match state.config_form_view(&server_id, "server.toml") {
         Ok(view) => {
             let rows: String = view
@@ -839,7 +850,11 @@ async fn config_page(
 async fn permissions_page(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
 ) -> Response {
+    if !can_at_server(&state, &principal, Permission::PanelPermsRead, "smp-main") {
+        return forbidden_page(&state, &identity, "panel.perms.read is required");
+    }
     let view = state.permission_tree_view("smp-main");
     let groups: String = view
         .tree
@@ -891,7 +906,11 @@ async fn permissions_page(
 async fn files_page(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
 ) -> Response {
+    if !can_at_server(&state, &principal, Permission::PanelFilesRead, "smp-main") {
+        return forbidden_page(&state, &identity, "panel.files.read is required");
+    }
     let listing = FileJail::open(state.server_data_root())
         .and_then(|jail| jail.list(""))
         .map(|l| l.entries)
@@ -1092,7 +1111,12 @@ async fn flight_board(
     let fleet_html = html::render_fleet(&fleet, now);
 
     let mut panel_list = String::new();
-    let snapshots = state.store.list_snapshots();
+    let snapshots: Vec<crate::store::SnapshotRow> = state
+        .store
+        .list_snapshots()
+        .into_iter()
+        .filter(|snap| can_read_panel_snapshot(&state, &principal, snap))
+        .collect();
     if snapshots.is_empty() {
         panel_list.push_str("<p class=\"muted\">No plugin panels received yet.</p>");
     }
@@ -1267,11 +1291,15 @@ async fn server_detail(
 async fn console_page(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
     Path(server_id): Path<String>,
 ) -> Response {
     let Some(server) = state.server(&server_id) else {
         return not_found_page(&state, &identity, &format!("unknown server {server_id}"));
     };
+    if !can_at_server(&state, &principal, Permission::PanelLogsRead, &server_id) {
+        return forbidden_page(&state, &identity, "panel.logs.read is required");
+    }
     let logs = state.store.logs_after(&server_id, 0, 200);
     let last_seq = logs.iter().map(|l| l.seq).max().unwrap_or(0);
     let mut lines = String::new();
@@ -1306,10 +1334,14 @@ async fn console_page(
 async fn chunks_page(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
     Path(server_id): Path<String>,
 ) -> Response {
     if state.server(&server_id).is_none() {
         return not_found_page(&state, &identity, &format!("unknown server {server_id}"));
+    }
+    if !can_at_server(&state, &principal, Permission::PanelChunksRead, &server_id) {
+        return forbidden_page(&state, &identity, "panel.chunks.read is required");
     }
     let body = match state.censuses.get(&server_id) {
         Some(census) => match crate::world::heatmap_widget(census) {
@@ -1333,8 +1365,15 @@ async fn chunks_page(
 async fn chunk_report_page(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
     Path((server_id, cx, cz)): Path<(String, i32, i32)>,
 ) -> Response {
+    if state.server(&server_id).is_none() {
+        return not_found_page(&state, &identity, &format!("unknown server {server_id}"));
+    }
+    if !can_at_server(&state, &principal, Permission::PanelChunksRead, &server_id) {
+        return forbidden_page(&state, &identity, "panel.chunks.read is required");
+    }
     let Some(census) = state.censuses.get(&server_id) else {
         return not_found_page(&state, &identity, "no census for server");
     };
@@ -1596,8 +1635,17 @@ fn parse_valid_descriptor(
 async fn panels_page(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
-) -> Html<String> {
-    let snapshots = state.store.list_snapshots();
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if !can_at_network(&principal, Permission::PanelRead) {
+        return forbidden_page(&state, &identity, "panel.read is required");
+    }
+    let snapshots: Vec<crate::store::SnapshotRow> = state
+        .store
+        .list_snapshots()
+        .into_iter()
+        .filter(|snap| can_read_panel_snapshot(&state, &principal, snap))
+        .collect();
     let mut items = String::new();
     for snap in &snapshots {
         match parse_valid_descriptor(snap, &state.cfg.external_link_hosts) {
@@ -1623,16 +1671,20 @@ async fn panels_page(
         "<header class=\"page-head\"><h1>Plugin Panels</h1><p class=\"muted\">Validated AdminConsoleHost descriptors rendered read-only. Invalid/over-cap snapshots are quarantined, never partially rendered.</p></header>\
 <section class=\"card\"><ul class=\"panel-list\">{items}</ul></section>"
     );
-    render(&state, &identity, "Plugin Panels", "panels", &content)
+    render(&state, &identity, "Plugin Panels", "panels", &content).into_response()
 }
 
 async fn server_panels_page(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
     Path(server_id): Path<String>,
 ) -> Response {
     if state.server(&server_id).is_none() {
         return not_found_page(&state, &identity, &format!("unknown server {server_id}"));
+    }
+    if !can_at_server(&state, &principal, Permission::PanelRead, &server_id) {
+        return forbidden_page(&state, &identity, "panel.read is required");
     }
     let snapshots = state.store.list_snapshots();
     let mut items = String::new();
@@ -1666,11 +1718,15 @@ async fn server_panels_page(
 async fn panel_detail_page(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
     Path(panel_id): Path<String>,
 ) -> Response {
     let Some(snap) = state.store.get_snapshot(&panel_id) else {
         return not_found_page(&state, &identity, &format!("unknown panel {panel_id}"));
     };
+    if !can_read_panel_snapshot(&state, &principal, &snap) {
+        return forbidden_page(&state, &identity, "panel.read is required");
+    }
     let now = now_ms();
     let content = match parse_valid_descriptor(&snap, &state.cfg.external_link_hosts) {
         Ok(desc) => {
@@ -1710,8 +1766,12 @@ struct AuditQuery {
 async fn audit_page(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
     Query(q): Query<AuditQuery>,
-) -> Html<String> {
+) -> Response {
+    if !can_at_network(&principal, Permission::PanelAuditRead) {
+        return forbidden_page(&state, &identity, "panel.audit.read is required");
+    }
     let now = now_ms();
     let limit = q.limit.unwrap_or(100).min(500);
     let events = state.store.list_audit(limit, None);
@@ -1738,14 +1798,18 @@ async fn audit_page(
 <p class=\"muted\">Showing up to {limit} newest events · server time {}</p></section>",
         html::esc(&html::fmt_ts(now))
     );
-    render(&state, &identity, "Audit Log", "audit", &content)
+    render(&state, &identity, "Audit Log", "audit", &content).into_response()
 }
 
 async fn audit_detail_page(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
     Path(event_id): Path<String>,
 ) -> Response {
+    if !can_at_network(&principal, Permission::PanelAuditRead) {
+        return forbidden_page(&state, &identity, "panel.audit.read is required");
+    }
     let Some(ev) = state.store.get_audit(&event_id) else {
         return not_found_page(&state, &identity, "unknown audit event");
     };
@@ -1814,13 +1878,22 @@ async fn plugins_page(
 async fn evidence_page(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
-) -> Html<String> {
+) -> Response {
+    let stored = state.store.get_evidence(&id);
+    if let Some(record) = &stored {
+        if !can_read_evidence(&state, &principal, record) {
+            return forbidden_page(&state, &identity, "evidence read permission required");
+        }
+    } else if !can_at_network(&principal, Permission::PanelRead) {
+        return forbidden_page(&state, &identity, "panel.read is required");
+    }
     let mut body_html = format!(
         "<p>Evidence id <code>{}</code></p><p class=\"muted\">The local mirror does not hold this artifact's bytes in E1a standalone mode. Evidence is hash-verified on read by the node-agent and never mutated.</p>",
         html::clean(&id, 64)
     );
-    if state.store.get_evidence(&id).is_some() {
+    if stored.is_some() {
         match state.store.verify_evidence(&id) {
             Ok(record) => {
                 let preview = String::from_utf8_lossy(&record.body);
@@ -1857,7 +1930,7 @@ async fn evidence_page(
         "<header class=\"page-head\"><h1>Evidence viewer</h1><p class=\"muted\">Immutable evidence reference · hash-verified on read · read-only</p></header>\
 <section class=\"card\">{body_html}</section>"
     );
-    render(&state, &identity, "Evidence", "audit", &content)
+    render(&state, &identity, "Evidence", "audit", &content).into_response()
 }
 
 fn is_dev_loopback(principal: &Principal) -> bool {
@@ -2782,10 +2855,21 @@ async fn api_player360(
     }
 }
 
-async fn api_evidence(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+async fn api_evidence(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Response {
     match state.store.get_evidence(&id) {
         None => api_error(StatusCode::NOT_FOUND, "not_found", "evidence not found"),
         Some(record) => {
+            if !can_read_evidence(&state, &principal, &record) {
+                return api_error(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "evidence read permission required",
+                );
+            }
             match state.store.verify_evidence(&id) {
                 Ok(record) => {
                     let body = String::from_utf8_lossy(&record.body);
@@ -2822,6 +2906,62 @@ async fn api_evidence(State(state): State<Arc<AppState>>, Path(id): Path<String>
                 }
             }
         }
+    }
+}
+
+fn can_at_network(principal: &Principal, permission: Permission) -> bool {
+    crate::rbac::authorize(&principal.grants, permission, &TargetScope::Network).is_ok()
+}
+
+fn can_read_panel_snapshot(
+    state: &AppState,
+    principal: &Principal,
+    snap: &crate::store::SnapshotRow,
+) -> bool {
+    if let Some(server_id) = snap.server_id.as_deref() {
+        return can_at_server(state, principal, Permission::PanelRead, server_id);
+    }
+    if let Some(node_id) = snap.node_id.as_deref() {
+        return crate::rbac::authorize(
+            &principal.grants,
+            Permission::PanelRead,
+            &TargetScope::Node {
+                node_id: node_id.to_string(),
+            },
+        )
+        .is_ok();
+    }
+    can_at_network(principal, Permission::PanelRead)
+}
+
+fn evidence_permission(kind: &str) -> Permission {
+    match kind {
+        "audit_event" => Permission::PanelAuditRead,
+        "report_snapshot" => Permission::PanelReportsRead,
+        "inventory_snapshot" => Permission::PanelInvseeRead,
+        "chunk_snapshot" | "world_snapshot" => Permission::PanelChunksRead,
+        "combat_log_slice" => Permission::PanelAnticheatRead,
+        "market_ledger_slice" => Permission::PanelEconomyRead,
+        "console_capture" => Permission::PanelLogsRead,
+        "config_snapshot" => Permission::PanelConfigRead,
+        "backup_manifest" => Permission::PanelBackupRead,
+        "permission_snapshot" => Permission::PanelPermsRead,
+        "crash_dump" => Permission::PanelHostRead,
+        "proxy_event" => Permission::PanelProxyRead,
+        "player_profile_snapshot" => Permission::PanelPlayersRead,
+        _ => Permission::PanelAuditRead,
+    }
+}
+
+fn can_read_evidence(
+    state: &AppState,
+    principal: &Principal,
+    record: &crate::store::EvidenceRecord,
+) -> bool {
+    let permission = evidence_permission(&record.kind);
+    match record.server_id.as_deref() {
+        Some(server_id) => can_at_server(state, principal, permission, server_id),
+        None => can_at_network(principal, permission),
     }
 }
 
@@ -2882,17 +3022,9 @@ async fn node_agent_heartbeat(
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
     };
-    let node_id = header("x-sunrise-node-id")
-        .or_else(|| header("x-sunrise-client-cert-cn"))
-        .unwrap_or_default();
+    let node_id = header("x-sunrise-node-id").unwrap_or_default();
     let signature = header("x-sunrise-signature");
-    let mtls_cn = header("x-sunrise-client-cert-cn").or_else(|| header("x-sunrise-mtls-node-id"));
-    match state.ingest_heartbeat(
-        node_id.trim(),
-        signature.as_deref(),
-        mtls_cn.as_deref(),
-        &body,
-    ) {
+    match state.ingest_heartbeat(node_id.trim(), signature.as_deref(), &body) {
         Ok(ack) => (
             StatusCode::OK,
             Json(json!({ "schema_version": 1, "ack": ack })),
@@ -3093,10 +3225,16 @@ async fn api_flight(
     }))
 }
 
-async fn api_panels(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+async fn api_panels(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Json<serde_json::Value> {
     let mut valid = Vec::new();
     let mut diagnostics = Vec::new();
     for snap in state.store.list_snapshots() {
+        if !can_read_panel_snapshot(&state, &principal, &snap) {
+            continue;
+        }
         match parse_valid_descriptor(&snap, &state.cfg.external_link_hosts) {
             Ok(desc) => valid.push(desc),
             Err(e) => diagnostics.push(json!({ "panel_id": snap.panel_id, "error": e })),
@@ -3112,8 +3250,12 @@ async fn api_panels(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
 
 async fn api_audit(
     State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
     Query(q): Query<AuditQuery>,
-) -> Json<serde_json::Value> {
+) -> Response {
+    if let Err(res) = require_network_permission(&principal, Permission::PanelAuditRead) {
+        return res;
+    }
     let limit = q.limit.unwrap_or(100).min(500);
     let events = state.store.list_audit(limit, None);
     let chain_ok = state.store.verify_audit_chain();
@@ -3123,14 +3265,21 @@ async fn api_audit(
         "chain": match chain_ok { Ok(n) => json!({"ok": true, "verified": n}), Err(e) => json!({"ok": false, "error": e}) },
         "events": events,
     }))
+    .into_response()
 }
 
 async fn api_metrics(
     State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
     Path(server_id): Path<String>,
 ) -> Response {
     if state.server(&server_id).is_none() {
         return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) =
+        require_server_permission(&state, &principal, Permission::PanelMetricsRead, &server_id)
+    {
+        return res;
     }
     Json(json!({
         "schema_version": 1,
@@ -3149,11 +3298,17 @@ struct LogQuery {
 
 async fn api_logs(
     State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
     Path(server_id): Path<String>,
     Query(q): Query<LogQuery>,
 ) -> Response {
     if state.server(&server_id).is_none() {
         return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) =
+        require_server_permission(&state, &principal, Permission::PanelLogsRead, &server_id)
+    {
+        return res;
     }
     let logs = state.store.logs_after(
         &server_id,
@@ -3204,11 +3359,17 @@ type LogStreamState = (
 
 async fn api_log_stream(
     State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
     Path(server_id): Path<String>,
     Query(q): Query<LogQuery>,
 ) -> Response {
     if state.server(&server_id).is_none() {
         return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) =
+        require_server_permission(&state, &principal, Permission::PanelLogsRead, &server_id)
+    {
+        return res;
     }
     let guard = match acquire_sse(&state) {
         Ok(g) => g,
@@ -3260,19 +3421,23 @@ async fn api_log_stream(
         .into_response()
 }
 
-async fn api_event_stream(State(state): State<Arc<AppState>>) -> Response {
+async fn api_event_stream(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
     let guard = match acquire_sse(&state) {
         Ok(g) => g,
         Err(res) => return res,
     };
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let init = (state, interval, guard);
-    let stream = stream::unfold(init, |(state, mut interval, guard)| async move {
+    let init = (state, interval, guard, principal);
+    let stream = stream::unfold(init, |(state, mut interval, guard, principal)| async move {
         interval.tick().await;
         let servers: Vec<serde_json::Value> = state
             .servers
             .iter()
+            .filter(|s| can_read_server(&principal, s))
             .map(|s| {
                 let m = state.latest_metric(&s.server_id);
                 json!({
@@ -3290,7 +3455,10 @@ async fn api_event_stream(State(state): State<Arc<AppState>>) -> Response {
             "audit_events": state.store.audit_count(),
         });
         let event = Event::default().event("metrics").data(payload.to_string());
-        Some((Ok::<Event, Infallible>(event), (state, interval, guard)))
+        Some((
+            Ok::<Event, Infallible>(event),
+            (state, interval, guard, principal),
+        ))
     });
     Sse::new(stream)
         .keep_alive(

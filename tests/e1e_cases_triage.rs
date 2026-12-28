@@ -247,7 +247,8 @@ async fn e1e_player360_aggregation_masked_ip_and_audited_unmask() {
     .await;
     assert!(helper_view["player"]["ip_unmasked"].is_null());
 
-    let (_, audit) = get_json(&app, "/api/v1/audit?limit=100", &admin).await;
+    let network_admin = bearer_token(&state, "admin", "network", "");
+    let (_, audit) = get_json(&app, "/api/v1/audit?limit=100", &network_admin).await;
     let events = audit["events"].as_array().unwrap();
     assert!(
         events
