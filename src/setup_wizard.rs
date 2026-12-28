@@ -2934,21 +2934,47 @@ fn load_smod_artifact(w: &SetupWizard, plugin: &CatalogPlugin) -> Result<Vec<u8>
             format!("plugin {} has an unsafe version", plugin.id),
         ));
     }
-    let url = format!(
-        "https://github.com/darkliro/{}/releases/download/v{}/{}-{}.smod",
-        plugin.id, plugin.version, plugin.id, plugin.version
-    );
+    let candidate_urls = [
+        format!(
+            "https://github.com/darkliro/{}/releases/download/v{}/{}-v{}.smod",
+            plugin.id, plugin.version, plugin.id, plugin.version
+        ),
+        format!(
+            "https://github.com/darkliro/{}/releases/download/v{}/{}.smod",
+            plugin.id, plugin.version, plugin.id
+        ),
+        format!(
+            "https://github.com/darkliro/{}/releases/download/v{}/{}-{}.smod",
+            plugin.id, plugin.version, plugin.id, plugin.version
+        ),
+    ];
     let allowlist: Vec<String> = ALLOWED_SMOD_HOSTS
         .iter()
         .map(|h| (*h).to_string())
         .collect();
-    let (bytes, _) = resourcepacks::fetch_external_archive(&url, &allowlist, MAX_MAP_UPLOAD_BYTES)
-        .map_err(|e| {
-            WizardError::bad_request(
-                "artifact_fetch_failed",
-                format!("fetch {} failed: {}", plugin.id, e.message),
-            )
-        })?;
+    let mut fetched = None;
+    let mut last_err = None;
+    for url in &candidate_urls {
+        match resourcepacks::fetch_external_archive(url, &allowlist, MAX_MAP_UPLOAD_BYTES) {
+            Ok((bytes, _)) => {
+                fetched = Some(bytes);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e.message);
+            }
+        }
+    }
+    let bytes = fetched.ok_or_else(|| {
+        WizardError::bad_request(
+            "artifact_fetch_failed",
+            format!(
+                "fetch {} failed: {}",
+                plugin.id,
+                last_err.unwrap_or_else(|| "no matching release asset".into())
+            ),
+        )
+    })?;
     let actual = sha256_hex(&bytes);
     if !actual.eq_ignore_ascii_case(&plugin.sha256) {
         return Err(WizardError::bad_request(
