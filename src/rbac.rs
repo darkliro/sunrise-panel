@@ -123,6 +123,8 @@ impl Role {
                             | Permission::PanelModsManage
                             | Permission::PanelDatapacksRead
                             | Permission::PanelDatapacksManage
+                            | Permission::PanelResourcepacksRead
+                            | Permission::PanelResourcepacksManage
                     )
             }
             Self::Owner => true,
@@ -189,6 +191,8 @@ pub enum Permission {
     PanelModsRollout,
     PanelDatapacksRead,
     PanelDatapacksManage,
+    PanelResourcepacksRead,
+    PanelResourcepacksManage,
 }
 
 impl Permission {
@@ -245,6 +249,8 @@ impl Permission {
         Permission::PanelModsRollout,
         Permission::PanelDatapacksRead,
         Permission::PanelDatapacksManage,
+        Permission::PanelResourcepacksRead,
+        Permission::PanelResourcepacksManage,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -301,6 +307,8 @@ impl Permission {
             Self::PanelModsRollout => "panel.mods.rollout",
             Self::PanelDatapacksRead => "panel.datapacks.read",
             Self::PanelDatapacksManage => "panel.datapacks.manage",
+            Self::PanelResourcepacksRead => "panel.resourcepacks.read",
+            Self::PanelResourcepacksManage => "panel.resourcepacks.manage",
         }
     }
 
@@ -322,6 +330,8 @@ impl Permission {
                 | Self::PanelModsRollout
                 | Self::PanelDatapacksRead
                 | Self::PanelDatapacksManage
+                | Self::PanelResourcepacksRead
+                | Self::PanelResourcepacksManage
         )
     }
 }
@@ -537,6 +547,11 @@ pub fn action_permission(kind: ActionKind) -> Option<Permission> {
         | ActionKind::DatapackRemove
         | ActionKind::DatapackRollback
         | ActionKind::DatapackReload => Permission::PanelDatapacksManage,
+        ActionKind::ResourcePackUpload
+        | ActionKind::ResourcePackActivate
+        | ActionKind::ResourcePackExternalUrlSet
+        | ActionKind::ResourcePackRemove
+        | ActionKind::ResourcePackRollback => Permission::PanelResourcepacksManage,
     })
 }
 
@@ -636,6 +651,11 @@ pub fn base_action_policy(kind: ActionKind) -> ActionPolicy {
         | ActionKind::DatapackRemove
         | ActionKind::DatapackRollback
         | ActionKind::DatapackReload => (DangerLevel::Destructive, true, true),
+        ActionKind::ResourcePackUpload
+        | ActionKind::ResourcePackActivate
+        | ActionKind::ResourcePackExternalUrlSet
+        | ActionKind::ResourcePackRemove
+        | ActionKind::ResourcePackRollback => (DangerLevel::Destructive, true, true),
     };
     ActionPolicy {
         permission,

@@ -750,6 +750,11 @@ pub enum ActionKind {
     DatapackRemove,
     DatapackRollback,
     DatapackReload,
+    ResourcePackUpload,
+    ResourcePackActivate,
+    ResourcePackExternalUrlSet,
+    ResourcePackRemove,
+    ResourcePackRollback,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1644,6 +1649,51 @@ pub enum ActionInput {
         server_id: String,
         world_id: String,
     },
+    ResourcePackUpload {
+        server_id: String,
+        filename: String,
+        content_b64: String,
+        #[serde(default)]
+        sha256: Option<String>,
+        #[serde(default)]
+        base_sha256: Option<String>,
+    },
+    ResourcePackActivate {
+        server_id: String,
+        #[serde(alias = "pack_id")]
+        version_id: String,
+        #[serde(default)]
+        prompt: Option<String>,
+        #[serde(default)]
+        require_resource_pack: Option<bool>,
+        #[serde(default)]
+        base_sha256: Option<String>,
+    },
+    ResourcePackExternalUrlSet {
+        server_id: String,
+        url: String,
+        #[serde(default)]
+        sha1: Option<String>,
+        #[serde(default)]
+        prompt: Option<String>,
+        #[serde(default)]
+        require_resource_pack: Option<bool>,
+        #[serde(default)]
+        base_sha256: Option<String>,
+    },
+    ResourcePackRemove {
+        server_id: String,
+        #[serde(alias = "pack_id")]
+        version_id: String,
+        #[serde(default)]
+        base_sha256: Option<String>,
+    },
+    ResourcePackRollback {
+        server_id: String,
+        snapshot_id: String,
+        #[serde(default)]
+        base_sha256: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1722,6 +1772,11 @@ impl ActionInput {
             Self::DatapackRemove { .. } => ActionKind::DatapackRemove,
             Self::DatapackRollback { .. } => ActionKind::DatapackRollback,
             Self::DatapackReload { .. } => ActionKind::DatapackReload,
+            Self::ResourcePackUpload { .. } => ActionKind::ResourcePackUpload,
+            Self::ResourcePackActivate { .. } => ActionKind::ResourcePackActivate,
+            Self::ResourcePackExternalUrlSet { .. } => ActionKind::ResourcePackExternalUrlSet,
+            Self::ResourcePackRemove { .. } => ActionKind::ResourcePackRemove,
+            Self::ResourcePackRollback { .. } => ActionKind::ResourcePackRollback,
         }
     }
 }

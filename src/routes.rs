@@ -12,7 +12,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, Request, State};
-use axum::http::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
+use axum::http::header::{ALLOW, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -53,6 +53,7 @@ pub const ROUTE_TABLE: &[(&str, &str)] = &[
     ("GET", "/files"),
     ("GET", "/servers/{server_id}/mods"),
     ("GET", "/servers/{server_id}/datapacks"),
+    ("GET", "/servers/{server_id}/resource-packs"),
     ("GET", "/servers/{server_id}/panels"),
     ("GET", "/panels"),
     ("GET", "/panels/{panel_id}"),
@@ -74,6 +75,7 @@ pub const ROUTE_TABLE: &[(&str, &str)] = &[
     ("GET", "/api/v1/servers/{server_id}/logs/stream"),
     ("GET", "/api/v1/servers/{server_id}/mods"),
     ("GET", "/api/v1/servers/{server_id}/datapacks"),
+    ("GET", "/api/v1/servers/{server_id}/resource-packs"),
     ("GET", "/api/v1/stream"),
     ("GET", "/manifest.webmanifest"),
     ("GET", "/sw.js"),
@@ -103,6 +105,10 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/servers/{server_id}/config", get(config_page))
         .route("/servers/{server_id}/mods", get(mods_page))
         .route("/servers/{server_id}/datapacks", get(datapacks_page))
+        .route(
+            "/servers/{server_id}/resource-packs",
+            get(resourcepacks_page),
+        )
         .route("/permissions", get(permissions_page))
         .route("/files", get(files_page))
         .route("/servers/{server_id}/panels", get(server_panels_page))
@@ -184,6 +190,42 @@ pub fn app(state: Arc<AppState>) -> Router {
             "/api/v1/servers/{server_id}/datapacks/runtime",
             post(datapacks_runtime_handler),
         )
+        .route(
+            "/api/v1/servers/{server_id}/resource-packs/upload",
+            post(resourcepacks_upload_handler).layer(DefaultBodyLimit::max(96 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/resource-packs/activate",
+            post(resourcepacks_activate_handler),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/resource-packs/external-url",
+            post(resourcepacks_external_url_handler),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/resource-packs/remove",
+            post(resourcepacks_remove_handler),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/resource-packs/rollback",
+            post(resourcepacks_rollback_handler),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/resource-packs/properties/preview",
+            post(resourcepacks_properties_preview_handler),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/resource-packs/{version_id}/download",
+            get(resourcepacks_download_server_handler),
+        )
+        .route(
+            "/api/v1/resource-packs/{version_id}/download",
+            get(resourcepacks_download_global_handler),
+        )
+        .route(
+            "/resource-packs/{version_id}/download",
+            get(resourcepacks_download_global_handler),
+        )
         .route("/api/v1/servers/{server_id}/metrics", get(api_metrics))
         .route("/api/v1/servers/{server_id}/logs", get(api_logs))
         .route(
@@ -194,6 +236,10 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/servers/{server_id}/datapacks",
             get(api_datapacks_view),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/resource-packs",
+            get(api_resourcepacks_view),
         )
         .route("/api/v1/stream", get(api_event_stream))
         .route("/manifest.webmanifest", get(manifest))
@@ -282,6 +328,16 @@ fn is_f2_datapacks_mutation_path(path: &str) -> bool {
             || path.ends_with("/datapacks/runtime"))
 }
 
+fn is_f3_resourcepacks_mutation_path(path: &str) -> bool {
+    path.starts_with("/api/v1/servers/")
+        && (path.ends_with("/resource-packs/upload")
+            || path.ends_with("/resource-packs/activate")
+            || path.ends_with("/resource-packs/external-url")
+            || path.ends_with("/resource-packs/remove")
+            || path.ends_with("/resource-packs/rollback")
+            || path.ends_with("/resource-packs/properties/preview"))
+}
+
 /// Typed POST action/ingest routes are the only mutating routes; everything else stays closed.
 async fn method_guard(request: Request, next: Next) -> Response {
     let method = request.method().clone();
@@ -291,7 +347,8 @@ async fn method_guard(request: Request, next: Next) -> Response {
             || is_e1c_mutation_path(&path)
             || is_e1d_ingest_path(&path)
             || is_e1f_mods_mutation_path(&path)
-            || is_f2_datapacks_mutation_path(&path))
+            || is_f2_datapacks_mutation_path(&path)
+            || is_f3_resourcepacks_mutation_path(&path))
     {
         return next.run(request).await;
     }
@@ -2563,6 +2620,593 @@ async fn datapacks_runtime_handler(
         })),
     )
         .into_response()
+}
+
+async fn resourcepacks_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+) -> Response {
+    let Some(server) = state.server(&server_id) else {
+        return not_found_page(&state, &identity, &format!("unknown server {server_id}"));
+    };
+    if !can_at_server(
+        &state,
+        &principal,
+        Permission::PanelResourcepacksRead,
+        &server_id,
+    ) {
+        return forbidden_page(&state, &identity, "panel.resourcepacks.read is required");
+    }
+    let view = match state.resourcepacks_view(&server_id) {
+        Ok(v) => v,
+        Err(e) => {
+            let status =
+                StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let content = format!(
+                "<header class=\"page-head\"><h1>Resource Packs Manager · {sid}</h1></header>\
+<section class=\"card\"><h1>Resource packs error</h1><p>{msg}</p></section>",
+                sid = html::esc(&server_id),
+                msg = html::clean(&e.message, 300),
+            );
+            return (
+                status,
+                render(
+                    &state,
+                    &identity,
+                    "Resource Packs Manager",
+                    "servers",
+                    &content,
+                ),
+            )
+                .into_response();
+        }
+    };
+    let version_rows: String = if view.versions.is_empty() {
+        "<tr><td colspan=\"8\" class=\"muted\">No hosted resource pack versions yet.</td></tr>"
+            .into()
+    } else {
+        view.versions
+            .iter()
+            .map(|v| {
+                let active = if v.active {
+                    html::badge("ok", "active")
+                } else {
+                    html::badge("unknown", "inactive")
+                };
+                format!(
+                    "<tr><td><code>{id}</code></td><td>{file}</td><td>{active}</td><td><a href=\"{dl}\">download</a></td><td><code>{sha1}</code></td><td><code>{sha256}</code></td><td>{fmt}</td><td>{size} · {desc}</td></tr>",
+                    id = html::esc(&v.version_id),
+                    file = html::clean(&v.filename, 160),
+                    active = active,
+                    dl = html::esc(&v.download_path),
+                    sha1 = html::esc(&v.sha1),
+                    sha256 = html::esc(&v.sha256),
+                    fmt = v.pack_format,
+                    size = html::bytes_human(v.size_bytes),
+                    desc = html::clean(&v.description, 200),
+                )
+            })
+            .collect()
+    };
+    let snapshot_rows: String = if view.snapshots.is_empty() {
+        "<tr><td colspan=\"5\" class=\"muted\">No pre-change snapshots yet.</td></tr>".into()
+    } else {
+        view.snapshots
+            .iter()
+            .map(|s| {
+                format!(
+                    "<tr><td><code>{id}</code></td><td>{ts}</td><td>{reason}</td><td><code>{sha}</code></td><td>{size}</td></tr>",
+                    id = html::esc(&s.snapshot_id),
+                    ts = html::fmt_ts(s.created_at_ms),
+                    reason = html::clean(&s.reason, 120),
+                    sha = html::esc(&s.properties_sha256),
+                    size = html::bytes_human(s.size_bytes),
+                )
+            })
+            .collect()
+    };
+    let active_url = view
+        .resource_pack
+        .as_deref()
+        .map(|u| format!("<code>{}</code>", html::esc(u)))
+        .unwrap_or_else(|| "<span class=\"muted\">unset</span>".into());
+    let active_sha1 = view
+        .resource_pack_sha1
+        .as_deref()
+        .map(|u| format!("<code>{}</code>", html::esc(u)))
+        .unwrap_or_else(|| "<span class=\"muted\">unset</span>".into());
+    let external_badge = if view.external_fetch_enabled {
+        html::badge("warn", "external fetch enabled")
+    } else {
+        html::badge("ok", "external fetch disabled")
+    };
+    let content = format!(
+        "<header class=\"page-head\"><h1>Resource Packs Manager · {sid}</h1><p>{label} · revision {rev} · {external_badge}</p></header>\
+<section class=\"card\"><div class=\"card-head\"><h2>Active resource pack</h2></div><dl class=\"kv\"><dt>resource-pack</dt><dd>{url}</dd><dt>resource-pack-sha1</dt><dd>{sha1}</dd><dt>require-resource-pack</dt><dd>{require}</dd></dl><p class=\"muted\">Changing the resource pack requires players to reconnect (or restart their client) before the new pack is downloaded. With <code>require-resource-pack=true</code>, players who decline or fail the download are disconnected until they accept the pack.</p></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Hosted versions</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Version</th><th scope=\"col\">Filename</th><th scope=\"col\">State</th><th scope=\"col\">Download</th><th scope=\"col\">SHA-1</th><th scope=\"col\">SHA-256</th><th scope=\"col\">Format</th><th scope=\"col\">Size / description</th></tr></thead><tbody>{version_rows}</tbody></table></div><p class=\"muted\">Hosted archives are immutable, content-versioned and stored under an opaque ID. The currently active version cannot be deleted until <code>server.properties</code> points elsewhere.</p></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>External URL form</h2></div><form method=\"post\" action=\"/api/v1/servers/{sid}/resource-packs/external-url\" class=\"resource-pack-form\"><p><label>External HTTPS URL <input type=\"url\" name=\"url\" maxlength=\"2048\" required value=\"{url_value}\"></label></p><p><label>SHA-1 (40 hex) <input type=\"text\" name=\"sha1\" maxlength=\"40\" value=\"{sha1_value}\"></label></p><p><label>Prompt <input type=\"text\" name=\"resource-pack-prompt\" maxlength=\"512\"></label></p><p><label><input type=\"checkbox\" name=\"require_resource_pack\" value=\"true\"> Require resource pack</label></p><input type=\"hidden\" name=\"base_sha256\" value=\"{prop_sha}\"><input type=\"hidden\" name=\"expected_revision\" value=\"{rev}\"><p class=\"muted\">Strict HTTPS-only, allowlisted hosts ({hosts}). External fetching is {fetch_state}; lockout guard requires a verified archive and matching SHA-1 whenever require-resource-pack=true.</p><button type=\"submit\">Set external URL</button></form></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Preview diff</h2></div><p class=\"muted\">POST <code>/api/v1/servers/{sid}/resource-packs/properties/preview</code> with <code>base_sha256</code> to preview the lossless diff before applying. Secrets such as <code>rcon.password</code> are always redacted in previews and audit; CR/LF/NUL injection is rejected.</p><pre class=\"evidence-body\">{redacted}</pre><p><a href=\"/api/v1/servers/{sid}/resource-packs\">JSON view</a></p></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Rollback</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Snapshot</th><th scope=\"col\">Created</th><th scope=\"col\">Reason</th><th scope=\"col\">Properties SHA-256</th><th scope=\"col\">Size</th></tr></thead><tbody>{snapshot_rows}</tbody></table></div><p class=\"muted\">Use <code>resource_pack_rollback</code> with <code>snapshot_id</code>, <code>base_sha256</code>, <code>expected_revision</code>, step-up and reason. Rollback verifies the snapshot SHA-256, preserves mode/permissions and fsyncs the parent directory.</p></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Actions API</h2></div><p class=\"muted\">Typed actions <code>resource_pack_upload</code>, <code>resource_pack_activate</code>, <code>resource_pack_external_url_set</code>, <code>resource_pack_remove</code> and <code>resource_pack_rollback</code> are closed, destructive, require a reason, bounded step-up, <code>expected_revision</code>, <code>base_sha256</code> CAS and audit-before-apply.</p></section>",
+        sid = html::esc(&server_id),
+        label = html::clean(&server.label, 100),
+        rev = view.revision,
+        external_badge = external_badge,
+        url = active_url,
+        sha1 = active_sha1,
+        require = if view.require_resource_pack {
+            "true"
+        } else {
+            "false"
+        },
+        url_value = html::esc(view.resource_pack.as_deref().unwrap_or("")),
+        sha1_value = html::esc(view.resource_pack_sha1.as_deref().unwrap_or("")),
+        prop_sha = html::esc(&view.properties_sha256),
+        hosts = html::clean(&view.external_host_allowlist.join(", "), 200),
+        fetch_state = if view.external_fetch_enabled {
+            "enabled by explicit privileged config"
+        } else {
+            "disabled by default"
+        },
+        redacted = html::clean(&view.properties_redacted, 8192),
+    );
+    render(
+        &state,
+        &identity,
+        &format!("Resource Packs Manager · {server_id}"),
+        "servers",
+        &content,
+    )
+    .into_response()
+}
+
+async fn api_resourcepacks_view(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) = require_server_permission(
+        &state,
+        &principal,
+        Permission::PanelResourcepacksRead,
+        &server_id,
+    ) {
+        return res;
+    }
+    match state.resourcepacks_view(&server_id) {
+        Ok(view) => (
+            StatusCode::OK,
+            Json(json!({ "schema_version": 1, "resourcepacks": view })),
+        )
+            .into_response(),
+        Err(e) => {
+            let status =
+                StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            api_error(status, e.code.as_str(), &e.message)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResourcePackUploadBody {
+    filename: String,
+    content_b64: String,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    base_sha256: Option<String>,
+    reason: String,
+    expected_revision: u64,
+    idempotency_key: String,
+    #[serde(default)]
+    step_up_token: Option<String>,
+}
+
+async fn resourcepacks_upload_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    body: Result<Json<ResourcePackUploadBody>, JsonRejection>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    let Ok(Json(body)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed resource pack upload request body",
+        );
+    };
+    let request = ActionRequest {
+        schema_version: 1,
+        panel_id: "resourcepacks.panel".into(),
+        action_id: "upload".into(),
+        kind: wire::ActionKind::ResourcePackUpload,
+        target: wire::ActionTarget::Server {
+            server_id: server_id.clone(),
+        },
+        expected_revision: body.expected_revision,
+        idempotency_key: body.idempotency_key,
+        reason: Some(body.reason),
+        step_up_token: body.step_up_token,
+        input: wire::ActionInput::ResourcePackUpload {
+            server_id,
+            filename: body.filename,
+            content_b64: body.content_b64,
+            sha256: body.sha256,
+            base_sha256: body.base_sha256,
+        },
+    };
+    finish_action_response(&state, &principal, &request)
+}
+
+fn finish_action_response(
+    state: &AppState,
+    principal: &Principal,
+    request: &ActionRequest,
+) -> Response {
+    let outcome = state.execute_mutation(principal, request);
+    let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(outcome.body)).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResourcePackActivateBody {
+    #[serde(alias = "pack_id")]
+    version_id: String,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    require_resource_pack: Option<bool>,
+    #[serde(default)]
+    base_sha256: Option<String>,
+    reason: String,
+    expected_revision: u64,
+    idempotency_key: String,
+    #[serde(default)]
+    step_up_token: Option<String>,
+}
+
+async fn resourcepacks_activate_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    body: Result<Json<ResourcePackActivateBody>, JsonRejection>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    let Ok(Json(body)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed resource pack activate request body",
+        );
+    };
+    let request = ActionRequest {
+        schema_version: 1,
+        panel_id: "resourcepacks.panel".into(),
+        action_id: "activate".into(),
+        kind: wire::ActionKind::ResourcePackActivate,
+        target: wire::ActionTarget::Server {
+            server_id: server_id.clone(),
+        },
+        expected_revision: body.expected_revision,
+        idempotency_key: body.idempotency_key,
+        reason: Some(body.reason),
+        step_up_token: body.step_up_token,
+        input: wire::ActionInput::ResourcePackActivate {
+            server_id,
+            version_id: body.version_id,
+            prompt: body.prompt,
+            require_resource_pack: body.require_resource_pack,
+            base_sha256: body.base_sha256,
+        },
+    };
+    finish_action_response(&state, &principal, &request)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResourcePackExternalUrlBody {
+    url: String,
+    #[serde(default)]
+    sha1: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    require_resource_pack: Option<bool>,
+    #[serde(default)]
+    base_sha256: Option<String>,
+    reason: String,
+    expected_revision: u64,
+    idempotency_key: String,
+    #[serde(default)]
+    step_up_token: Option<String>,
+}
+
+async fn resourcepacks_external_url_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    body: Result<Json<ResourcePackExternalUrlBody>, JsonRejection>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    let Ok(Json(body)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed resource pack external URL request body",
+        );
+    };
+    let request = ActionRequest {
+        schema_version: 1,
+        panel_id: "resourcepacks.panel".into(),
+        action_id: "external-url".into(),
+        kind: wire::ActionKind::ResourcePackExternalUrlSet,
+        target: wire::ActionTarget::Server {
+            server_id: server_id.clone(),
+        },
+        expected_revision: body.expected_revision,
+        idempotency_key: body.idempotency_key,
+        reason: Some(body.reason),
+        step_up_token: body.step_up_token,
+        input: wire::ActionInput::ResourcePackExternalUrlSet {
+            server_id,
+            url: body.url,
+            sha1: body.sha1,
+            prompt: body.prompt,
+            require_resource_pack: body.require_resource_pack,
+            base_sha256: body.base_sha256,
+        },
+    };
+    finish_action_response(&state, &principal, &request)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResourcePackRemoveBody {
+    #[serde(alias = "pack_id")]
+    version_id: String,
+    #[serde(default)]
+    base_sha256: Option<String>,
+    reason: String,
+    expected_revision: u64,
+    idempotency_key: String,
+    #[serde(default)]
+    step_up_token: Option<String>,
+}
+
+async fn resourcepacks_remove_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    body: Result<Json<ResourcePackRemoveBody>, JsonRejection>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    let Ok(Json(body)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed resource pack remove request body",
+        );
+    };
+    let request = ActionRequest {
+        schema_version: 1,
+        panel_id: "resourcepacks.panel".into(),
+        action_id: "remove".into(),
+        kind: wire::ActionKind::ResourcePackRemove,
+        target: wire::ActionTarget::Server {
+            server_id: server_id.clone(),
+        },
+        expected_revision: body.expected_revision,
+        idempotency_key: body.idempotency_key,
+        reason: Some(body.reason),
+        step_up_token: body.step_up_token,
+        input: wire::ActionInput::ResourcePackRemove {
+            server_id,
+            version_id: body.version_id,
+            base_sha256: body.base_sha256,
+        },
+    };
+    finish_action_response(&state, &principal, &request)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResourcePackRollbackBody {
+    snapshot_id: String,
+    #[serde(default)]
+    base_sha256: Option<String>,
+    reason: String,
+    expected_revision: u64,
+    idempotency_key: String,
+    #[serde(default)]
+    step_up_token: Option<String>,
+}
+
+async fn resourcepacks_rollback_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    body: Result<Json<ResourcePackRollbackBody>, JsonRejection>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    let Ok(Json(body)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed resource pack rollback request body",
+        );
+    };
+    let request = ActionRequest {
+        schema_version: 1,
+        panel_id: "resourcepacks.panel".into(),
+        action_id: "rollback".into(),
+        kind: wire::ActionKind::ResourcePackRollback,
+        target: wire::ActionTarget::Server {
+            server_id: server_id.clone(),
+        },
+        expected_revision: body.expected_revision,
+        idempotency_key: body.idempotency_key,
+        reason: Some(body.reason),
+        step_up_token: body.step_up_token,
+        input: wire::ActionInput::ResourcePackRollback {
+            server_id,
+            snapshot_id: body.snapshot_id,
+            base_sha256: body.base_sha256,
+        },
+    };
+    finish_action_response(&state, &principal, &request)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResourcePackPropertiesPreviewBody {
+    #[serde(default)]
+    resource_pack: Option<String>,
+    #[serde(default)]
+    resource_pack_sha1: Option<String>,
+    #[serde(default)]
+    resource_pack_prompt: Option<String>,
+    #[serde(default)]
+    require_resource_pack: Option<bool>,
+    base_sha256: String,
+}
+
+async fn resourcepacks_properties_preview_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    body: Result<Json<ResourcePackPropertiesPreviewBody>, JsonRejection>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) = require_server_permission(
+        &state,
+        &principal,
+        Permission::PanelResourcepacksManage,
+        &server_id,
+    ) {
+        return res;
+    }
+    let Ok(Json(body)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed resource pack preview request body",
+        );
+    };
+    let patch = crate::resourcepacks::ServerPropertiesPatch {
+        resource_pack: body.resource_pack,
+        resource_pack_sha1: body.resource_pack_sha1,
+        resource_pack_prompt: body.resource_pack_prompt,
+        require_resource_pack: body.require_resource_pack,
+    };
+    match state.preview_resourcepack_properties(&server_id, &patch, &body.base_sha256) {
+        Ok(preview) => (
+            StatusCode::OK,
+            Json(json!({ "schema_version": 1, "preview": preview })),
+        )
+            .into_response(),
+        Err(e) => {
+            let status =
+                StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            api_error(status, e.code.as_str(), &e.message)
+        }
+    }
+}
+
+fn resourcepack_download_response(
+    state: &AppState,
+    principal: &Principal,
+    server_id: &str,
+    version_id: &str,
+) -> Response {
+    if state.server(server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) = require_server_permission(
+        state,
+        principal,
+        Permission::PanelResourcepacksRead,
+        server_id,
+    ) {
+        return res;
+    }
+    match state.resourcepacks_download(server_id, version_id) {
+        Ok((version, bytes)) => {
+            let disposition = crate::resourcepacks::content_disposition(&version.filename);
+            let Ok(disposition_value) = HeaderValue::from_str(&disposition) else {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "could not encode download filename",
+                );
+            };
+            let headers = [
+                (CONTENT_TYPE, HeaderValue::from_static("application/zip")),
+                (
+                    axum::http::header::HeaderName::from_static("x-content-type-options"),
+                    HeaderValue::from_static("nosniff"),
+                ),
+                (CONTENT_DISPOSITION, disposition_value),
+                (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            ];
+            (StatusCode::OK, headers, bytes).into_response()
+        }
+        Err(e) => {
+            let status =
+                StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            api_error(status, e.code.as_str(), &e.message)
+        }
+    }
+}
+
+async fn resourcepacks_download_server_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path((server_id, version_id)): Path<(String, String)>,
+) -> Response {
+    resourcepack_download_response(&state, &principal, &server_id, &version_id)
+}
+
+async fn resourcepacks_download_global_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(version_id): Path<String>,
+) -> Response {
+    let server_id = match state.resourcepack_find_server(&version_id) {
+        Ok(Some(server_id)) => server_id,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "resource pack version not found",
+            );
+        }
+        Err(e) => {
+            let status =
+                StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            return api_error(status, e.code.as_str(), &e.message);
+        }
+    };
+    resourcepack_download_response(&state, &principal, &server_id, &version_id)
 }
 
 async fn evidence_page(

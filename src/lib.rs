@@ -18,6 +18,7 @@ pub mod mutations;
 pub mod permissions;
 pub mod proxy;
 pub mod rbac;
+pub mod resourcepacks;
 pub mod rollback;
 pub mod rolling;
 pub mod routes;

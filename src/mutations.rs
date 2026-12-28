@@ -33,6 +33,10 @@ use crate::rbac::{
     self, ActorAssertion, AssertionExpectation, Authorization, Permission, PluginActionClaim,
     ReplayCache, TargetScope,
 };
+use crate::resourcepacks::{
+    self, ResourcePackVersion, ResourcepacksError, ResourcepacksManager, ResourcepacksPlan,
+    ResourcepacksView,
+};
 use crate::rollback::{
     self, PreviewKind, PreviewRequest, PreviewResponse, PreviewToken, RollbackPlanEntry,
     RollbackState,
@@ -265,6 +269,9 @@ enum StateMutation {
     ApplyDatapacks {
         plan: DatapacksPlan,
     },
+    ApplyResourcepacks {
+        plan: ResourcepacksPlan,
+    },
 }
 
 struct PreparedAction {
@@ -308,6 +315,7 @@ pub struct MutationEngine {
     config_root: PathBuf,
     mods: ModsManager,
     datapacks: DatapacksManager,
+    resourcepacks: ResourcepacksManager,
     assertion_secret: Vec<u8>,
     assertion_replay: ReplayCache,
     pub policy_version: u64,
@@ -355,6 +363,7 @@ impl Default for MutationEngine {
             config_root: PathBuf::from("data/server/config"),
             mods: ModsManager::default(),
             datapacks: DatapacksManager::default(),
+            resourcepacks: ResourcepacksManager::default(),
             assertion_secret: secret,
             assertion_replay: ReplayCache::new(),
             policy_version: rbac::PANEL_POLICY_VERSION,
@@ -457,6 +466,11 @@ pub fn action_kind_name(kind: ActionKind) -> &'static str {
         ActionKind::DatapackRemove => "datapack_remove",
         ActionKind::DatapackRollback => "datapack_rollback",
         ActionKind::DatapackReload => "datapack_reload",
+        ActionKind::ResourcePackUpload => "resource_pack_upload",
+        ActionKind::ResourcePackActivate => "resource_pack_activate",
+        ActionKind::ResourcePackExternalUrlSet => "resource_pack_external_url_set",
+        ActionKind::ResourcePackRemove => "resource_pack_remove",
+        ActionKind::ResourcePackRollback => "resource_pack_rollback",
     }
 }
 
@@ -1438,6 +1452,16 @@ impl MutationEngine {
                         return self.datapacks_apply_failed(store, &audit, &e, &request.action_id);
                     }
                 }
+                StateMutation::ApplyResourcepacks { plan } => {
+                    if let Err(e) = self.resourcepacks.apply_plan(&plan) {
+                        return self.resourcepacks_apply_failed(
+                            store,
+                            &audit,
+                            &e,
+                            &request.action_id,
+                        );
+                    }
+                }
             }
         }
         self.consume_preview_for_request(request);
@@ -1756,6 +1780,13 @@ impl MutationEngine {
             | ActionInput::DatapackRollback { .. }
             | ActionInput::DatapackReload { .. } => {
                 self.prepare_datapacks_action(request, target_scope, now)
+            }
+            ActionInput::ResourcePackUpload { .. }
+            | ActionInput::ResourcePackActivate { .. }
+            | ActionInput::ResourcePackExternalUrlSet { .. }
+            | ActionInput::ResourcePackRemove { .. }
+            | ActionInput::ResourcePackRollback { .. } => {
+                self.prepare_resourcepacks_action(request, target_scope, now)
             }
             ActionInput::ConsoleCommand { .. }
             | ActionInput::FileWrite { .. }
@@ -2671,6 +2702,408 @@ impl MutationEngine {
                 ))
             }
             _ => Err(MutationError::invalid("not a datapacks action")),
+        }
+    }
+
+    fn require_resourcepacks_scope(
+        &self,
+        target_scope: &TargetScope,
+        server_id: &str,
+    ) -> Result<(), MutationError> {
+        match target_scope {
+            TargetScope::Server {
+                server_id: scope_server,
+                ..
+            } if scope_server == server_id => Ok(()),
+            _ => Err(MutationError::invalid(
+                "target scope mismatch for resourcepacks action",
+            )),
+        }
+    }
+
+    fn prepare_resourcepacks_action(
+        &self,
+        request: &ActionRequest,
+        target_scope: &TargetScope,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        match &request.input {
+            ActionInput::ResourcePackUpload {
+                server_id,
+                filename,
+                content_b64,
+                sha256,
+                base_sha256,
+            } => {
+                resourcepacks::validate_server_id(server_id).map_err(resourcepacks_error)?;
+                self.require_resourcepacks_scope(target_scope, server_id)?;
+                let base_sha = require_base_sha256(base_sha256.as_deref())?;
+                let bytes =
+                    resourcepacks::decode_upload_b64(content_b64).map_err(resourcepacks_error)?;
+                if let Some(expected) = sha256.as_deref()
+                    && !expected.trim().is_empty()
+                {
+                    if !resourcepacks::is_sha256_hex(expected.trim()) {
+                        return Err(MutationError::invalid(
+                            "sha256 must be an exact 64-hex digest",
+                        ));
+                    }
+                    if sha256_hex(&bytes) != expected.trim().to_ascii_lowercase() {
+                        return Err(MutationError::invalid("upload sha256 mismatch"));
+                    }
+                }
+                let validated = resourcepacks::validate_resource_pack_archive(filename, &bytes)
+                    .map_err(resourcepacks_error)?;
+                let current = self
+                    .resourcepacks
+                    .state(server_id)
+                    .map_err(resourcepacks_error)?;
+                let props = self
+                    .resourcepacks
+                    .read_properties(server_id)
+                    .map_err(resourcepacks_error)?;
+                if base_sha != current.state_sha256() && base_sha != props.sha256 {
+                    return Err(MutationError::new(
+                        409,
+                        ErrorCode::Conflict,
+                        "base_sha256 does not match the current resource pack state",
+                    ));
+                }
+                let key = format!("resourcepacks:{server_id}");
+                let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+                let version_id = resourcepacks::new_version_id(now);
+                let version = ResourcePackVersion {
+                    version_id: version_id.clone(),
+                    filename: validated.filename.clone(),
+                    sha1: validated.sha1.clone(),
+                    sha256: validated.sha256.clone(),
+                    size_bytes: validated.size_bytes,
+                    pack_format: validated.pack_format,
+                    description: validated.description.clone(),
+                    entry_count: validated.entry_count,
+                    created_at_ms: now,
+                };
+                let mut after = current.clone();
+                after.versions.insert(version_id.clone(), version.clone());
+                after.revision = new_revision;
+                let before_json = serde_json::to_string(&current).unwrap_or_default();
+                let after_json = serde_json::to_string(&after).unwrap_or_default();
+                let result = json!({
+                    "server_id": server_id,
+                    "version_id": version_id,
+                    "filename": version.filename,
+                    "sha1": version.sha1,
+                    "sha256": version.sha256,
+                    "size_bytes": version.size_bytes,
+                    "pack_format": version.pack_format,
+                    "description": version.description,
+                    "entry_count": version.entry_count,
+                    "revision": new_revision,
+                });
+                Ok(PreparedAction {
+                    before_sha: current.state_sha256(),
+                    after_sha: after.state_sha256(),
+                    new_revision,
+                    result,
+                    mutations: vec![
+                        StateMutation::ApplyResourcepacks {
+                            plan: ResourcepacksPlan::Upload {
+                                server_id: server_id.clone(),
+                                version,
+                                archive_bytes: bytes,
+                                new_revision,
+                            },
+                        },
+                        StateMutation::SetRevision {
+                            key,
+                            revision: new_revision,
+                        },
+                    ],
+                    diff_before: before_json,
+                    diff_after: after_json,
+                })
+            }
+            ActionInput::ResourcePackActivate {
+                server_id,
+                version_id,
+                prompt,
+                require_resource_pack,
+                base_sha256,
+            } => {
+                resourcepacks::validate_server_id(server_id).map_err(resourcepacks_error)?;
+                self.require_resourcepacks_scope(target_scope, server_id)?;
+                let base_sha = require_base_sha256(base_sha256.as_deref())?;
+                let (base, after_doc, mut after_state, version) = self
+                    .resourcepacks
+                    .compute_activate(
+                        server_id,
+                        version_id,
+                        prompt.as_deref(),
+                        *require_resource_pack,
+                        &base_sha,
+                    )
+                    .map_err(resourcepacks_error)?;
+                let key = format!("resourcepacks:{server_id}");
+                let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+                after_state.revision = new_revision;
+                let after_text = after_doc.render();
+                let new_sha = sha256_hex(after_text.as_bytes());
+                let snapshot_id = resourcepacks::new_snapshot_id(now);
+                let changes = properties_changes(
+                    &base.doc,
+                    &after_doc,
+                    prompt.is_some(),
+                    require_resource_pack.is_some(),
+                );
+                let result = json!({
+                    "server_id": server_id,
+                    "version_id": version_id,
+                    "resource_pack_url": format!(
+                        "{}/resource-packs/{}/download",
+                        self.resourcepacks.public_origin(),
+                        version_id
+                    ),
+                    "resource_pack_sha1": version.sha1,
+                    "revision": new_revision,
+                    "snapshot_id": snapshot_id,
+                    "before_sha256": base.sha256,
+                    "after_sha256": new_sha,
+                    "changes": changes,
+                    "diff_before": base.doc.redacted_text(),
+                    "diff_after": after_doc.redacted_text(),
+                });
+                Ok(PreparedAction {
+                    before_sha: base.sha256.clone(),
+                    after_sha: new_sha,
+                    new_revision,
+                    result,
+                    mutations: vec![
+                        StateMutation::ApplyResourcepacks {
+                            plan: ResourcepacksPlan::Activate {
+                                server_id: server_id.clone(),
+                                version_id: version_id.clone(),
+                                prompt: prompt.clone(),
+                                require_resource_pack: *require_resource_pack,
+                                base_sha256: base_sha,
+                                snapshot_id,
+                                reason: request.reason.clone().unwrap_or_default(),
+                                new_revision,
+                            },
+                        },
+                        StateMutation::SetRevision {
+                            key,
+                            revision: new_revision,
+                        },
+                    ],
+                    diff_before: base.doc.redacted_text(),
+                    diff_after: after_doc.redacted_text(),
+                })
+            }
+            ActionInput::ResourcePackExternalUrlSet {
+                server_id,
+                url,
+                sha1,
+                prompt,
+                require_resource_pack,
+                base_sha256,
+            } => {
+                resourcepacks::validate_server_id(server_id).map_err(resourcepacks_error)?;
+                self.require_resourcepacks_scope(target_scope, server_id)?;
+                let base_sha = require_base_sha256(base_sha256.as_deref())?;
+                let (base, after_doc, mut after_state, external) = self
+                    .resourcepacks
+                    .compute_external(
+                        server_id,
+                        url,
+                        sha1.as_deref(),
+                        prompt.as_deref(),
+                        *require_resource_pack,
+                        &base_sha,
+                    )
+                    .map_err(resourcepacks_error)?;
+                let key = format!("resourcepacks:{server_id}");
+                let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+                after_state.revision = new_revision;
+                let after_text = after_doc.render();
+                let new_sha = sha256_hex(after_text.as_bytes());
+                let snapshot_id = resourcepacks::new_snapshot_id(now);
+                let changes = properties_changes(
+                    &base.doc,
+                    &after_doc,
+                    prompt.is_some(),
+                    require_resource_pack.is_some(),
+                );
+                let result = json!({
+                    "server_id": server_id,
+                    "url": external.url,
+                    "sha1": external.sha1,
+                    "verified": external.verified,
+                    "revision": new_revision,
+                    "snapshot_id": snapshot_id,
+                    "before_sha256": base.sha256,
+                    "after_sha256": new_sha,
+                    "changes": changes,
+                    "diff_before": base.doc.redacted_text(),
+                    "diff_after": after_doc.redacted_text(),
+                });
+                Ok(PreparedAction {
+                    before_sha: base.sha256.clone(),
+                    after_sha: new_sha,
+                    new_revision,
+                    result,
+                    mutations: vec![
+                        StateMutation::ApplyResourcepacks {
+                            plan: ResourcepacksPlan::ExternalUrlSet {
+                                server_id: server_id.clone(),
+                                external,
+                                base_sha256: base_sha,
+                                snapshot_id,
+                                reason: request.reason.clone().unwrap_or_default(),
+                                new_revision,
+                            },
+                        },
+                        StateMutation::SetRevision {
+                            key,
+                            revision: new_revision,
+                        },
+                    ],
+                    diff_before: base.doc.redacted_text(),
+                    diff_after: after_doc.redacted_text(),
+                })
+            }
+            ActionInput::ResourcePackRemove {
+                server_id,
+                version_id,
+                base_sha256,
+            } => {
+                resourcepacks::validate_server_id(server_id).map_err(resourcepacks_error)?;
+                self.require_resourcepacks_scope(target_scope, server_id)?;
+                let base_sha = require_base_sha256(base_sha256.as_deref())?;
+                let current = self
+                    .resourcepacks
+                    .state(server_id)
+                    .map_err(resourcepacks_error)?;
+                let props = self
+                    .resourcepacks
+                    .read_properties(server_id)
+                    .map_err(resourcepacks_error)?;
+                if base_sha != current.state_sha256() && base_sha != props.sha256 {
+                    return Err(MutationError::new(
+                        409,
+                        ErrorCode::Conflict,
+                        "base_sha256 does not match the current resource pack state",
+                    ));
+                }
+                resourcepacks::validate_version_id(version_id).map_err(resourcepacks_error)?;
+                if !current.versions.contains_key(version_id) {
+                    return Err(MutationError::new(
+                        404,
+                        ErrorCode::NotFound,
+                        "resource pack version not found",
+                    ));
+                }
+                if current.active_version_id.as_deref() == Some(version_id.as_str()) {
+                    return Err(MutationError::new(
+                        409,
+                        ErrorCode::Conflict,
+                        "cannot delete the currently active resource pack version; point server.properties elsewhere first",
+                    ));
+                }
+                if let Some(url) = props.doc.get("resource-pack")
+                    && url.contains(&format!("/resource-packs/{version_id}/download"))
+                {
+                    return Err(MutationError::new(
+                        409,
+                        ErrorCode::Conflict,
+                        "cannot delete a resource pack version referenced by server.properties",
+                    ));
+                }
+                let key = format!("resourcepacks:{server_id}");
+                let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+                let mut after = current.clone();
+                after.versions.remove(version_id);
+                after.revision = new_revision;
+                let result = json!({
+                    "server_id": server_id,
+                    "version_id": version_id,
+                    "revision": new_revision,
+                });
+                Ok(PreparedAction {
+                    before_sha: current.state_sha256(),
+                    after_sha: after.state_sha256(),
+                    new_revision,
+                    result,
+                    mutations: vec![
+                        StateMutation::ApplyResourcepacks {
+                            plan: ResourcepacksPlan::Remove {
+                                server_id: server_id.clone(),
+                                version_id: version_id.clone(),
+                                new_revision,
+                            },
+                        },
+                        StateMutation::SetRevision {
+                            key,
+                            revision: new_revision,
+                        },
+                    ],
+                    diff_before: serde_json::to_string(&current).unwrap_or_default(),
+                    diff_after: serde_json::to_string(&after).unwrap_or_default(),
+                })
+            }
+            ActionInput::ResourcePackRollback {
+                server_id,
+                snapshot_id,
+                base_sha256,
+            } => {
+                resourcepacks::validate_server_id(server_id).map_err(resourcepacks_error)?;
+                self.require_resourcepacks_scope(target_scope, server_id)?;
+                let base_sha = require_base_sha256(base_sha256.as_deref())?;
+                let (base, restored_doc, mut after_state, _record, _bytes) = self
+                    .resourcepacks
+                    .compute_rollback(server_id, snapshot_id, &base_sha)
+                    .map_err(resourcepacks_error)?;
+                let key = format!("resourcepacks:{server_id}");
+                let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+                after_state.revision = new_revision;
+                let pre_snapshot_id = resourcepacks::new_snapshot_id(now);
+                let restored_text = restored_doc.render();
+                let new_sha = sha256_hex(restored_text.as_bytes());
+                let result = json!({
+                    "server_id": server_id,
+                    "restored_snapshot_id": snapshot_id,
+                    "snapshot_id": pre_snapshot_id,
+                    "revision": new_revision,
+                    "before_sha256": base.sha256,
+                    "after_sha256": new_sha,
+                    "diff_before": base.doc.redacted_text(),
+                    "diff_after": restored_doc.redacted_text(),
+                });
+                Ok(PreparedAction {
+                    before_sha: base.sha256.clone(),
+                    after_sha: new_sha,
+                    new_revision,
+                    result,
+                    mutations: vec![
+                        StateMutation::ApplyResourcepacks {
+                            plan: ResourcepacksPlan::Rollback {
+                                server_id: server_id.clone(),
+                                snapshot_id: snapshot_id.clone(),
+                                pre_snapshot_id,
+                                base_sha256: base_sha,
+                                reason: request.reason.clone().unwrap_or_default(),
+                                new_revision,
+                            },
+                        },
+                        StateMutation::SetRevision {
+                            key,
+                            revision: new_revision,
+                        },
+                    ],
+                    diff_before: base.doc.redacted_text(),
+                    diff_after: restored_doc.redacted_text(),
+                })
+            }
+            _ => Err(MutationError::invalid("not a resourcepacks action")),
         }
     }
 
@@ -4461,6 +4894,11 @@ impl MutationEngine {
                 .entry(format!("datapacks:{server_id}:{world_id}"))
                 .or_insert(revision);
         }
+        for (server_id, revision) in self.resourcepacks.manifest_revisions() {
+            self.revisions
+                .entry(format!("resourcepacks:{server_id}"))
+                .or_insert(revision);
+        }
     }
 
     pub fn set_mod_catalog_path(&mut self, path: Option<PathBuf>) {
@@ -4485,6 +4923,56 @@ impl MutationEngine {
 
     pub fn set_datapack_runtime(&mut self, server_id: &str, running: bool, hot_reload: bool) {
         self.datapacks.set_runtime(server_id, running, hot_reload);
+    }
+    pub fn configure_resourcepacks(
+        &mut self,
+        public_origin: &str,
+        external_fetch_enabled: bool,
+        external_hosts: &[String],
+    ) {
+        self.resourcepacks.configure(
+            &self.files_root,
+            public_origin,
+            external_fetch_enabled,
+            external_hosts,
+        );
+        for (server_id, revision) in self.resourcepacks.manifest_revisions() {
+            self.revisions
+                .entry(format!("resourcepacks:{server_id}"))
+                .or_insert(revision);
+        }
+    }
+
+    pub fn resourcepacks_view(
+        &self,
+        server_id: &str,
+    ) -> Result<ResourcepacksView, ResourcepacksError> {
+        self.resourcepacks.view(server_id)
+    }
+
+    pub fn resourcepacks_download(
+        &self,
+        server_id: &str,
+        version_id: &str,
+    ) -> Result<(ResourcePackVersion, Vec<u8>), ResourcepacksError> {
+        self.resourcepacks.download(server_id, version_id)
+    }
+
+    pub fn resourcepack_find_server(
+        &self,
+        version_id: &str,
+    ) -> Result<Option<String>, ResourcepacksError> {
+        self.resourcepacks.find_version_server(version_id)
+    }
+
+    pub fn preview_resourcepack_properties(
+        &self,
+        server_id: &str,
+        patch: &resourcepacks::ServerPropertiesPatch,
+        base_sha256: &str,
+    ) -> Result<resourcepacks::PropertiesPreview, ResourcepacksError> {
+        self.resourcepacks
+            .preview_properties(server_id, patch, base_sha256)
     }
 
     pub fn catalog_entries(&self) -> Vec<mods::CatalogEntryView> {
@@ -6281,6 +6769,35 @@ impl MutationEngine {
         }
     }
 
+    fn resourcepacks_apply_failed(
+        &self,
+        store: &Store,
+        audit: &AuditRecord,
+        err: &ResourcepacksError,
+        action_id: &str,
+    ) -> MutationHttpOutcome {
+        let _ = store.append_audit(
+            "system:panel",
+            "mutation.commit_failed",
+            &err.message,
+            Some(&audit.event_id),
+            None,
+            None,
+            &json!({ "event_id": audit.event_id, "error": err.message, "code": err.code })
+                .to_string(),
+        );
+        let me = MutationError {
+            status: err.status,
+            code: err.code,
+            message: err.message.clone(),
+            current_revision: None,
+        };
+        MutationHttpOutcome {
+            status: err.status,
+            body: self.error_body(&me, Some(&audit.event_id), action_id),
+        }
+    }
+
     fn mods_apply_failed(
         &self,
         store: &Store,
@@ -6580,6 +7097,55 @@ fn datapacks_error(e: DatapacksError) -> MutationError {
     }
 }
 
+fn resourcepacks_error(e: ResourcepacksError) -> MutationError {
+    MutationError {
+        status: e.status,
+        code: e.code,
+        message: e.message,
+        current_revision: None,
+    }
+}
+
+fn require_base_sha256(raw: Option<&str>) -> Result<String, MutationError> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Err(MutationError::invalid("base_sha256 is required"));
+    };
+    if !resourcepacks::is_sha256_hex(value) {
+        return Err(MutationError::invalid(
+            "base_sha256 must be an exact 64-hex digest",
+        ));
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+fn properties_changes(
+    before: &resourcepacks::PropertiesDoc,
+    after: &resourcepacks::PropertiesDoc,
+    include_prompt: bool,
+    include_require: bool,
+) -> Vec<resourcepacks::PropertiesChange> {
+    let mut keys = vec!["resource-pack", "resource-pack-sha1"];
+    if include_prompt {
+        keys.push("resource-pack-prompt");
+    }
+    if include_require {
+        keys.push("require-resource-pack");
+    }
+    let mut out = Vec::new();
+    for key in keys {
+        let b = before.get(key);
+        let a = after.get(key);
+        if b != a {
+            out.push(resourcepacks::PropertiesChange {
+                key: key.to_string(),
+                before: b,
+                after: a,
+            });
+        }
+    }
+    out
+}
+
 fn validate_upload_filename(name: &str) -> Result<(), ModsError> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
@@ -6822,6 +7388,14 @@ fn resolve_request_scope(
         | ActionInput::DatapackRemove { server_id, .. }
         | ActionInput::DatapackRollback { server_id, .. }
         | ActionInput::DatapackReload { server_id, .. } => Ok(TargetScope::Server {
+            server_id: server_id.clone(),
+            node_id: resolve_node(server_id),
+        }),
+        ActionInput::ResourcePackUpload { server_id, .. }
+        | ActionInput::ResourcePackActivate { server_id, .. }
+        | ActionInput::ResourcePackExternalUrlSet { server_id, .. }
+        | ActionInput::ResourcePackRemove { server_id, .. }
+        | ActionInput::ResourcePackRollback { server_id, .. } => Ok(TargetScope::Server {
             server_id: server_id.clone(),
             node_id: resolve_node(server_id),
         }),

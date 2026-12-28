@@ -329,6 +329,23 @@ impl AppState {
             let _ = std::fs::create_dir_all(&server_root);
             let _ = std::fs::create_dir_all(&config_root);
             engine.configure_roots(server_root, config_root);
+            let mut rp_hosts: Vec<String> = Vec::new();
+            for h in state
+                .cfg
+                .resourcepack_external_hosts
+                .iter()
+                .chain(state.cfg.external_link_hosts.iter())
+            {
+                let h = h.trim().to_ascii_lowercase();
+                if !h.is_empty() && !rp_hosts.contains(&h) {
+                    rp_hosts.push(h);
+                }
+            }
+            engine.configure_resourcepacks(
+                &state.cfg.public_origin,
+                state.cfg.resourcepack_external_fetch,
+                &rp_hosts,
+            );
             for server in &state.servers {
                 engine.set_datapack_runtime(&server.server_id, server.status == "running", false);
             }
@@ -531,6 +548,46 @@ impl AppState {
     pub fn set_datapack_runtime(&self, server_id: &str, running: bool, hot_reload: bool) {
         let mut guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
         guard.set_datapack_runtime(server_id, running, hot_reload);
+    }
+
+    pub fn resourcepacks_view(
+        &self,
+        server_id: &str,
+    ) -> Result<crate::resourcepacks::ResourcepacksView, crate::resourcepacks::ResourcepacksError>
+    {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.resourcepacks_view(server_id)
+    }
+
+    pub fn resourcepacks_download(
+        &self,
+        server_id: &str,
+        version_id: &str,
+    ) -> Result<
+        (crate::resourcepacks::ResourcePackVersion, Vec<u8>),
+        crate::resourcepacks::ResourcepacksError,
+    > {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.resourcepacks_download(server_id, version_id)
+    }
+
+    pub fn resourcepack_find_server(
+        &self,
+        version_id: &str,
+    ) -> Result<Option<String>, crate::resourcepacks::ResourcepacksError> {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.resourcepack_find_server(version_id)
+    }
+
+    pub fn preview_resourcepack_properties(
+        &self,
+        server_id: &str,
+        patch: &crate::resourcepacks::ServerPropertiesPatch,
+        base_sha256: &str,
+    ) -> Result<crate::resourcepacks::PropertiesPreview, crate::resourcepacks::ResourcepacksError>
+    {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.preview_resourcepack_properties(server_id, patch, base_sha256)
     }
 
     pub fn set_rolling_probe(&self, server_id: &str, reason: Option<&str>) {
