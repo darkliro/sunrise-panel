@@ -700,11 +700,17 @@ fn validate_origin_referer(headers: &HeaderMap, port: u16) -> Result<(), WizardE
     if let Some(origin) = origin
         && !origin_matches(origin, port)
     {
-        return Err(WizardError::new(
-            403,
-            "origin_rejected",
-            "cross-origin request rejected",
-        ));
+        let sec_fetch_same_origin = headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("same-origin"));
+        if !(origin.trim().eq_ignore_ascii_case("null") && sec_fetch_same_origin) {
+            return Err(WizardError::new(
+                403,
+                "origin_rejected",
+                "cross-origin request rejected",
+            ));
+        }
     }
     if let Some(referer) = referer
         && !referer_matches(referer, port)
