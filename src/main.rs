@@ -26,6 +26,8 @@ USAGE:
   sunrise-panel alert test [--data-dir DIR] [--config FILE]
   sunrise-panel import-panel --file FILE [--data-dir DIR] [--config FILE]
   sunrise-panel doctor [--data-dir DIR] [--config FILE]
+  sunrise-panel setup [--bind 127.0.0.1:PORT] [--work-dir DIR] [--output DIR]
+                      [--offline-catalog DIR] [--catalog FILE] [--online]
   sunrise-panel version
 
 All HTTP routes are GET/HEAD only; every POST/PUT/PATCH/DELETE fails closed.
@@ -94,6 +96,9 @@ fn open_store(cfg: &Config) -> Result<Store, String> {
 }
 
 fn run(raw: Vec<String>) -> Result<(), String> {
+    if raw.first().map(String::as_str) == Some("setup") {
+        return sunrise_panel::setup_wizard::run_setup_cli(raw[1..].to_vec());
+    }
     if raw.is_empty() || raw.iter().any(|a| a == "--help" || a == "-h") {
         print!("{}", usage());
         return Ok(());

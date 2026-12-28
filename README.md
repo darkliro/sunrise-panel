@@ -67,7 +67,21 @@ sunrise-panel token revoke --prefix <prefix> --data-dir ./data
 sunrise-panel import-panel --file descriptor.json --data-dir ./data     # local-only descriptor ingestion
 sunrise-panel alert test --config panel.toml                            # Discord webhook / ntfy test
 sunrise-panel doctor --data-dir ./data                                  # storage/chain/route diagnostics
+sunrise-panel setup [--bind 127.0.0.1:8137] [--output DIR] [--offline-catalog DIR]
+./target/debug/sunrise-setup                                           # standalone guided setup wizard
 ```
+
+### Guided setup wizard (`sunrise-panel setup` / `sunrise-setup`)
+
+A loopback-only (`127.0.0.1` / `[::1]`) five-step SSR + JSON wizard with no shell execution and
+`#![forbid(unsafe_code)]`: (1) profile & mode, (2) pinned 23-plugin catalog + Datapacks/Resource Packs toggles,
+(3) new world / validated map ZIP import / read-only Paper scan against the 6 certified importers, (4)
+configuration + `panel.toml`, (5) deterministic atomic provisioning with rollback (no overwrite), lossless
+`server.properties`, quote-safe `start-sunrise.sh`/`.bat`, verified `.smod` staging (`--offline-catalog DIR`
+SHA-256 checked, or `--online` SSRF-pinned HTTPS) and a one-time admin token stored only as a `0600` SHA-256
+hash. Every response sends strict CSP/no-referrer/nosniff/frame-ancestors/no-store headers, POSTs require
+same-origin Origin/Referer + CSRF, and sessions are 256-bit CSPRNG cookies (`HttpOnly; SameSite=Strict`)
+with bounded expiry invalidated on finish or cancel. `rcon.password` is always redacted in previews/scans.
 
 Bearer usage: `curl -H "Authorization: Bearer sr_ro_<prefix>_<secret>" http://127.0.0.1:8787/api/v1/flight`.
 

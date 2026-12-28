@@ -22,6 +22,7 @@ pub mod resourcepacks;
 pub mod rollback;
 pub mod rolling;
 pub mod routes;
+pub mod setup_wizard;
 pub mod state;
 pub mod store;
 pub mod wire;
