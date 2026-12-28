@@ -121,6 +121,8 @@ impl Role {
                             | Permission::PanelRollingRestartManage
                             | Permission::PanelTokensManage
                             | Permission::PanelModsManage
+                            | Permission::PanelDatapacksRead
+                            | Permission::PanelDatapacksManage
                     )
             }
             Self::Owner => true,
@@ -185,6 +187,8 @@ pub enum Permission {
     PanelModsRead,
     PanelModsManage,
     PanelModsRollout,
+    PanelDatapacksRead,
+    PanelDatapacksManage,
 }
 
 impl Permission {
@@ -239,6 +243,8 @@ impl Permission {
         Permission::PanelModsRead,
         Permission::PanelModsManage,
         Permission::PanelModsRollout,
+        Permission::PanelDatapacksRead,
+        Permission::PanelDatapacksManage,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -293,6 +299,8 @@ impl Permission {
             Self::PanelModsRead => "panel.mods.read",
             Self::PanelModsManage => "panel.mods.manage",
             Self::PanelModsRollout => "panel.mods.rollout",
+            Self::PanelDatapacksRead => "panel.datapacks.read",
+            Self::PanelDatapacksManage => "panel.datapacks.manage",
         }
     }
 
@@ -312,6 +320,8 @@ impl Permission {
                 | Self::PanelRollbackExecute
                 | Self::PanelModsManage
                 | Self::PanelModsRollout
+                | Self::PanelDatapacksRead
+                | Self::PanelDatapacksManage
         )
     }
 }
@@ -520,6 +530,13 @@ pub fn action_permission(kind: ActionKind) -> Option<Permission> {
         | ActionKind::ModRemove
         | ActionKind::ModRollback => Permission::PanelModsManage,
         ActionKind::ModFleetRollout => Permission::PanelModsRollout,
+        ActionKind::DatapackInstall
+        | ActionKind::DatapackEnable
+        | ActionKind::DatapackDisable
+        | ActionKind::DatapackReorder
+        | ActionKind::DatapackRemove
+        | ActionKind::DatapackRollback
+        | ActionKind::DatapackReload => Permission::PanelDatapacksManage,
     })
 }
 
@@ -611,7 +628,14 @@ pub fn base_action_policy(kind: ActionKind) -> ActionPolicy {
         | ActionKind::ModUpdate
         | ActionKind::ModRemove
         | ActionKind::ModRollback
-        | ActionKind::ModFleetRollout => (DangerLevel::Destructive, true, true),
+        | ActionKind::ModFleetRollout
+        | ActionKind::DatapackInstall
+        | ActionKind::DatapackEnable
+        | ActionKind::DatapackDisable
+        | ActionKind::DatapackReorder
+        | ActionKind::DatapackRemove
+        | ActionKind::DatapackRollback
+        | ActionKind::DatapackReload => (DangerLevel::Destructive, true, true),
     };
     ActionPolicy {
         permission,

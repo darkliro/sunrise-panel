@@ -627,6 +627,16 @@ fn run_zip(
     dest: Option<&Path>,
 ) -> Result<ArchiveReport, ArchiveError> {
     let (entries, cd_offset) = parse_central_directory(bytes, limits)?;
+    let declared_total = entries.iter().try_fold(0u64, |acc, e| {
+        acc.checked_add(e.uncompressed_size)
+            .ok_or_else(|| ArchiveError::CapExceeded("expanded total overflow".into()))
+    })?;
+    if declared_total > limits.max_expanded_bytes {
+        return Err(ArchiveError::CapExceeded(format!(
+            "archive declares {declared_total} expanded bytes; cap is {}",
+            limits.max_expanded_bytes
+        )));
+    }
     let mut remaining_total = limits.max_expanded_bytes;
     let mut report_entries = Vec::with_capacity(entries.len());
     let mut total_actual = 0u64;
@@ -702,8 +712,16 @@ pub fn extract_zip_with_limits(
 
 /// Read a single bounded entry after validating the archive path.
 pub fn read_zip_entry(bytes: &[u8], wanted: &str, max_bytes: u64) -> Result<Vec<u8>, ArchiveError> {
-    let limits = ArchiveLimits::default();
-    let (entries, cd_offset) = parse_central_directory(bytes, &limits)?;
+    read_zip_entry_with_limits(bytes, wanted, max_bytes, &ArchiveLimits::default())
+}
+
+pub fn read_zip_entry_with_limits(
+    bytes: &[u8],
+    wanted: &str,
+    max_bytes: u64,
+    limits: &ArchiveLimits,
+) -> Result<Vec<u8>, ArchiveError> {
+    let (entries, cd_offset) = parse_central_directory(bytes, limits)?;
     let entry = entries
         .iter()
         .find(|e| e.normalized == wanted)

@@ -743,6 +743,13 @@ pub enum ActionKind {
     ModRemove,
     ModRollback,
     ModFleetRollout,
+    DatapackInstall,
+    DatapackEnable,
+    DatapackDisable,
+    DatapackReorder,
+    DatapackRemove,
+    DatapackRollback,
+    DatapackReload,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1600,6 +1607,43 @@ pub enum ActionInput {
         #[serde(default)]
         content_b64: Option<String>,
     },
+    DatapackInstall {
+        server_id: String,
+        world_id: String,
+        filename: String,
+        content_b64: String,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    DatapackEnable {
+        server_id: String,
+        world_id: String,
+        pack_id: String,
+    },
+    DatapackDisable {
+        server_id: String,
+        world_id: String,
+        pack_id: String,
+    },
+    DatapackReorder {
+        server_id: String,
+        world_id: String,
+        order: Vec<String>,
+    },
+    DatapackRemove {
+        server_id: String,
+        world_id: String,
+        pack_id: String,
+    },
+    DatapackRollback {
+        server_id: String,
+        world_id: String,
+        snapshot_id: String,
+    },
+    DatapackReload {
+        server_id: String,
+        world_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1671,6 +1715,13 @@ impl ActionInput {
             Self::ModRemove { .. } => ActionKind::ModRemove,
             Self::ModRollback { .. } => ActionKind::ModRollback,
             Self::ModFleetRollout { .. } => ActionKind::ModFleetRollout,
+            Self::DatapackInstall { .. } => ActionKind::DatapackInstall,
+            Self::DatapackEnable { .. } => ActionKind::DatapackEnable,
+            Self::DatapackDisable { .. } => ActionKind::DatapackDisable,
+            Self::DatapackReorder { .. } => ActionKind::DatapackReorder,
+            Self::DatapackRemove { .. } => ActionKind::DatapackRemove,
+            Self::DatapackRollback { .. } => ActionKind::DatapackRollback,
+            Self::DatapackReload { .. } => ActionKind::DatapackReload,
         }
     }
 }

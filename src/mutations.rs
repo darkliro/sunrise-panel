@@ -10,6 +10,9 @@ use crate::auth::Principal;
 use crate::config_form::{
     self, ConfigFormView, ConfigPatch, ConfigPreview, ConfigSnapshotRecord, ConfigSnapshotSummary,
 };
+use crate::datapacks::{
+    self, DatapacksError, DatapacksManager, DatapacksPlan, WorldDatapacksState, WorldDatapacksView,
+};
 use crate::e1e::{
     AnticheatDecisionRecord, AnticheatGroup, AnticheatViolation, AppealRecord, CaseNote,
     EconomyCase, EconomyHealthView, EconomyLedger, LiveOpsRecord, Player360View,
@@ -259,6 +262,9 @@ enum StateMutation {
     ApplyMods {
         plan: ModsPlan,
     },
+    ApplyDatapacks {
+        plan: DatapacksPlan,
+    },
 }
 
 struct PreparedAction {
@@ -301,6 +307,7 @@ pub struct MutationEngine {
     files_root: PathBuf,
     config_root: PathBuf,
     mods: ModsManager,
+    datapacks: DatapacksManager,
     assertion_secret: Vec<u8>,
     assertion_replay: ReplayCache,
     pub policy_version: u64,
@@ -347,6 +354,7 @@ impl Default for MutationEngine {
             files_root: PathBuf::from("data/server"),
             config_root: PathBuf::from("data/server/config"),
             mods: ModsManager::default(),
+            datapacks: DatapacksManager::default(),
             assertion_secret: secret,
             assertion_replay: ReplayCache::new(),
             policy_version: rbac::PANEL_POLICY_VERSION,
@@ -442,6 +450,13 @@ pub fn action_kind_name(kind: ActionKind) -> &'static str {
         ActionKind::ModRemove => "mod_remove",
         ActionKind::ModRollback => "mod_rollback",
         ActionKind::ModFleetRollout => "mod_fleet_rollout",
+        ActionKind::DatapackInstall => "datapack_install",
+        ActionKind::DatapackEnable => "datapack_enable",
+        ActionKind::DatapackDisable => "datapack_disable",
+        ActionKind::DatapackReorder => "datapack_reorder",
+        ActionKind::DatapackRemove => "datapack_remove",
+        ActionKind::DatapackRollback => "datapack_rollback",
+        ActionKind::DatapackReload => "datapack_reload",
     }
 }
 
@@ -1418,6 +1433,11 @@ impl MutationEngine {
                         }
                     }
                 }
+                StateMutation::ApplyDatapacks { plan } => {
+                    if let Err(e) = self.datapacks.apply_plan(&plan) {
+                        return self.datapacks_apply_failed(store, &audit, &e, &request.action_id);
+                    }
+                }
             }
         }
         self.consume_preview_for_request(request);
@@ -1727,6 +1747,15 @@ impl MutationEngine {
             | ActionInput::ModRollback { .. }
             | ActionInput::ModFleetRollout { .. } => {
                 self.prepare_mods_action(request, target_scope, now)
+            }
+            ActionInput::DatapackInstall { .. }
+            | ActionInput::DatapackEnable { .. }
+            | ActionInput::DatapackDisable { .. }
+            | ActionInput::DatapackReorder { .. }
+            | ActionInput::DatapackRemove { .. }
+            | ActionInput::DatapackRollback { .. }
+            | ActionInput::DatapackReload { .. } => {
+                self.prepare_datapacks_action(request, target_scope, now)
             }
             ActionInput::ConsoleCommand { .. }
             | ActionInput::FileWrite { .. }
@@ -2199,6 +2228,450 @@ impl MutationEngine {
             diff_before: before_json,
             diff_after: after_json,
         })
+    }
+
+    fn require_datapacks_scope(
+        &self,
+        target_scope: &TargetScope,
+        server_id: &str,
+    ) -> Result<(), MutationError> {
+        match target_scope {
+            TargetScope::Server {
+                server_id: scope_server,
+                ..
+            } if scope_server == server_id => Ok(()),
+            _ => Err(MutationError::invalid(
+                "target scope mismatch for datapacks action",
+            )),
+        }
+    }
+
+    fn finish_datapacks_prepared(
+        &self,
+        key: String,
+        new_revision: u64,
+        before: &WorldDatapacksState,
+        after: &WorldDatapacksState,
+        plan: DatapacksPlan,
+        result: Value,
+    ) -> PreparedAction {
+        let before_json = serde_json::to_string(before).unwrap_or_default();
+        let after_json = serde_json::to_string(after).unwrap_or_default();
+        PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::ApplyDatapacks { plan },
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        }
+    }
+
+    fn prepare_datapacks_action(
+        &self,
+        request: &ActionRequest,
+        target_scope: &TargetScope,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        match &request.input {
+            ActionInput::DatapackInstall {
+                server_id,
+                world_id,
+                filename,
+                content_b64,
+                sha256,
+            } => {
+                validate_server_id(server_id).map_err(mods_error)?;
+                self.require_datapacks_scope(target_scope, server_id)?;
+                let world = datapacks::canonical_world_id(world_id).map_err(datapacks_error)?;
+                let bytes = datapacks::decode_upload_b64(content_b64).map_err(datapacks_error)?;
+                if let Some(expected) = sha256.as_deref()
+                    && !expected.trim().is_empty()
+                {
+                    if !datapacks::is_sha256_hex(expected.trim()) {
+                        return Err(MutationError::invalid(
+                            "sha256 must be an exact 64-hex digest",
+                        ));
+                    }
+                    if sha256_hex(&bytes) != expected.trim().to_ascii_lowercase() {
+                        return Err(MutationError::invalid("upload sha256 mismatch"));
+                    }
+                }
+                let validated = datapacks::validate_datapack_archive(filename, &bytes)
+                    .map_err(datapacks_error)?;
+                let key = format!("datapacks:{server_id}:{world}");
+                let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+                let current = self
+                    .datapacks
+                    .world_state(server_id, &world)
+                    .map_err(datapacks_error)?;
+                let runtime = self.datapacks.runtime(server_id);
+                let pending =
+                    current.pending_restart || runtime.running || !runtime.hot_reload_supported;
+                let existing = current.packs.get(&validated.pack_id);
+                let enabled = existing.map(|p| p.enabled).unwrap_or(true);
+                let record = validated.record(enabled, now, existing);
+                let mut after = current.clone();
+                after.packs.insert(record.pack_id.clone(), record.clone());
+                if enabled {
+                    if !after.order.contains(&record.pack_id) {
+                        after.order.push(record.pack_id.clone());
+                    }
+                } else {
+                    after.order.retain(|id| id != &record.pack_id);
+                }
+                after.revision = new_revision;
+                after.pending_restart = pending;
+                let snapshot_id = datapacks::new_snapshot_id(now);
+                let result = json!({
+                    "server_id": server_id,
+                    "world_id": world,
+                    "pack_id": record.pack_id,
+                    "filename": record.filename,
+                    "pack_format": record.pack_format,
+                    "description": record.description,
+                    "sha256": record.sha256,
+                    "enabled": record.enabled,
+                    "pending_restart": pending,
+                    "snapshot_id": snapshot_id,
+                    "order": after.order,
+                });
+                let plan = DatapacksPlan::Install {
+                    server_id: server_id.clone(),
+                    world_id: world,
+                    validated,
+                    archive_bytes: bytes,
+                    snapshot_id,
+                    request_id: format!("datapack-{}", request.idempotency_key),
+                    reason: request.reason.clone().unwrap_or_default(),
+                    new_revision,
+                };
+                Ok(self.finish_datapacks_prepared(
+                    key,
+                    new_revision,
+                    &current,
+                    &after,
+                    plan,
+                    result,
+                ))
+            }
+            ActionInput::DatapackEnable {
+                server_id,
+                world_id,
+                pack_id,
+            }
+            | ActionInput::DatapackDisable {
+                server_id,
+                world_id,
+                pack_id,
+            } => {
+                let enable = matches!(&request.input, ActionInput::DatapackEnable { .. });
+                validate_server_id(server_id).map_err(mods_error)?;
+                self.require_datapacks_scope(target_scope, server_id)?;
+                let world = datapacks::canonical_world_id(world_id).map_err(datapacks_error)?;
+                let canonical = datapacks::canonical_pack_id(pack_id).map_err(datapacks_error)?;
+                let key = format!("datapacks:{server_id}:{world}");
+                let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+                let current = self
+                    .datapacks
+                    .world_state(server_id, &world)
+                    .map_err(datapacks_error)?;
+                if !current.packs.contains_key(&canonical) {
+                    return Err(MutationError::new(
+                        404,
+                        ErrorCode::NotFound,
+                        "datapack is not installed in this world",
+                    ));
+                }
+                let runtime = self.datapacks.runtime(server_id);
+                let pending =
+                    current.pending_restart || runtime.running || !runtime.hot_reload_supported;
+                let mut after = current.clone();
+                if let Some(record) = after.packs.get_mut(&canonical) {
+                    record.enabled = enable;
+                    record.filename = if enable {
+                        format!("{canonical}.zip")
+                    } else {
+                        format!("{canonical}.zip.disabled")
+                    };
+                    record.updated_at_ms = now;
+                }
+                if enable {
+                    if !after.order.contains(&canonical) {
+                        after.order.push(canonical.clone());
+                    }
+                } else {
+                    after.order.retain(|id| id != &canonical);
+                }
+                after.revision = new_revision;
+                after.pending_restart = pending;
+                let snapshot_id = datapacks::new_snapshot_id(now);
+                let result = json!({
+                    "server_id": server_id,
+                    "world_id": world,
+                    "pack_id": canonical,
+                    "enabled": enable,
+                    "pending_restart": pending,
+                    "snapshot_id": snapshot_id,
+                    "order": after.order,
+                });
+                let plan = if enable {
+                    DatapacksPlan::Enable {
+                        server_id: server_id.clone(),
+                        world_id: world,
+                        pack_id: canonical,
+                        snapshot_id,
+                        reason: request.reason.clone().unwrap_or_default(),
+                        new_revision,
+                    }
+                } else {
+                    DatapacksPlan::Disable {
+                        server_id: server_id.clone(),
+                        world_id: world,
+                        pack_id: canonical,
+                        snapshot_id,
+                        reason: request.reason.clone().unwrap_or_default(),
+                        new_revision,
+                    }
+                };
+                Ok(self.finish_datapacks_prepared(
+                    key,
+                    new_revision,
+                    &current,
+                    &after,
+                    plan,
+                    result,
+                ))
+            }
+            ActionInput::DatapackReorder {
+                server_id,
+                world_id,
+                order,
+            } => {
+                validate_server_id(server_id).map_err(mods_error)?;
+                self.require_datapacks_scope(target_scope, server_id)?;
+                let world = datapacks::canonical_world_id(world_id).map_err(datapacks_error)?;
+                let desired: Vec<String> = order
+                    .iter()
+                    .map(|id| datapacks::canonical_pack_id(id))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(datapacks_error)?;
+                let key = format!("datapacks:{server_id}:{world}");
+                let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+                let current = self
+                    .datapacks
+                    .world_state(server_id, &world)
+                    .map_err(datapacks_error)?;
+                let current_set: std::collections::HashSet<&String> =
+                    current.order.iter().collect();
+                let desired_set: std::collections::HashSet<&String> = desired.iter().collect();
+                if desired.len() != current.order.len() || current_set != desired_set {
+                    return Err(MutationError::invalid(
+                        "reorder must list every enabled datapack exactly once",
+                    ));
+                }
+                let runtime = self.datapacks.runtime(server_id);
+                let pending =
+                    current.pending_restart || runtime.running || !runtime.hot_reload_supported;
+                let mut after = current.clone();
+                after.order = desired.clone();
+                after.revision = new_revision;
+                after.pending_restart = pending;
+                let snapshot_id = datapacks::new_snapshot_id(now);
+                let result = json!({
+                    "server_id": server_id,
+                    "world_id": world,
+                    "order": desired,
+                    "pending_restart": pending,
+                    "snapshot_id": snapshot_id,
+                });
+                let plan = DatapacksPlan::Reorder {
+                    server_id: server_id.clone(),
+                    world_id: world,
+                    order: desired,
+                    snapshot_id,
+                    reason: request.reason.clone().unwrap_or_default(),
+                    new_revision,
+                };
+                Ok(self.finish_datapacks_prepared(
+                    key,
+                    new_revision,
+                    &current,
+                    &after,
+                    plan,
+                    result,
+                ))
+            }
+            ActionInput::DatapackRemove {
+                server_id,
+                world_id,
+                pack_id,
+            } => {
+                validate_server_id(server_id).map_err(mods_error)?;
+                self.require_datapacks_scope(target_scope, server_id)?;
+                let world = datapacks::canonical_world_id(world_id).map_err(datapacks_error)?;
+                let canonical = datapacks::canonical_pack_id(pack_id).map_err(datapacks_error)?;
+                let key = format!("datapacks:{server_id}:{world}");
+                let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+                let current = self
+                    .datapacks
+                    .world_state(server_id, &world)
+                    .map_err(datapacks_error)?;
+                if !current.packs.contains_key(&canonical) {
+                    return Err(MutationError::new(
+                        404,
+                        ErrorCode::NotFound,
+                        "datapack is not installed in this world",
+                    ));
+                }
+                let runtime = self.datapacks.runtime(server_id);
+                let pending =
+                    current.pending_restart || runtime.running || !runtime.hot_reload_supported;
+                let mut after = current.clone();
+                after.packs.remove(&canonical);
+                after.order.retain(|id| id != &canonical);
+                after.revision = new_revision;
+                after.pending_restart = pending;
+                let snapshot_id = datapacks::new_snapshot_id(now);
+                let result = json!({
+                    "server_id": server_id,
+                    "world_id": world,
+                    "pack_id": canonical,
+                    "pending_restart": pending,
+                    "snapshot_id": snapshot_id,
+                    "order": after.order,
+                });
+                let plan = DatapacksPlan::Remove {
+                    server_id: server_id.clone(),
+                    world_id: world,
+                    pack_id: canonical,
+                    snapshot_id,
+                    reason: request.reason.clone().unwrap_or_default(),
+                    new_revision,
+                };
+                Ok(self.finish_datapacks_prepared(
+                    key,
+                    new_revision,
+                    &current,
+                    &after,
+                    plan,
+                    result,
+                ))
+            }
+            ActionInput::DatapackRollback {
+                server_id,
+                world_id,
+                snapshot_id,
+            } => {
+                validate_server_id(server_id).map_err(mods_error)?;
+                self.require_datapacks_scope(target_scope, server_id)?;
+                let world = datapacks::canonical_world_id(world_id).map_err(datapacks_error)?;
+                let target = self
+                    .datapacks
+                    .verify_snapshot(server_id, &world, snapshot_id)
+                    .map_err(datapacks_error)?;
+                let key = format!("datapacks:{server_id}:{world}");
+                let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+                let current = self
+                    .datapacks
+                    .world_state(server_id, &world)
+                    .map_err(datapacks_error)?;
+                let runtime = self.datapacks.runtime(server_id);
+                let pending =
+                    target.pending_restart || runtime.running || !runtime.hot_reload_supported;
+                let pre_snapshot_id = datapacks::new_snapshot_id(now);
+                let after = WorldDatapacksState {
+                    server_id: server_id.clone(),
+                    world_id: world.clone(),
+                    revision: new_revision,
+                    applied_revision: target.applied_revision.max(1),
+                    pending_restart: pending,
+                    order: target.order.clone(),
+                    files: Vec::new(),
+                    packs: target.packs.clone(),
+                };
+                let result = json!({
+                    "server_id": server_id,
+                    "world_id": world,
+                    "restored_snapshot_id": snapshot_id,
+                    "snapshot_id": pre_snapshot_id,
+                    "pending_restart": pending,
+                    "order": after.order,
+                });
+                let plan = DatapacksPlan::Rollback {
+                    server_id: server_id.clone(),
+                    world_id: world,
+                    target_snapshot_id: snapshot_id.clone(),
+                    pre_snapshot_id,
+                    request_id: format!("rollback-{}", request.idempotency_key),
+                    reason: request.reason.clone().unwrap_or_default(),
+                    new_revision,
+                };
+                Ok(self.finish_datapacks_prepared(
+                    key,
+                    new_revision,
+                    &current,
+                    &after,
+                    plan,
+                    result,
+                ))
+            }
+            ActionInput::DatapackReload {
+                server_id,
+                world_id,
+            } => {
+                validate_server_id(server_id).map_err(mods_error)?;
+                self.require_datapacks_scope(target_scope, server_id)?;
+                let world = datapacks::canonical_world_id(world_id).map_err(datapacks_error)?;
+                let runtime = self.datapacks.runtime(server_id);
+                if !runtime.hot_reload_supported {
+                    return Err(MutationError::new(
+                        409,
+                        ErrorCode::Conflict,
+                        "requires_restart: runtime probe reports hot reload is unsupported",
+                    ));
+                }
+                let key = format!("datapacks:{server_id}:{world}");
+                let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+                let current = self
+                    .datapacks
+                    .world_state(server_id, &world)
+                    .map_err(datapacks_error)?;
+                let mut after = current.clone();
+                after.revision = new_revision;
+                after.applied_revision = new_revision;
+                after.pending_restart = false;
+                let result = json!({
+                    "server_id": server_id,
+                    "world_id": world,
+                    "reloaded": true,
+                    "pending_restart": false,
+                    "order": after.order,
+                });
+                let plan = DatapacksPlan::Reload {
+                    server_id: server_id.clone(),
+                    world_id: world,
+                    reason: request.reason.clone().unwrap_or_default(),
+                    new_revision,
+                };
+                Ok(self.finish_datapacks_prepared(
+                    key,
+                    new_revision,
+                    &current,
+                    &after,
+                    plan,
+                    result,
+                ))
+            }
+            _ => Err(MutationError::invalid("not a datapacks action")),
+        }
     }
 
     fn prepare_inventory(
@@ -3982,6 +4455,12 @@ impl MutationEngine {
         self.files_root = files_root;
         self.config_root = config_root;
         self.mods.configure(&self.files_root);
+        self.datapacks.configure(&self.files_root);
+        for ((server_id, world_id), revision) in self.datapacks.manifest_revisions() {
+            self.revisions
+                .entry(format!("datapacks:{server_id}:{world_id}"))
+                .or_insert(revision);
+        }
     }
 
     pub fn set_mod_catalog_path(&mut self, path: Option<PathBuf>) {
@@ -3990,6 +4469,22 @@ impl MutationEngine {
 
     pub fn mods_view(&self, server_id: &str) -> mods::ServerModsView {
         self.mods.server_view(server_id)
+    }
+
+    pub fn datapacks_view(
+        &self,
+        server_id: &str,
+        world_id: &str,
+    ) -> Result<WorldDatapacksView, DatapacksError> {
+        self.datapacks.view(server_id, world_id)
+    }
+
+    pub fn datapack_worlds(&self, server_id: &str) -> Vec<String> {
+        self.datapacks.worlds_for(server_id)
+    }
+
+    pub fn set_datapack_runtime(&mut self, server_id: &str, running: bool, hot_reload: bool) {
+        self.datapacks.set_runtime(server_id, running, hot_reload);
     }
 
     pub fn catalog_entries(&self) -> Vec<mods::CatalogEntryView> {
@@ -5757,6 +6252,35 @@ impl MutationEngine {
         })
     }
 
+    fn datapacks_apply_failed(
+        &self,
+        store: &Store,
+        audit: &AuditRecord,
+        err: &DatapacksError,
+        action_id: &str,
+    ) -> MutationHttpOutcome {
+        let _ = store.append_audit(
+            "system:panel",
+            "mutation.commit_failed",
+            &err.message,
+            Some(&audit.event_id),
+            None,
+            None,
+            &json!({ "event_id": audit.event_id, "error": err.message, "code": err.code })
+                .to_string(),
+        );
+        let me = MutationError {
+            status: err.status,
+            code: err.code,
+            message: err.message.clone(),
+            current_revision: None,
+        };
+        MutationHttpOutcome {
+            status: err.status,
+            body: self.error_body(&me, Some(&audit.event_id), action_id),
+        }
+    }
+
     fn mods_apply_failed(
         &self,
         store: &Store,
@@ -6047,6 +6571,15 @@ fn mods_error(e: ModsError) -> MutationError {
     }
 }
 
+fn datapacks_error(e: DatapacksError) -> MutationError {
+    MutationError {
+        status: e.status,
+        code: e.code,
+        message: e.message,
+        current_revision: None,
+    }
+}
+
 fn validate_upload_filename(name: &str) -> Result<(), ModsError> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
@@ -6282,6 +6815,16 @@ fn resolve_request_scope(
             node_id: resolve_node(server_id),
         }),
         ActionInput::ModFleetRollout { .. } => Ok(TargetScope::Network),
+        ActionInput::DatapackInstall { server_id, .. }
+        | ActionInput::DatapackEnable { server_id, .. }
+        | ActionInput::DatapackDisable { server_id, .. }
+        | ActionInput::DatapackReorder { server_id, .. }
+        | ActionInput::DatapackRemove { server_id, .. }
+        | ActionInput::DatapackRollback { server_id, .. }
+        | ActionInput::DatapackReload { server_id, .. } => Ok(TargetScope::Server {
+            server_id: server_id.clone(),
+            node_id: resolve_node(server_id),
+        }),
     }
 }
 

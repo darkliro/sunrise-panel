@@ -52,6 +52,7 @@ pub const ROUTE_TABLE: &[(&str, &str)] = &[
     ("GET", "/permissions"),
     ("GET", "/files"),
     ("GET", "/servers/{server_id}/mods"),
+    ("GET", "/servers/{server_id}/datapacks"),
     ("GET", "/servers/{server_id}/panels"),
     ("GET", "/panels"),
     ("GET", "/panels/{panel_id}"),
@@ -72,6 +73,7 @@ pub const ROUTE_TABLE: &[(&str, &str)] = &[
     ("GET", "/api/v1/servers/{server_id}/logs"),
     ("GET", "/api/v1/servers/{server_id}/logs/stream"),
     ("GET", "/api/v1/servers/{server_id}/mods"),
+    ("GET", "/api/v1/servers/{server_id}/datapacks"),
     ("GET", "/api/v1/stream"),
     ("GET", "/manifest.webmanifest"),
     ("GET", "/sw.js"),
@@ -100,6 +102,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/servers/{server_id}/players/{player_id}", get(player_page))
         .route("/servers/{server_id}/config", get(config_page))
         .route("/servers/{server_id}/mods", get(mods_page))
+        .route("/servers/{server_id}/datapacks", get(datapacks_page))
         .route("/permissions", get(permissions_page))
         .route("/files", get(files_page))
         .route("/servers/{server_id}/panels", get(server_panels_page))
@@ -169,6 +172,18 @@ pub fn app(state: Arc<AppState>) -> Router {
             "/api/v1/servers/{server_id}/mods/report-applied",
             post(mods_report_applied),
         )
+        .route(
+            "/api/v1/servers/{server_id}/datapacks/upload",
+            post(datapacks_upload_handler).layer(DefaultBodyLimit::max(96 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/datapacks/reload",
+            post(datapacks_reload_handler),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/datapacks/runtime",
+            post(datapacks_runtime_handler),
+        )
         .route("/api/v1/servers/{server_id}/metrics", get(api_metrics))
         .route("/api/v1/servers/{server_id}/logs", get(api_logs))
         .route(
@@ -176,6 +191,10 @@ pub fn app(state: Arc<AppState>) -> Router {
             get(api_log_stream),
         )
         .route("/api/v1/servers/{server_id}/mods", get(api_mods_view))
+        .route(
+            "/api/v1/servers/{server_id}/datapacks",
+            get(api_datapacks_view),
+        )
         .route("/api/v1/stream", get(api_event_stream))
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
@@ -256,6 +275,13 @@ fn is_e1f_mods_mutation_path(path: &str) -> bool {
         && (path.ends_with("/mods/upload") || path.ends_with("/mods/report-applied"))
 }
 
+fn is_f2_datapacks_mutation_path(path: &str) -> bool {
+    path.starts_with("/api/v1/servers/")
+        && (path.ends_with("/datapacks/upload")
+            || path.ends_with("/datapacks/reload")
+            || path.ends_with("/datapacks/runtime"))
+}
+
 /// Typed POST action/ingest routes are the only mutating routes; everything else stays closed.
 async fn method_guard(request: Request, next: Next) -> Response {
     let method = request.method().clone();
@@ -264,7 +290,8 @@ async fn method_guard(request: Request, next: Next) -> Response {
         && (is_e1b_mutation_path(&path)
             || is_e1c_mutation_path(&path)
             || is_e1d_ingest_path(&path)
-            || is_e1f_mods_mutation_path(&path))
+            || is_e1f_mods_mutation_path(&path)
+            || is_f2_datapacks_mutation_path(&path))
     {
         return next.run(request).await;
     }
@@ -2172,6 +2199,367 @@ async fn mods_report_applied(
             "matched": matched,
             "pending_restart": view.pending_restart,
             "mods": view,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct DatapacksQuery {
+    world: Option<String>,
+}
+
+fn datapacks_default_world(state: &AppState, server_id: &str) -> (Vec<String>, String) {
+    let mut worlds = state.datapack_worlds(server_id);
+    if worlds.is_empty() {
+        worlds.push("world".into());
+    }
+    let default = worlds[0].clone();
+    (worlds, default)
+}
+
+async fn datapacks_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    Query(query): Query<DatapacksQuery>,
+) -> Response {
+    let Some(server) = state.server(&server_id) else {
+        return not_found_page(&state, &identity, &format!("unknown server {server_id}"));
+    };
+    if !can_at_server(
+        &state,
+        &principal,
+        Permission::PanelDatapacksRead,
+        &server_id,
+    ) {
+        return forbidden_page(&state, &identity, "panel.datapacks.read is required");
+    }
+    let (mut worlds, default_world) = datapacks_default_world(&state, &server_id);
+    let world = match query.world.as_deref() {
+        Some(raw) => match crate::datapacks::canonical_world_id(raw) {
+            Ok(w) => w,
+            Err(e) => {
+                return not_found_page(&state, &identity, &format!("invalid world: {}", e.message));
+            }
+        },
+        None => default_world,
+    };
+    if !worlds.contains(&world) {
+        worlds.push(world.clone());
+    }
+    let view = match state.datapacks_view(&server_id, &world) {
+        Ok(v) => v,
+        Err(e) => {
+            let status =
+                StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let content = format!(
+                "<header class=\"page-head\"><h1>Datapacks Manager · {sid}</h1></header>\
+<section class=\"card\"><h1>Datapacks error</h1><p>{msg}</p></section>",
+                sid = html::esc(&server_id),
+                msg = html::clean(&e.message, 300),
+            );
+            return (
+                status,
+                render(&state, &identity, "Datapacks Manager", "servers", &content),
+            )
+                .into_response();
+        }
+    };
+    let selector: String = worlds
+        .iter()
+        .map(|w| {
+            let active = if w == &world {
+                " aria-current=\"page\""
+            } else {
+                ""
+            };
+            format!(
+                "<a href=\"/servers/{sid}/datapacks?world={w}\"{active}>{w}</a>",
+                sid = html::esc(&server_id),
+                w = html::esc(w),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let mode_badge = if view.pending_restart {
+        html::badge("warn", "pending restart")
+    } else if view.hot_reload_supported {
+        html::badge("ok", "reload supported (/reload)")
+    } else {
+        html::badge("warn", "restart required (hot reload unsupported)")
+    };
+    let pack_rows: String = view
+        .packs
+        .iter()
+        .map(|p| {
+            format!(
+                "<tr><td>{order}</td><td><code>{pack}</code></td><td>{file}</td><td>{state_badge}</td><td>{fmt}</td><td>{desc}</td><td><code>{sha}</code></td><td>{size}</td><td>{entries}</td></tr>",
+                order = p
+                    .order_index
+                    .map(|i| (i + 1).to_string())
+                    .unwrap_or_else(|| "—".into()),
+                pack = html::esc(&p.pack_id),
+                file = html::esc(&p.filename),
+                state_badge = html::badge(if p.enabled { "ok" } else { "unknown" }, if p.enabled { "enabled" } else { "disabled" }),
+                fmt = p.pack_format,
+                desc = html::esc(&p.description),
+                sha = html::esc(&p.sha256),
+                size = p.size_bytes,
+                entries = p.entry_count,
+            )
+        })
+        .collect();
+    let warning_rows: String = if view.warnings.is_empty() {
+        "<tr><td colspan=\"4\" class=\"muted\">No conflicts or worldgen warnings.</td></tr>".into()
+    } else {
+        view.warnings
+            .iter()
+            .map(|w| {
+                format!(
+                    "<tr><td>{kind}</td><td>{packs}</td><td>{paths}</td><td>{msg}</td></tr>",
+                    kind = html::badge(
+                        if w.kind == "conflict" {
+                            "warn"
+                        } else {
+                            "unknown"
+                        },
+                        &w.kind
+                    ),
+                    packs = html::esc(&w.pack_ids.join(", ")),
+                    paths = html::esc(&w.paths.join(", ")),
+                    msg = html::clean(&w.message, 300),
+                )
+            })
+            .collect()
+    };
+    let snapshot_rows: String = view
+        .snapshots
+        .iter()
+        .map(|s| {
+            format!(
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html::esc(&s.snapshot_id),
+                html::fmt_ts(s.created_at_ms),
+                html::clean(&s.reason, 120),
+                s.pack_count,
+                s.file_count,
+            )
+        })
+        .collect();
+    let content = format!(
+        "<header class=\"page-head\"><h1>Datapacks Manager · {sid}</h1><p>{label} · world <code>{world}</code> · revision {rev} · apply mode <strong>{mode}</strong> {badge}</p></header>\
+<section class=\"card\"><div class=\"card-head\"><h2>World selector</h2></div><p>{selector}</p><p class=\"muted\">Per-world staged semantics under <code>&lt;world&gt;/datapacks/</code> with <code>.zip</code>/<code>.zip.disabled</code> and atomic <code>datapack_order.json</code>. Live <code>level.dat</code> is never written.</p></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Load order &amp; packs</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Order</th><th scope=\"col\">Pack</th><th scope=\"col\">File</th><th scope=\"col\">State</th><th scope=\"col\">Format</th><th scope=\"col\">Description</th><th scope=\"col\">SHA-256</th><th scope=\"col\">Bytes</th><th scope=\"col\">Entries</th></tr></thead><tbody>{pack_rows}</tbody></table></div></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Conflicts &amp; worldgen warnings</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Kind</th><th scope=\"col\">Packs</th><th scope=\"col\">Paths</th><th scope=\"col\">Detail</th></tr></thead><tbody>{warning_rows}</tbody></table></div></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Pre-change snapshots</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Snapshot</th><th scope=\"col\">Created</th><th scope=\"col\">Reason</th><th scope=\"col\">Packs</th><th scope=\"col\">Files</th></tr></thead><tbody>{snapshot_rows}</tbody></table></div></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Actions API</h2></div><p class=\"muted\">Use typed actions <code>datapack_install</code>, <code>datapack_enable</code>, <code>datapack_disable</code>, <code>datapack_reorder</code>, <code>datapack_remove</code>, <code>datapack_rollback</code> and <code>datapack_reload</code> with exact <code>expected_revision</code>, step-up, reason and audit-before-apply. <code>/reload</code> requires runtime-confirmed hot-reload support; otherwise the action is rejected with <code>requires_restart</code>.</p></section>",
+        sid = html::esc(&server_id),
+        label = html::clean(&server.label, 100),
+        world = html::esc(&world),
+        rev = view.revision,
+        mode = view.apply_mode,
+        badge = mode_badge,
+        selector = selector,
+    );
+    render(
+        &state,
+        &identity,
+        &format!("Datapacks Manager · {server_id}"),
+        "servers",
+        &content,
+    )
+    .into_response()
+}
+
+async fn api_datapacks_view(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    Query(query): Query<DatapacksQuery>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) = require_server_permission(
+        &state,
+        &principal,
+        Permission::PanelDatapacksRead,
+        &server_id,
+    ) {
+        return res;
+    }
+    let (worlds, default_world) = datapacks_default_world(&state, &server_id);
+    let world = match query.world.as_deref() {
+        Some(raw) => match crate::datapacks::canonical_world_id(raw) {
+            Ok(w) => w,
+            Err(e) => return api_error(StatusCode::BAD_REQUEST, "invalid_input", &e.message),
+        },
+        None => default_world,
+    };
+    match state.datapacks_view(&server_id, &world) {
+        Ok(view) => (
+            StatusCode::OK,
+            Json(json!({
+                "schema_version": 1,
+                "worlds": worlds,
+                "datapacks": view,
+            })),
+        )
+            .into_response(),
+        Err(e) => {
+            let status =
+                StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            api_error(status, e.code.as_str(), &e.message)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DatapacksUploadBody {
+    world_id: String,
+    filename: String,
+    content_b64: String,
+    #[serde(default)]
+    sha256: Option<String>,
+    reason: String,
+    expected_revision: u64,
+    idempotency_key: String,
+    #[serde(default)]
+    step_up_token: Option<String>,
+}
+
+async fn datapacks_upload_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    body: Result<Json<DatapacksUploadBody>, JsonRejection>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    let Ok(Json(body)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed datapack upload request body",
+        );
+    };
+    let request = ActionRequest {
+        schema_version: 1,
+        panel_id: "datapacks.panel".into(),
+        action_id: "upload".into(),
+        kind: wire::ActionKind::DatapackInstall,
+        target: wire::ActionTarget::Server {
+            server_id: server_id.clone(),
+        },
+        expected_revision: body.expected_revision,
+        idempotency_key: body.idempotency_key,
+        reason: Some(body.reason),
+        step_up_token: body.step_up_token,
+        input: wire::ActionInput::DatapackInstall {
+            server_id,
+            world_id: body.world_id,
+            filename: body.filename,
+            content_b64: body.content_b64,
+            sha256: body.sha256,
+        },
+    };
+    let outcome = state.execute_mutation(&principal, &request);
+    let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(outcome.body)).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DatapacksReloadBody {
+    world_id: String,
+    reason: String,
+    expected_revision: u64,
+    idempotency_key: String,
+    #[serde(default)]
+    step_up_token: Option<String>,
+}
+
+async fn datapacks_reload_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    body: Result<Json<DatapacksReloadBody>, JsonRejection>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    let Ok(Json(body)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed datapack reload request body",
+        );
+    };
+    let request = ActionRequest {
+        schema_version: 1,
+        panel_id: "datapacks.panel".into(),
+        action_id: "reload".into(),
+        kind: wire::ActionKind::DatapackReload,
+        target: wire::ActionTarget::Server {
+            server_id: server_id.clone(),
+        },
+        expected_revision: body.expected_revision,
+        idempotency_key: body.idempotency_key,
+        reason: Some(body.reason),
+        step_up_token: body.step_up_token,
+        input: wire::ActionInput::DatapackReload {
+            server_id,
+            world_id: body.world_id,
+        },
+    };
+    let outcome = state.execute_mutation(&principal, &request);
+    let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(outcome.body)).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DatapacksRuntimeBody {
+    running: bool,
+    hot_reload_supported: bool,
+}
+
+async fn datapacks_runtime_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    body: Result<Json<DatapacksRuntimeBody>, JsonRejection>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) = require_server_permission(
+        &state,
+        &principal,
+        Permission::PanelDatapacksManage,
+        &server_id,
+    ) {
+        return res;
+    }
+    let Ok(Json(body)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed datapack runtime probe body",
+        );
+    };
+    state.set_datapack_runtime(&server_id, body.running, body.hot_reload_supported);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "schema_version": 1,
+            "server_id": server_id,
+            "running": body.running,
+            "hot_reload_supported": body.hot_reload_supported,
         })),
     )
         .into_response()

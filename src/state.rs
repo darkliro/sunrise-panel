@@ -329,6 +329,9 @@ impl AppState {
             let _ = std::fs::create_dir_all(&server_root);
             let _ = std::fs::create_dir_all(&config_root);
             engine.configure_roots(server_root, config_root);
+            for server in &state.servers {
+                engine.set_datapack_runtime(&server.server_id, server.status == "running", false);
+            }
             let catalog_path = state
                 .cfg
                 .plugin_catalog_path
@@ -509,6 +512,25 @@ impl AppState {
     pub fn set_mod_catalog_path(&self, path: Option<&str>) {
         let mut guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
         guard.set_mod_catalog_path(path.map(std::path::PathBuf::from));
+    }
+
+    pub fn datapacks_view(
+        &self,
+        server_id: &str,
+        world_id: &str,
+    ) -> Result<crate::datapacks::WorldDatapacksView, crate::datapacks::DatapacksError> {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.datapacks_view(server_id, world_id)
+    }
+
+    pub fn datapack_worlds(&self, server_id: &str) -> Vec<String> {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.datapack_worlds(server_id)
+    }
+
+    pub fn set_datapack_runtime(&self, server_id: &str, running: bool, hot_reload: bool) {
+        let mut guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.set_datapack_runtime(server_id, running, hot_reload);
     }
 
     pub fn set_rolling_probe(&self, server_id: &str, reason: Option<&str>) {
