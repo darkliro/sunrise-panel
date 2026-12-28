@@ -1,0 +1,133 @@
+name: release-binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-binaries-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_BUILD_JOBS: "2"
+  RUSTUP_TOOLCHAIN: "1.88.0"
+
+jobs:
+  build:
+    name: Build release binaries (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-apple-darwin
+            os: macos-14
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.88.0"
+          targets: ${{ matrix.target }}
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: sunrise-panel-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}-${{ env.RUSTUP_TOOLCHAIN }}
+          restore-keys: |
+            sunrise-panel-${{ matrix.target }}-
+      - name: Build release binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${TARGET}" --bin sunrise-panel --bin sunrise-setup
+      - name: Package archive and per-target checksums
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          sha256() {
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$@"
+            else
+              shasum -a 256 "$@"
+            fi
+          }
+          ext=""
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            ext=".exe"
+          fi
+          archive="sunrise-panel-setup-${TARGET}.tar.gz"
+          rm -rf dist
+          mkdir -p dist/stage dist/out
+          cp "target/${TARGET}/release/sunrise-panel${ext}" dist/stage/
+          cp "target/${TARGET}/release/sunrise-setup${ext}" dist/stage/
+          cp LICENSE dist/stage/
+          (
+            cd dist/stage
+            sha256 "sunrise-panel${ext}" "sunrise-setup${ext}" LICENSE > SHA256SUMS
+            sha256 -c SHA256SUMS
+          )
+          tar -czf "dist/out/${archive}" -C dist/stage .
+          (
+            cd dist/out
+            sha256 "${archive}" > "SHA256SUMS.${TARGET}"
+            sha256 -c "SHA256SUMS.${TARGET}"
+          )
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/out/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: release
+          merge-multiple: true
+      - name: Assemble and verify SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release
+          find . -maxdepth 1 -type f -name 'SHA256SUMS.*' -print0 \
+            | sort -z \
+            | xargs -0 cat > SHA256SUMS
+          rm -f SHA256SUMS.*
+          sha256sum -c SHA256SUMS
+      - name: Upload release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+              --title "${TAG}" \
+              --notes "sunrise-panel and sunrise-setup binaries for ${TAG}"
+          fi
+          gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber release/*
