@@ -735,6 +735,14 @@ pub enum ActionKind {
     #[serde(rename = "liveops_cancel", alias = "live_ops_cancel")]
     LiveOpsCancel,
     StaffHandoverWrite,
+    ModInstallCatalog,
+    ModUploadInstall,
+    ModEnable,
+    ModDisable,
+    ModUpdate,
+    ModRemove,
+    ModRollback,
+    ModFleetRollout,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1548,6 +1556,50 @@ pub enum ActionInput {
         #[serde(default)]
         unresolved_items: Vec<String>,
     },
+    ModInstallCatalog {
+        server_id: String,
+        mod_id: String,
+        sha256: String,
+        #[serde(default)]
+        content_b64: Option<String>,
+    },
+    ModUploadInstall {
+        server_id: String,
+        filename: String,
+        content_b64: String,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    ModEnable {
+        server_id: String,
+        mod_id: String,
+    },
+    ModDisable {
+        server_id: String,
+        mod_id: String,
+    },
+    ModUpdate {
+        server_id: String,
+        mod_id: String,
+        sha256: String,
+        #[serde(default)]
+        content_b64: Option<String>,
+    },
+    ModRemove {
+        server_id: String,
+        mod_id: String,
+    },
+    ModRollback {
+        server_id: String,
+        snapshot_id: String,
+    },
+    ModFleetRollout {
+        mod_id: String,
+        sha256: String,
+        targets: Vec<String>,
+        #[serde(default)]
+        content_b64: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1611,6 +1663,14 @@ impl ActionInput {
             Self::LiveOpsSchedule { .. } => ActionKind::LiveOpsSchedule,
             Self::LiveOpsCancel { .. } => ActionKind::LiveOpsCancel,
             Self::StaffHandoverWrite { .. } => ActionKind::StaffHandoverWrite,
+            Self::ModInstallCatalog { .. } => ActionKind::ModInstallCatalog,
+            Self::ModUploadInstall { .. } => ActionKind::ModUploadInstall,
+            Self::ModEnable { .. } => ActionKind::ModEnable,
+            Self::ModDisable { .. } => ActionKind::ModDisable,
+            Self::ModUpdate { .. } => ActionKind::ModUpdate,
+            Self::ModRemove { .. } => ActionKind::ModRemove,
+            Self::ModRollback { .. } => ActionKind::ModRollback,
+            Self::ModFleetRollout { .. } => ActionKind::ModFleetRollout,
         }
     }
 }

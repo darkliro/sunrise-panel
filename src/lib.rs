@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod alerts;
+pub mod archive;
 pub mod auth;
 pub mod config;
 pub mod config_form;
@@ -11,6 +12,7 @@ pub mod fleet;
 pub mod host;
 pub mod html;
 pub mod identity;
+pub mod mods;
 pub mod mutations;
 pub mod permissions;
 pub mod proxy;

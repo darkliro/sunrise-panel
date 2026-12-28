@@ -18,6 +18,7 @@ path = "src/lib.rs"
 axum = "0.8"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
+flate2 = "1"
 nix = { version = "0.32", features = ["fs"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

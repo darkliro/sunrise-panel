@@ -329,6 +329,12 @@ impl AppState {
             let _ = std::fs::create_dir_all(&server_root);
             let _ = std::fs::create_dir_all(&config_root);
             engine.configure_roots(server_root, config_root);
+            let catalog_path = state
+                .cfg
+                .plugin_catalog_path
+                .as_ref()
+                .map(std::path::PathBuf::from);
+            engine.set_mod_catalog_path(catalog_path);
             engine.load_persisted_e1d(&state.store);
             if fixtures {
                 engine.seed_e1d_fixtures(&state.store, now);
@@ -468,6 +474,41 @@ impl AppState {
     pub fn rolling_run(&self, run_id: &str) -> Option<RollingRestartRun> {
         let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
         guard.rolling_run(run_id)
+    }
+
+    pub fn mods_view(&self, server_id: &str) -> crate::mods::ServerModsView {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.mods_view(server_id)
+    }
+
+    pub fn catalog_entries(&self) -> Vec<crate::mods::CatalogEntryView> {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.catalog_entries()
+    }
+
+    pub fn global_installed_mods(&self) -> Vec<(String, crate::mods::ModRecord)> {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.global_installed_mods()
+    }
+
+    pub fn latest_mod_rollout(&self) -> Option<crate::mods::RolloutRecord> {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.latest_mod_rollout()
+    }
+
+    pub fn set_mod_probe_failure(&self, server_id: &str, fail: bool) {
+        let mut guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.set_mod_probe_failure(server_id, fail);
+    }
+
+    pub fn report_applied_mods(&self, server_id: &str, reported: &[String]) -> bool {
+        let mut guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.report_mods_applied(server_id, reported)
+    }
+
+    pub fn set_mod_catalog_path(&self, path: Option<&str>) {
+        let mut guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.set_mod_catalog_path(path.map(std::path::PathBuf::from));
     }
 
     pub fn set_rolling_probe(&self, server_id: &str, reason: Option<&str>) {

@@ -17,6 +17,7 @@ pub struct Config {
     pub insecure_bind: bool,
     pub server_data_root: Option<String>,
     pub config_root: Option<String>,
+    pub plugin_catalog_path: Option<String>,
 }
 
 impl Default for Config {
@@ -36,6 +37,7 @@ impl Default for Config {
             insecure_bind: false,
             server_data_root: None,
             config_root: None,
+            plugin_catalog_path: None,
         }
     }
 }

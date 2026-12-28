@@ -1,0 +1,1656 @@
+//! `.smod` manager: pinned catalog verification, static validation, snapshots and canary rollout.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::archive::{self, ArchiveError, ArchiveLimits, StagingDir};
+use crate::store::{make_uuidv7, now_ms, sha256_hex};
+use crate::wire::ErrorCode;
+
+pub const MAX_MOD_MANIFEST_BYTES: u64 = 64 * 1024;
+pub const SUPPORTED_API: &str = "0.2";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModsError {
+    pub status: u16,
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl ModsError {
+    pub fn new(status: u16, code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::new(400, ErrorCode::InvalidInput, message)
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(409, ErrorCode::Conflict, message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(404, ErrorCode::NotFound, message)
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(403, ErrorCode::Forbidden, message)
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(500, ErrorCode::Internal, message)
+    }
+
+    pub fn too_large(message: impl Into<String>) -> Self {
+        Self::new(413, ErrorCode::PayloadTooLarge, message)
+    }
+}
+
+impl From<ArchiveError> for ModsError {
+    fn from(e: ArchiveError) -> Self {
+        let code = match e.code() {
+            "payload_too_large" => ErrorCode::PayloadTooLarge,
+            "zip_bomb_rejected" => ErrorCode::CapExceeded,
+            "cap_exceeded" => ErrorCode::CapExceeded,
+            "io_error" => ErrorCode::Internal,
+            _ => ErrorCode::InvalidInput,
+        };
+        Self::new(e.status(), code, e.message().to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModProvenance {
+    Catalog,
+    Untrusted,
+}
+
+impl ModProvenance {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Catalog => "catalog",
+            Self::Untrusted => "untrusted",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModRecord {
+    pub mod_id: String,
+    pub manifest_id: String,
+    pub name: String,
+    pub version: String,
+    pub api: String,
+    pub side: String,
+    pub capabilities: Vec<String>,
+    pub provenance: ModProvenance,
+    pub archive_sha256: String,
+    pub native_artifact: String,
+    pub enabled: bool,
+    pub installed_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedMod {
+    pub mod_id: String,
+    pub version: String,
+    pub archive_sha256: String,
+    pub provenance: ModProvenance,
+}
+
+impl AppliedMod {
+    fn from_record(r: &ModRecord) -> Self {
+        Self {
+            mod_id: r.mod_id.clone(),
+            version: r.version.clone(),
+            archive_sha256: r.archive_sha256.clone(),
+            provenance: r.provenance,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ServerModsState {
+    pub server_id: String,
+    pub mods: BTreeMap<String, ModRecord>,
+    pub applied: BTreeMap<String, AppliedMod>,
+}
+
+impl ServerModsState {
+    fn desired_active(&self) -> BTreeMap<String, AppliedMod> {
+        self.mods
+            .values()
+            .filter(|m| m.enabled)
+            .map(|m| (m.mod_id.clone(), AppliedMod::from_record(m)))
+            .collect()
+    }
+
+    pub fn pending_restart(&self) -> bool {
+        self.desired_active() != self.applied
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotFile {
+    pub path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotRecord {
+    pub snapshot_id: String,
+    pub server_id: String,
+    pub created_at_ms: u64,
+    pub reason: String,
+    pub mods: BTreeMap<String, ModRecord>,
+    pub applied: BTreeMap<String, AppliedMod>,
+    pub files: Vec<SnapshotFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotSummary {
+    pub snapshot_id: String,
+    pub server_id: String,
+    pub created_at_ms: u64,
+    pub reason: String,
+    pub file_count: usize,
+    pub mod_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RolloutStep {
+    pub server_id: String,
+    pub snapshot_id: String,
+    pub status: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RolloutRecord {
+    pub rollout_id: String,
+    pub mod_id: String,
+    pub archive_sha256: String,
+    pub status: String,
+    pub targets: Vec<String>,
+    pub applied_targets: Vec<String>,
+    pub failed_target: Option<String>,
+    pub rolled_back: bool,
+    pub started_at_ms: u64,
+    pub finished_at_ms: u64,
+    pub steps: Vec<RolloutStep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerModsView {
+    pub server_id: String,
+    pub pending_restart: bool,
+    pub installed: Vec<ModRecord>,
+    pub desired: Vec<AppliedMod>,
+    pub applied: Vec<AppliedMod>,
+    pub snapshots: Vec<SnapshotSummary>,
+    pub last_rollout: Option<RolloutRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogEntryView {
+    pub id: String,
+    pub canonical_id: String,
+    pub name: String,
+    pub version: String,
+    pub sha256: String,
+    pub api: String,
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModManifest {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
+    pub api: String,
+    pub side: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub native: Option<NativeSection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeSection {
+    pub game: String,
+    pub sunrise: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ValidatedSmod {
+    pub mod_id: String,
+    pub manifest: ModManifest,
+    pub native_artifact: String,
+    pub archive_sha256: String,
+    pub report: archive::ArchiveReport,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModPackage {
+    pub mod_id: String,
+    pub manifest: ModManifest,
+    pub native_artifact: String,
+    pub archive_sha256: String,
+    pub provenance: ModProvenance,
+    pub archive_bytes: Vec<u8>,
+}
+
+impl ModPackage {
+    pub fn record(&self, enabled: bool, now: u64, existing: Option<&ModRecord>) -> ModRecord {
+        ModRecord {
+            mod_id: self.mod_id.clone(),
+            manifest_id: self.manifest.id.clone(),
+            name: self.manifest.name.clone(),
+            version: self.manifest.version.clone(),
+            api: self.manifest.api.clone(),
+            side: self.manifest.side.clone(),
+            capabilities: self.manifest.capabilities.clone(),
+            provenance: self.provenance,
+            archive_sha256: self.archive_sha256.clone(),
+            native_artifact: self.native_artifact.clone(),
+            enabled,
+            installed_at_ms: existing.map(|m| m.installed_at_ms).unwrap_or(now),
+            updated_at_ms: now,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ModsPlan {
+    Install {
+        server_id: String,
+        package: ModPackage,
+        enabled: bool,
+        snapshot_id: String,
+        request_id: String,
+        reason: String,
+    },
+    Toggle {
+        server_id: String,
+        mod_id: String,
+        enabled: bool,
+        snapshot_id: String,
+        reason: String,
+    },
+    Remove {
+        server_id: String,
+        mod_id: String,
+        snapshot_id: String,
+        reason: String,
+    },
+    Rollback {
+        server_id: String,
+        target_snapshot_id: String,
+        pre_snapshot_id: String,
+        request_id: String,
+        reason: String,
+    },
+    FleetRollout {
+        package: ModPackage,
+        targets: Vec<String>,
+        snapshot_map: Vec<(String, String, String)>,
+        rollout_id: String,
+        reason: String,
+    },
+}
+
+pub fn canonical_mod_id(id: &str) -> String {
+    id.trim().replace('_', "-").to_ascii_lowercase()
+}
+
+pub fn validate_mod_id(id: &str) -> Result<String, ModsError> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(ModsError::invalid("invalid mod id"));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        return Err(ModsError::invalid("invalid mod id characters"));
+    }
+    Ok(canonical_mod_id(trimmed))
+}
+
+pub fn validate_server_id(server_id: &str) -> Result<(), ModsError> {
+    if server_id.is_empty()
+        || server_id.len() > 64
+        || !server_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ModsError::invalid("invalid server_id"));
+    }
+    Ok(())
+}
+
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, ModsError> {
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(ModsError::invalid("invalid base64 length"));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            vals[i] = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => {
+                    pad += 1;
+                    0
+                }
+                _ => return Err(ModsError::invalid("invalid base64 character")),
+            };
+        }
+        if pad > 2 || (pad > 0 && chunk.iter().take(4).skip(4 - pad).any(|&b| b != b'=')) {
+            return Err(ModsError::invalid("invalid base64 padding"));
+        }
+        let n = ((vals[0] as u32) << 18)
+            | ((vals[1] as u32) << 12)
+            | ((vals[2] as u32) << 6)
+            | (vals[3] as u32);
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Ok(out)
+}
+
+pub fn decode_upload_b64(input: &str) -> Result<Vec<u8>, ModsError> {
+    if input.len() as u64 > archive::MAX_COMPRESSED_BYTES / 3 * 4 + 16 {
+        return Err(ModsError::too_large(
+            "upload exceeds the 64 MiB compressed cap",
+        ));
+    }
+    let bytes = decode_base64(input)?;
+    if bytes.len() as u64 > archive::MAX_COMPRESSED_BYTES {
+        return Err(ModsError::too_large(
+            "upload exceeds the 64 MiB compressed cap",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn contains_wasm_indicator(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("[wasm]")
+        || lower.contains("[[wasm]]")
+        || lower.contains("show_wasm")
+        || lower.contains("allow_wasm")
+        || lower.contains("wasm32")
+}
+
+pub fn validate_smod_archive(bytes: &[u8]) -> Result<ValidatedSmod, ModsError> {
+    let report = archive::validate_zip(bytes)?;
+    let manifest_raw = archive::read_zip_entry(bytes, "sunrise-mod.toml", MAX_MOD_MANIFEST_BYTES)?;
+    let manifest_text = String::from_utf8(manifest_raw)
+        .map_err(|_| ModsError::invalid("sunrise-mod.toml is not UTF-8"))?;
+    if contains_wasm_indicator(&manifest_text) {
+        return Err(ModsError::invalid(
+            "WASM indicators are not allowed in a native .smod",
+        ));
+    }
+    for entry in &report.entries {
+        let lower = entry.path.to_ascii_lowercase();
+        if lower.ends_with(".wasm") || lower.contains("wasm32") {
+            return Err(ModsError::invalid(
+                "WASM artifacts are not allowed in .smod archives",
+            ));
+        }
+    }
+    let manifest: ModManifest = toml::from_str(&manifest_text)
+        .map_err(|e| ModsError::invalid(format!("invalid sunrise-mod.toml: {e}")))?;
+    if manifest.side != "server" {
+        return Err(ModsError::invalid("manifest side must be \"server\""));
+    }
+    if manifest.api != SUPPORTED_API {
+        return Err(ModsError::invalid(format!(
+            "unsupported mod api {}; expected {}",
+            manifest.api, SUPPORTED_API
+        )));
+    }
+    let mod_id = validate_mod_id(&manifest.id)?;
+    let native_artifact = report
+        .entries
+        .iter()
+        .find(|e| {
+            if e.is_dir || e.path.contains('/') {
+                return false;
+            }
+            let lower = e.path.to_ascii_lowercase();
+            let ext_ok =
+                lower.ends_with(".so") || lower.ends_with(".dylib") || lower.ends_with(".dll");
+            let name_ok = lower.starts_with("libsunrise_")
+                || (lower.ends_with(".dll") && lower.starts_with("sunrise_"));
+            ext_ok && name_ok
+        })
+        .map(|e| e.path.clone())
+        .ok_or_else(|| {
+            ModsError::invalid("missing root native cdylib artifact (libsunrise_*.so/.dylib/.dll)")
+        })?;
+    Ok(ValidatedSmod {
+        mod_id,
+        manifest,
+        native_artifact,
+        archive_sha256: report.archive_sha256.clone(),
+        report,
+    })
+}
+
+pub fn build_package(
+    bytes: Vec<u8>,
+    provenance: ModProvenance,
+) -> Result<(ValidatedSmod, ModPackage), ModsError> {
+    if bytes.len() as u64 > archive::MAX_COMPRESSED_BYTES {
+        return Err(ModsError::too_large(
+            "archive exceeds the 64 MiB compressed cap",
+        ));
+    }
+    let validated = validate_smod_archive(&bytes)?;
+    let package = ModPackage {
+        mod_id: validated.mod_id.clone(),
+        manifest: validated.manifest.clone(),
+        native_artifact: validated.native_artifact.clone(),
+        archive_sha256: validated.archive_sha256.clone(),
+        provenance,
+        archive_bytes: bytes,
+    };
+    Ok((validated, package))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CatalogPluginRaw {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    version: String,
+    sha256: String,
+    #[serde(default)]
+    api: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CatalogRaw {
+    #[serde(default)]
+    schema_version: u32,
+    #[serde(default)]
+    plugins: Vec<CatalogPluginRaw>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CatalogPlugin {
+    pub id: String,
+    pub canonical_id: String,
+    pub name: String,
+    pub version: String,
+    pub sha256: String,
+    pub api: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PinnedCatalog {
+    pub schema_version: u32,
+    pub plugins: Vec<CatalogPlugin>,
+}
+
+const BUILTIN_CATALOG: [(&str, &str, &str, &str, &str); 23] = [
+    (
+        "sunrise-coreprotect",
+        "Sunrise CoreProtect",
+        "0.2.0",
+        "2cb6f193dbc699ff16fdb3e815c592ee90dad1e62612c201d96727172c130fd0",
+        "0.2",
+    ),
+    (
+        "sunrise-worldedit",
+        "Sunrise WorldEdit",
+        "0.1.0",
+        "951cf5b24a9ffac4268525c2afe4d67174eaa01be7b328791a3e84d037ae09b2",
+        "0.2",
+    ),
+    (
+        "sunrise-worldguard",
+        "Sunrise WorldGuard",
+        "0.1.0",
+        "57b9dc3b5eb1087411c7ef66f829738269e615377a897f0355c6699ac17edab6",
+        "0.2",
+    ),
+    (
+        "sunrise-essentials",
+        "Sunrise Essentials",
+        "0.1.0",
+        "61fa4b638c31d9d3cbe96039a7ffbbc5dab973de21dd4239541fc5f7c71181a5",
+        "0.2",
+    ),
+    (
+        "sunrise-vault",
+        "Sunrise Vault",
+        "0.1.0",
+        "7bcdd36f276360347a89682863fcf18260ff8e2fc71865cd1726a32c45524a73",
+        "0.2",
+    ),
+    (
+        "sunrise-claims",
+        "Sunrise Claims",
+        "0.1.0",
+        "b4ea12fb8f8c3d1b8c3321b0066fd1794c6915b2830dc4f84c5ada2f84bb1604",
+        "0.2",
+    ),
+    (
+        "sunrise-tab",
+        "Sunrise TAB",
+        "0.1.0",
+        "99b974066fe59f4f68b0a9782a73010ecb4d3bad9fc014ec1fcada67c40986f8",
+        "0.2",
+    ),
+    (
+        "sunrise-multiverse",
+        "Sunrise Multiverse",
+        "0.1.0",
+        "f1bdfa86723fed47870f973394bc91c1babecc6a64ace6a2904c970aae119909",
+        "0.2",
+    ),
+    (
+        "sunrise-menus",
+        "Sunrise Menus",
+        "0.1.0",
+        "99bdc6b2d2c872e1876061b7cf63028164f6b35fa9cbd83b3aa831f1e7240df8",
+        "0.2",
+    ),
+    (
+        "sunrise-papi",
+        "Sunrise PAPI",
+        "0.1.0",
+        "bce9aca6db948e3d92c01ced3aa4ac97fc213196a9e71b3dc7afa8a5014c16bf",
+        "0.2",
+    ),
+    (
+        "sunrise-chunky",
+        "Sunrise Chunky",
+        "0.1.0",
+        "50d0ae67e4b8c958220e2ce641184eb3714cec3144aaf00947ab7129db4e5dd0",
+        "0.2",
+    ),
+    (
+        "sunrise-perms",
+        "Sunrise Perms",
+        "0.1.0",
+        "cd402cb80e21d71713092753976ffc862571e921ef3740609c9607a82a0094d5",
+        "0.2",
+    ),
+    (
+        "sunrise-moderation",
+        "Sunrise Moderation",
+        "0.1.0",
+        "f354494347ebf64a2013afb3a6c28c45337ec3fd89ed2bbd5954c1375b34f7b3",
+        "0.2",
+    ),
+    (
+        "sunrise-spark",
+        "Sunrise Spark",
+        "0.2.0",
+        "ba439bdabc299c52e3a38d8d2095cc581edc9ad6f787aeb7265158fdf1f0f599",
+        "0.2",
+    ),
+    (
+        "sunrise-chunkloaders",
+        "Sunrise Chunkloaders",
+        "0.1.1",
+        "fd055da8155d9cdbc713f065ec546922a0ba0844982a28fec3282a53a5297a68",
+        "0.2",
+    ),
+    (
+        "sunrise-banitem",
+        "Sunrise BanItem",
+        "0.2.0",
+        "e8a59ce2da88e7c20a8aa35695c644c696d6b274996d35d162ec4398a15e7775",
+        "0.2",
+    ),
+    (
+        "sunrise-clearlag",
+        "Sunrise ClearLag",
+        "0.2.0",
+        "b7b6f6770ce65bdebcd198f19a32fbad01b64c233e31805b4bd2e65130e85df1",
+        "0.2",
+    ),
+    (
+        "sunrise-backups",
+        "Sunrise Backups",
+        "0.2.0",
+        "d1e2ea438631b9056756fd0a956e6a0d142d26c38c41dabd6b296066ca147a1d",
+        "0.2",
+    ),
+    (
+        "sunrise-chat",
+        "Sunrise Chat",
+        "0.1.0",
+        "145f9caa4e1e45e31b039bcb5e82465ba226015fbdd3d1bb149590faf6f2812d",
+        "0.2",
+    ),
+    (
+        "sunrise-watchtower",
+        "Sunrise Watchtower",
+        "0.1.0",
+        "840360261e3a99e2ffd29e5fb72a82d52be8a3154ea68bfedc1565922ee370d3",
+        "0.2",
+    ),
+    (
+        "sunrise-market",
+        "Sunrise Market",
+        "0.1.0",
+        "f413c71e95aecffe0a77ec2d2e7d8bd55100d2e1d987e22c39a854c484e5c23b",
+        "0.2",
+    ),
+    (
+        "sunrise-combatlog",
+        "Sunrise CombatLog",
+        "0.1.0",
+        "b5e44fa6591e2fa7a717be24a4f71dfaa872e3ad1be18ba0ce7ee862e0d539b7",
+        "0.2",
+    ),
+    (
+        "sunrise-miningworlds",
+        "Sunrise Mining Worlds",
+        "0.1.0",
+        "bfaf9fe74661c8a180a1c9db7701bd79f86b1849e408a376b26070a54e1d68dd",
+        "0.2",
+    ),
+];
+
+impl PinnedCatalog {
+    pub fn builtin() -> Self {
+        let plugins = BUILTIN_CATALOG
+            .iter()
+            .map(|(id, name, version, sha, api)| CatalogPlugin {
+                id: (*id).to_string(),
+                canonical_id: canonical_mod_id(id),
+                name: (*name).to_string(),
+                version: (*version).to_string(),
+                sha256: (*sha).to_string(),
+                api: (*api).to_string(),
+            })
+            .collect();
+        Self {
+            schema_version: 1,
+            plugins,
+        }
+    }
+
+    pub fn load_from_str(raw: &str) -> Result<Self, ModsError> {
+        let parsed: CatalogRaw = serde_json::from_str(raw)
+            .map_err(|e| ModsError::invalid(format!("invalid catalog.json: {e}")))?;
+        if parsed.schema_version != 0 && parsed.schema_version != 1 {
+            return Err(ModsError::invalid("unsupported catalog schema_version"));
+        }
+        let mut plugins = Vec::new();
+        let mut seen = HashSet::new();
+        for p in parsed.plugins {
+            let id = p.id.trim().to_string();
+            if id.is_empty() {
+                return Err(ModsError::invalid("catalog plugin id is empty"));
+            }
+            let canonical = canonical_mod_id(&id);
+            if !seen.insert(canonical.clone()) {
+                return Err(ModsError::invalid(format!(
+                    "duplicate catalog plugin id: {id}"
+                )));
+            }
+            if !is_sha256_hex(&p.sha256) {
+                return Err(ModsError::invalid(format!(
+                    "catalog plugin {id} has invalid sha256"
+                )));
+            }
+            plugins.push(CatalogPlugin {
+                id,
+                canonical_id: canonical,
+                name: if p.name.is_empty() {
+                    p.id.clone()
+                } else {
+                    p.name
+                },
+                version: p.version,
+                sha256: p.sha256.to_ascii_lowercase(),
+                api: if p.api.is_empty() {
+                    SUPPORTED_API.to_string()
+                } else {
+                    p.api
+                },
+            });
+        }
+        Ok(Self {
+            schema_version: 1,
+            plugins,
+        })
+    }
+}
+
+pub fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[derive(Debug)]
+pub struct ModsManager {
+    server_root: PathBuf,
+    canonical_root: Option<PathBuf>,
+    catalog: PinnedCatalog,
+    catalog_path: Option<PathBuf>,
+    servers: HashMap<String, ServerModsState>,
+    snapshots: HashMap<String, SnapshotRecord>,
+    rollouts: Vec<RolloutRecord>,
+    probe_failures: HashSet<String>,
+}
+
+impl Default for ModsManager {
+    fn default() -> Self {
+        Self {
+            server_root: PathBuf::from("data/server"),
+            canonical_root: None,
+            catalog: PinnedCatalog::builtin(),
+            catalog_path: None,
+            servers: HashMap::new(),
+            snapshots: HashMap::new(),
+            rollouts: Vec::new(),
+            probe_failures: HashSet::new(),
+        }
+    }
+}
+
+impl ModsManager {
+    pub fn configure(&mut self, server_root: &Path) {
+        self.server_root = server_root.to_path_buf();
+        let _ = fs::create_dir_all(server_root);
+        let canonical = fs::canonicalize(server_root).unwrap_or_else(|_| server_root.to_path_buf());
+        self.canonical_root = Some(canonical.clone());
+        self.reload_catalog();
+        self.reload_from_disk();
+    }
+
+    pub fn set_catalog_path(&mut self, path: Option<PathBuf>) {
+        self.catalog_path = path;
+        self.reload_catalog();
+    }
+
+    pub fn catalog_path(&self) -> Option<&Path> {
+        self.catalog_path.as_deref()
+    }
+
+    fn reload_catalog(&mut self) {
+        let candidates: Vec<PathBuf> = if let Some(p) = &self.catalog_path {
+            vec![p.clone()]
+        } else {
+            let data_parent = self
+                .canonical_root
+                .clone()
+                .or_else(|| Some(self.server_root.clone()))
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .unwrap_or_default();
+            vec![
+                PathBuf::from("catalog.json"),
+                self.server_root.join("catalog.json"),
+                data_parent.join("catalog.json"),
+                data_parent.join("sunrise-plugins").join("catalog.json"),
+                PathBuf::from("../sunrise-plugins/catalog.json"),
+            ]
+        };
+        for candidate in candidates {
+            if let Ok(raw) = fs::read_to_string(&candidate)
+                && let Ok(catalog) = PinnedCatalog::load_from_str(&raw)
+            {
+                self.catalog = catalog;
+                return;
+            }
+        }
+        if self.catalog.plugins.is_empty() {
+            self.catalog = PinnedCatalog::builtin();
+        }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.canonical_root
+            .clone()
+            .unwrap_or_else(|| self.server_root.clone())
+    }
+
+    fn mods_root(&self) -> PathBuf {
+        self.root().join("mods")
+    }
+
+    fn server_dir(&self, server_id: &str) -> PathBuf {
+        self.mods_root().join(server_id)
+    }
+
+    fn files_dir(&self, server_id: &str) -> PathBuf {
+        self.server_dir(server_id).join("files")
+    }
+
+    fn snapshots_dir(&self, server_id: &str) -> PathBuf {
+        self.server_dir(server_id).join("snapshots")
+    }
+
+    fn staging_dir(&self, server_id: &str) -> PathBuf {
+        self.server_dir(server_id).join("staging")
+    }
+
+    fn cache_dir(&self) -> PathBuf {
+        self.mods_root().join("cache")
+    }
+
+    fn state(&self, server_id: &str) -> ServerModsState {
+        self.servers
+            .get(server_id)
+            .cloned()
+            .unwrap_or_else(|| ServerModsState {
+                server_id: server_id.to_string(),
+                mods: BTreeMap::new(),
+                applied: BTreeMap::new(),
+            })
+    }
+
+    fn reload_from_disk(&mut self) {
+        self.servers.clear();
+        self.snapshots.clear();
+        let root = self.mods_root();
+        let Ok(entries) = fs::read_dir(&root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let Some(server_id) = dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if server_id == "cache" {
+                continue;
+            }
+            let reg_path = dir.join("registry.json");
+            if let Ok(raw) = fs::read_to_string(&reg_path)
+                && let Ok(state) = serde_json::from_str::<ServerModsState>(&raw)
+            {
+                self.servers.insert(state.server_id.clone(), state);
+            }
+            let snaps = dir.join("snapshots");
+            if let Ok(rd) = fs::read_dir(&snaps) {
+                for snap_entry in rd.flatten() {
+                    let manifest = snap_entry.path().join("manifest.json");
+                    if let Ok(raw) = fs::read_to_string(&manifest)
+                        && let Ok(record) = serde_json::from_str::<SnapshotRecord>(&raw)
+                    {
+                        self.snapshots.insert(record.snapshot_id.clone(), record);
+                    }
+                }
+            }
+        }
+    }
+
+    fn persist_registry(&self, state: &ServerModsState) -> Result<(), ModsError> {
+        let dir = self.server_dir(&state.server_id);
+        fs::create_dir_all(&dir).map_err(|e| ModsError::internal(e.to_string()))?;
+        let tmp = dir.join(format!(".registry-{}-{}.tmp", std::process::id(), now_ms()));
+        let raw =
+            serde_json::to_vec_pretty(state).map_err(|e| ModsError::internal(e.to_string()))?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| ModsError::internal(e.to_string()))?;
+        f.write_all(&raw)
+            .map_err(|e| ModsError::internal(e.to_string()))?;
+        f.flush().map_err(|e| ModsError::internal(e.to_string()))?;
+        let final_path = dir.join("registry.json");
+        fs::rename(&tmp, &final_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            ModsError::internal(e.to_string())
+        })
+    }
+
+    pub fn catalog_entries(&self) -> Vec<CatalogEntryView> {
+        let installed: HashSet<String> = self
+            .servers
+            .values()
+            .flat_map(|s| s.mods.keys().cloned())
+            .collect();
+        self.catalog
+            .plugins
+            .iter()
+            .map(|p| CatalogEntryView {
+                id: p.id.clone(),
+                canonical_id: p.canonical_id.clone(),
+                name: p.name.clone(),
+                version: p.version.clone(),
+                sha256: p.sha256.clone(),
+                api: p.api.clone(),
+                installed: installed.contains(&p.canonical_id),
+            })
+            .collect()
+    }
+
+    pub fn catalog_plugin(&self, mod_id: &str) -> Option<CatalogPlugin> {
+        let canonical = canonical_mod_id(mod_id);
+        self.catalog
+            .plugins
+            .iter()
+            .find(|p| p.canonical_id == canonical)
+            .cloned()
+    }
+
+    pub fn verify_catalog_entry(
+        &self,
+        mod_id: &str,
+        requested_sha: &str,
+    ) -> Result<CatalogPlugin, ModsError> {
+        let canonical = canonical_mod_id(mod_id);
+        let plugin = self
+            .catalog
+            .plugins
+            .iter()
+            .find(|p| p.canonical_id == canonical)
+            .ok_or_else(|| {
+                ModsError::invalid(format!("mod {mod_id} is not in the pinned catalog"))
+            })?;
+        if !is_sha256_hex(requested_sha) {
+            return Err(ModsError::invalid("sha256 must be an exact 64-hex digest"));
+        }
+        if !plugin.sha256.eq_ignore_ascii_case(requested_sha) {
+            return Err(ModsError::invalid(format!(
+                "catalog sha256 mismatch for {mod_id}"
+            )));
+        }
+        Ok(plugin.clone())
+    }
+
+    pub fn load_catalog_artifact(
+        &self,
+        plugin: &CatalogPlugin,
+        requested_sha: &str,
+        provided: Option<&[u8]>,
+    ) -> Result<Vec<u8>, ModsError> {
+        if let Some(bytes) = provided {
+            if bytes.len() as u64 > archive::MAX_COMPRESSED_BYTES {
+                return Err(ModsError::too_large("archive exceeds compressed cap"));
+            }
+            let actual = sha256_hex(bytes);
+            if actual != requested_sha.to_ascii_lowercase() {
+                return Err(ModsError::invalid(
+                    "artifact sha256 does not match requested catalog digest",
+                ));
+            }
+            return Ok(bytes.to_vec());
+        }
+        let dir = self.cache_dir();
+        let candidates = [
+            format!("{}.smod", requested_sha.to_ascii_lowercase()),
+            format!("{}.smod", plugin.id),
+            format!("{}-{}.smod", plugin.id, plugin.version),
+            format!("{}.smod", plugin.canonical_id),
+            format!("{}-{}.smod", plugin.canonical_id, plugin.version),
+        ];
+        for name in &candidates {
+            let path = dir.join(name);
+            if path.is_file() {
+                let meta = fs::metadata(&path).map_err(|e| ModsError::internal(e.to_string()))?;
+                if meta.len() > archive::MAX_COMPRESSED_BYTES {
+                    return Err(ModsError::too_large(
+                        "catalog artifact exceeds compressed cap",
+                    ));
+                }
+                let bytes = fs::read(&path).map_err(|e| ModsError::internal(e.to_string()))?;
+                let actual = sha256_hex(&bytes);
+                if actual != requested_sha.to_ascii_lowercase() {
+                    return Err(ModsError::invalid("catalog artifact sha256 mismatch"));
+                }
+                return Ok(bytes);
+            }
+        }
+        Err(ModsError::not_found(
+            "catalog artifact bytes not available in local mod cache",
+        ))
+    }
+
+    pub fn global_installed(&self) -> Vec<(String, ModRecord)> {
+        let mut out = Vec::new();
+        for (server_id, state) in &self.servers {
+            for record in state.mods.values() {
+                out.push((server_id.clone(), record.clone()));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.mod_id.cmp(&b.1.mod_id)));
+        out
+    }
+
+    pub fn server_state(&self, server_id: &str) -> ServerModsState {
+        self.state(server_id)
+    }
+
+    pub fn installed_mod(&self, server_id: &str, mod_id: &str) -> Option<ModRecord> {
+        let canonical = canonical_mod_id(mod_id);
+        self.servers
+            .get(server_id)
+            .and_then(|s| s.mods.get(&canonical).cloned())
+    }
+
+    pub fn pending_restart(&self, server_id: &str) -> bool {
+        self.servers
+            .get(server_id)
+            .map(|s| s.pending_restart())
+            .unwrap_or(false)
+    }
+
+    pub fn snapshots_for(&self, server_id: &str) -> Vec<SnapshotSummary> {
+        let mut out: Vec<SnapshotSummary> = self
+            .snapshots
+            .values()
+            .filter(|s| s.server_id == server_id)
+            .map(|s| SnapshotSummary {
+                snapshot_id: s.snapshot_id.clone(),
+                server_id: s.server_id.clone(),
+                created_at_ms: s.created_at_ms,
+                reason: s.reason.clone(),
+                file_count: s.files.len(),
+                mod_count: s.mods.len(),
+            })
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
+        out
+    }
+
+    pub fn server_view(&self, server_id: &str) -> ServerModsView {
+        let state = self.state(server_id);
+        let installed: Vec<ModRecord> = state.mods.values().cloned().collect();
+        let desired: Vec<AppliedMod> = state.desired_active().into_values().collect();
+        let applied: Vec<AppliedMod> = state.applied.values().cloned().collect();
+        let last_rollout = self
+            .rollouts
+            .iter()
+            .rev()
+            .find(|r| r.targets.iter().any(|t| t == server_id))
+            .cloned();
+        ServerModsView {
+            server_id: server_id.to_string(),
+            pending_restart: state.pending_restart(),
+            installed,
+            desired,
+            applied,
+            snapshots: self.snapshots_for(server_id),
+            last_rollout,
+        }
+    }
+
+    pub fn latest_rollout(&self) -> Option<RolloutRecord> {
+        self.rollouts.last().cloned()
+    }
+
+    pub fn set_probe_failure(&mut self, server_id: &str, fail: bool) {
+        if fail {
+            self.probe_failures.insert(server_id.to_string());
+        } else {
+            self.probe_failures.remove(server_id);
+        }
+    }
+
+    pub fn probe_ok(&self, server_id: &str) -> bool {
+        !self.probe_failures.contains(server_id)
+    }
+
+    pub fn report_applied_mods(&mut self, server_id: &str, reported: &[String]) -> bool {
+        let state = self.state(server_id);
+        let desired = state.desired_active();
+        let mut matched: BTreeMap<String, AppliedMod> = BTreeMap::new();
+        for token in reported {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (id_part, sha_part) = match trimmed.split_once('@') {
+                Some((a, b)) => (a, Some(b)),
+                None => (trimmed, None),
+            };
+            let canonical = canonical_mod_id(id_part);
+            let Some(desired_mod) = desired.get(&canonical) else {
+                return false;
+            };
+            if let Some(sha) = sha_part
+                && sha.to_ascii_lowercase() != desired_mod.archive_sha256
+            {
+                return false;
+            }
+            matched.insert(canonical, desired_mod.clone());
+        }
+        if matched != desired {
+            return false;
+        }
+        let mut updated = state;
+        updated.applied = desired;
+        let _ = self.persist_registry(&updated);
+        self.servers.insert(server_id.to_string(), updated);
+        true
+    }
+
+    pub fn report_all_applied(&mut self, server_id: &str) -> bool {
+        let ids: Vec<String> = self
+            .state(server_id)
+            .desired_active()
+            .keys()
+            .cloned()
+            .collect();
+        self.report_applied_mods(server_id, &ids)
+    }
+
+    fn collect_files(&self, server_id: &str) -> Result<Vec<(String, PathBuf)>, ModsError> {
+        let root = self.files_dir(server_id);
+        let mut out = Vec::new();
+        if !root.exists() {
+            return Ok(out);
+        }
+        collect_files_recursive(&root, &root, &mut out)
+            .map_err(|e| ModsError::internal(e.to_string()))?;
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    fn create_snapshot(
+        &mut self,
+        server_id: &str,
+        snapshot_id: &str,
+        reason: &str,
+        now: u64,
+    ) -> Result<SnapshotRecord, ModsError> {
+        validate_server_id(server_id)?;
+        let state = self.state(server_id);
+        let snap_dir = self.snapshots_dir(server_id).join(snapshot_id);
+        fs::create_dir_all(&snap_dir).map_err(|e| ModsError::internal(e.to_string()))?;
+        let files_root = snap_dir.join("files");
+        fs::create_dir_all(&files_root).map_err(|e| ModsError::internal(e.to_string()))?;
+        let mut files = Vec::new();
+        for (rel, path) in self.collect_files(server_id)? {
+            let bytes = fs::read(&path).map_err(|e| ModsError::internal(e.to_string()))?;
+            let sha = sha256_hex(&bytes);
+            let dest = files_root.join(&rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| ModsError::internal(e.to_string()))?;
+            }
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+                .map_err(|e| ModsError::internal(e.to_string()))?;
+            f.write_all(&bytes)
+                .map_err(|e| ModsError::internal(e.to_string()))?;
+            f.flush().map_err(|e| ModsError::internal(e.to_string()))?;
+            files.push(SnapshotFile {
+                path: rel,
+                size_bytes: bytes.len() as u64,
+                sha256: sha,
+            });
+        }
+        let record = SnapshotRecord {
+            snapshot_id: snapshot_id.to_string(),
+            server_id: server_id.to_string(),
+            created_at_ms: now,
+            reason: reason.to_string(),
+            mods: state.mods.clone(),
+            applied: state.applied.clone(),
+            files,
+        };
+        let raw =
+            serde_json::to_vec_pretty(&record).map_err(|e| ModsError::internal(e.to_string()))?;
+        let manifest = snap_dir.join("manifest.json");
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&manifest)
+            .map_err(|e| ModsError::internal(e.to_string()))?;
+        f.write_all(&raw)
+            .map_err(|e| ModsError::internal(e.to_string()))?;
+        f.flush().map_err(|e| ModsError::internal(e.to_string()))?;
+        self.snapshots
+            .insert(snapshot_id.to_string(), record.clone());
+        Ok(record)
+    }
+
+    pub fn verify_snapshot(
+        &self,
+        server_id: &str,
+        snapshot_id: &str,
+    ) -> Result<SnapshotRecord, ModsError> {
+        validate_server_id(server_id)?;
+        let manifest_path = self
+            .snapshots_dir(server_id)
+            .join(snapshot_id)
+            .join("manifest.json");
+        let raw = fs::read_to_string(&manifest_path)
+            .map_err(|_| ModsError::not_found("snapshot not found"))?;
+        let record: SnapshotRecord = serde_json::from_str(&raw)
+            .map_err(|_| ModsError::conflict("snapshot manifest is corrupt"))?;
+        if record.server_id != server_id || record.snapshot_id != snapshot_id {
+            return Err(ModsError::conflict(
+                "snapshot does not belong to this server",
+            ));
+        }
+        let snap_files = self
+            .snapshots_dir(server_id)
+            .join(snapshot_id)
+            .join("files");
+        for file in &record.files {
+            let rel = crate::files::FileJail::validate_relative(&file.path)
+                .map_err(|_| ModsError::conflict("snapshot path is invalid"))?;
+            if rel.is_empty() {
+                return Err(ModsError::conflict("snapshot path is empty"));
+            }
+            let path = snap_files.join(&file.path);
+            let bytes =
+                fs::read(&path).map_err(|_| ModsError::conflict("snapshot file is missing"))?;
+            if bytes.len() as u64 != file.size_bytes || sha256_hex(&bytes) != file.sha256 {
+                return Err(ModsError::conflict(
+                    "rollback snapshot bytes failed SHA-256 verification",
+                ));
+            }
+        }
+        Ok(record)
+    }
+
+    fn restore_snapshot_internal(
+        &mut self,
+        server_id: &str,
+        snapshot_id: &str,
+        request_id: &str,
+        now: u64,
+    ) -> Result<(), ModsError> {
+        let record = self.verify_snapshot(server_id, snapshot_id)?;
+        let snap_files = self
+            .snapshots_dir(server_id)
+            .join(snapshot_id)
+            .join("files");
+        let staging_root = self.staging_dir(server_id);
+        let staging = StagingDir::create(&staging_root, request_id).map_err(ModsError::from)?;
+        for file in &record.files {
+            let bytes = fs::read(snap_files.join(&file.path))
+                .map_err(|_| ModsError::conflict("snapshot file is missing"))?;
+            if bytes.len() as u64 != file.size_bytes || sha256_hex(&bytes) != file.sha256 {
+                return Err(ModsError::conflict(
+                    "rollback snapshot bytes failed SHA-256 verification",
+                ));
+            }
+            staging
+                .write_new(&file.path, &bytes)
+                .map_err(ModsError::from)?;
+        }
+        let final_files = self.files_dir(server_id);
+        if let Some(parent) = final_files.parent() {
+            fs::create_dir_all(parent).map_err(|e| ModsError::internal(e.to_string()))?;
+        }
+        staging
+            .commit_dir_swap(&final_files)
+            .map_err(ModsError::from)?;
+        let mut state = ServerModsState {
+            server_id: server_id.to_string(),
+            mods: record.mods.clone(),
+            applied: record.applied.clone(),
+        };
+        state.server_id = server_id.to_string();
+        self.persist_registry(&state)?;
+        self.servers.insert(server_id.to_string(), state);
+        let _ = now;
+        Ok(())
+    }
+
+    pub fn apply_plan(&mut self, plan: &ModsPlan) -> Result<ValueOutcome, ModsError> {
+        let now = now_ms();
+        match plan {
+            ModsPlan::Install {
+                server_id,
+                package,
+                enabled,
+                snapshot_id,
+                request_id,
+                reason,
+            } => {
+                validate_server_id(server_id)?;
+                let state = self.state(server_id);
+                let existing = state.mods.get(&package.mod_id);
+                self.create_snapshot(server_id, snapshot_id, reason, now)?;
+                let staging_root = self.staging_dir(server_id);
+                let staging =
+                    StagingDir::create(&staging_root, request_id).map_err(ModsError::from)?;
+                archive::extract_zip_with_limits(
+                    &package.archive_bytes,
+                    staging.path(),
+                    &ArchiveLimits::default(),
+                )?;
+                let final_dir = self.files_dir(server_id).join(&package.mod_id);
+                if let Some(parent) = final_dir.parent() {
+                    fs::create_dir_all(parent).map_err(|e| ModsError::internal(e.to_string()))?;
+                }
+                staging
+                    .commit_dir_swap(&final_dir)
+                    .map_err(ModsError::from)?;
+                let record = package.record(*enabled, now, existing);
+                let mut updated = state;
+                updated.mods.insert(record.mod_id.clone(), record.clone());
+                self.persist_registry(&updated)?;
+                self.servers.insert(server_id.clone(), updated);
+                Ok(ValueOutcome {
+                    snapshot_id: Some(snapshot_id.clone()),
+                    mod_record: Some(record),
+                    pending_restart: self.pending_restart(server_id),
+                    ..Default::default()
+                })
+            }
+            ModsPlan::Toggle {
+                server_id,
+                mod_id,
+                enabled,
+                snapshot_id,
+                reason,
+            } => {
+                validate_server_id(server_id)?;
+                let canonical = canonical_mod_id(mod_id);
+                let state = self.state(server_id);
+                if !state.mods.contains_key(&canonical) {
+                    return Err(ModsError::not_found("mod is not installed"));
+                }
+                self.create_snapshot(server_id, snapshot_id, reason, now)?;
+                let mut updated = state;
+                let Some(record) = updated.mods.get_mut(&canonical) else {
+                    return Err(ModsError::not_found("mod is not installed"));
+                };
+                record.enabled = *enabled;
+                record.updated_at_ms = now;
+                let out_record = record.clone();
+                self.persist_registry(&updated)?;
+                self.servers.insert(server_id.clone(), updated);
+                Ok(ValueOutcome {
+                    snapshot_id: Some(snapshot_id.clone()),
+                    mod_record: Some(out_record),
+                    pending_restart: self.pending_restart(server_id),
+                    ..Default::default()
+                })
+            }
+            ModsPlan::Remove {
+                server_id,
+                mod_id,
+                snapshot_id,
+                reason,
+            } => {
+                validate_server_id(server_id)?;
+                let canonical = canonical_mod_id(mod_id);
+                let state = self.state(server_id);
+                if !state.mods.contains_key(&canonical) {
+                    return Err(ModsError::not_found("mod is not installed"));
+                }
+                self.create_snapshot(server_id, snapshot_id, reason, now)?;
+                let mod_dir = self.files_dir(server_id).join(&canonical);
+                if mod_dir.exists() {
+                    fs::remove_dir_all(&mod_dir).map_err(|e| ModsError::internal(e.to_string()))?;
+                }
+                let mut updated = state;
+                updated.mods.remove(&canonical);
+                self.persist_registry(&updated)?;
+                self.servers.insert(server_id.clone(), updated);
+                Ok(ValueOutcome {
+                    snapshot_id: Some(snapshot_id.clone()),
+                    pending_restart: self.pending_restart(server_id),
+                    ..Default::default()
+                })
+            }
+            ModsPlan::Rollback {
+                server_id,
+                target_snapshot_id,
+                pre_snapshot_id,
+                request_id,
+                reason,
+            } => {
+                validate_server_id(server_id)?;
+                let _ = self.verify_snapshot(server_id, target_snapshot_id)?;
+                self.create_snapshot(server_id, pre_snapshot_id, reason, now)?;
+                self.restore_snapshot_internal(server_id, target_snapshot_id, request_id, now)?;
+                Ok(ValueOutcome {
+                    snapshot_id: Some(pre_snapshot_id.clone()),
+                    restored_snapshot_id: Some(target_snapshot_id.clone()),
+                    pending_restart: self.pending_restart(server_id),
+                    ..Default::default()
+                })
+            }
+            ModsPlan::FleetRollout {
+                package,
+                targets,
+                snapshot_map,
+                rollout_id,
+                reason,
+            } => self.apply_fleet_rollout(package, targets, snapshot_map, rollout_id, reason, now),
+        }
+    }
+
+    fn apply_fleet_rollout(
+        &mut self,
+        package: &ModPackage,
+        targets: &[String],
+        snapshot_map: &[(String, String, String)],
+        rollout_id: &str,
+        reason: &str,
+        now: u64,
+    ) -> Result<ValueOutcome, ModsError> {
+        if targets.is_empty() {
+            return Err(ModsError::invalid(
+                "fleet rollout requires at least one target",
+            ));
+        }
+        let mut rollout = RolloutRecord {
+            rollout_id: rollout_id.to_string(),
+            mod_id: package.mod_id.clone(),
+            archive_sha256: package.archive_sha256.clone(),
+            status: "running".to_string(),
+            targets: targets.to_vec(),
+            applied_targets: Vec::new(),
+            failed_target: None,
+            rolled_back: false,
+            started_at_ms: now,
+            finished_at_ms: 0,
+            steps: Vec::new(),
+        };
+        let mut applied_servers: Vec<(String, String)> = Vec::new();
+        for target in targets {
+            let Some((_, snapshot_id, request_id)) =
+                snapshot_map.iter().find(|(s, _, _)| s == target)
+            else {
+                return Err(ModsError::internal("missing rollout snapshot plan"));
+            };
+            let state = self.state(target);
+            let existing = state.mods.get(&package.mod_id);
+            if let Err(e) = self.create_snapshot(target, snapshot_id, reason, now) {
+                rollout.status = "aborted".into();
+                rollout.failed_target = Some(target.clone());
+                rollout.finished_at_ms = now_ms();
+                rollout.steps.push(RolloutStep {
+                    server_id: target.clone(),
+                    snapshot_id: snapshot_id.clone(),
+                    status: "failed".into(),
+                    detail: Some(e.message.clone()),
+                });
+                self.rollouts.push(rollout);
+                return Err(e);
+            }
+            let staging_root = self.staging_dir(target);
+            let staging_res = StagingDir::create(&staging_root, request_id)
+                .map_err(ModsError::from)
+                .and_then(|staging| {
+                    archive::extract_zip_with_limits(
+                        &package.archive_bytes,
+                        staging.path(),
+                        &ArchiveLimits::default(),
+                    )?;
+                    let final_dir = self.files_dir(target).join(&package.mod_id);
+                    if let Some(parent) = final_dir.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| ModsError::internal(e.to_string()))?;
+                    }
+                    staging.commit_dir_swap(&final_dir).map_err(ModsError::from)
+                });
+            if let Err(e) = staging_res {
+                rollout.status = "aborted".into();
+                rollout.failed_target = Some(target.clone());
+                rollout.rolled_back = true;
+                rollout.finished_at_ms = now_ms();
+                self.rollbacks_abort(&mut rollout, &applied_servers, request_id, now);
+                self.rollouts.push(rollout);
+                return Err(e);
+            }
+            let record = package.record(true, now, existing);
+            let mut updated = state;
+            updated.mods.insert(record.mod_id.clone(), record.clone());
+            if let Err(e) = self.persist_registry(&updated) {
+                rollout.status = "aborted".into();
+                rollout.failed_target = Some(target.clone());
+                rollout.finished_at_ms = now_ms();
+                self.rollbacks_abort(&mut rollout, &applied_servers, request_id, now);
+                self.rollouts.push(rollout);
+                return Err(e);
+            }
+            self.servers.insert(target.clone(), updated);
+            applied_servers.push((target.clone(), snapshot_id.clone()));
+            rollout.applied_targets.push(target.clone());
+            rollout.steps.push(RolloutStep {
+                server_id: target.clone(),
+                snapshot_id: snapshot_id.clone(),
+                status: "applied".into(),
+                detail: None,
+            });
+            if !self.probe_ok(target) {
+                rollout.status = "aborted".into();
+                rollout.failed_target = Some(target.clone());
+                rollout.steps.push(RolloutStep {
+                    server_id: target.clone(),
+                    snapshot_id: snapshot_id.clone(),
+                    status: "probe_failed".into(),
+                    detail: Some("health probe failed".into()),
+                });
+                self.rollbacks_abort(&mut rollout, &applied_servers, request_id, now);
+                self.rollouts.push(rollout);
+                return Err(ModsError::conflict(
+                    "rollout aborted: health probe failed; affected targets rolled back",
+                ));
+            }
+        }
+        rollout.status = "completed".into();
+        rollout.finished_at_ms = now_ms();
+        let applied_targets = rollout.applied_targets.clone();
+        self.rollouts.push(rollout);
+        Ok(ValueOutcome {
+            rollout_id: Some(rollout_id.to_string()),
+            applied_targets,
+            pending_restart: true,
+            ..Default::default()
+        })
+    }
+
+    fn rollbacks_abort(
+        &mut self,
+        rollout: &mut RolloutRecord,
+        applied_servers: &[(String, String)],
+        request_id: &str,
+        now: u64,
+    ) {
+        for (server_id, snapshot_id) in applied_servers.iter().rev() {
+            let rollback_request = format!("{request_id}-rb-{server_id}");
+            match self.restore_snapshot_internal(server_id, snapshot_id, &rollback_request, now) {
+                Ok(()) => {
+                    rollout.rolled_back = true;
+                    rollout.steps.push(RolloutStep {
+                        server_id: server_id.clone(),
+                        snapshot_id: snapshot_id.clone(),
+                        status: "rolled_back".into(),
+                        detail: None,
+                    });
+                }
+                Err(e) => {
+                    rollout.steps.push(RolloutStep {
+                        server_id: server_id.clone(),
+                        snapshot_id: snapshot_id.clone(),
+                        status: "rollback_failed".into(),
+                        detail: Some(e.message),
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ValueOutcome {
+    pub snapshot_id: Option<String>,
+    pub restored_snapshot_id: Option<String>,
+    pub mod_record: Option<ModRecord>,
+    pub pending_restart: bool,
+    pub rollout_id: Option<String>,
+    pub applied_targets: Vec<String>,
+}
+
+fn collect_files_recursive(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .ok()
+            .and_then(|p| p.to_str())
+            .unwrap_or_default()
+            .replace('\\', "/");
+        if entry.file_type()?.is_dir() {
+            collect_files_recursive(root, &path, out)?;
+        } else if entry.file_type()?.is_file() {
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+pub fn new_snapshot_id(now: u64) -> String {
+    format!("snap-{}", make_uuidv7(now))
+}
+
+pub fn new_rollout_id(now: u64) -> String {
+    format!("rollout-{}", make_uuidv7(now))
+}

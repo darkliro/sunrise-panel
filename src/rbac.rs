@@ -64,6 +64,7 @@ impl Role {
                     | Permission::PanelChunksRead
                     | Permission::PanelLogsRead
                     | Permission::PanelProxyRead
+                    | Permission::PanelModsRead
             ),
             Self::Helper => {
                 Self::Viewer.has(permission)
@@ -119,6 +120,7 @@ impl Role {
                             | Permission::PanelProxyManage
                             | Permission::PanelRollingRestartManage
                             | Permission::PanelTokensManage
+                            | Permission::PanelModsManage
                     )
             }
             Self::Owner => true,
@@ -180,6 +182,9 @@ pub enum Permission {
     PanelPolicyManage,
     PanelNodesManage,
     PanelAuditExport,
+    PanelModsRead,
+    PanelModsManage,
+    PanelModsRollout,
 }
 
 impl Permission {
@@ -231,6 +236,9 @@ impl Permission {
         Permission::PanelPolicyManage,
         Permission::PanelNodesManage,
         Permission::PanelAuditExport,
+        Permission::PanelModsRead,
+        Permission::PanelModsManage,
+        Permission::PanelModsRollout,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -282,6 +290,9 @@ impl Permission {
             Self::PanelPolicyManage => "panel.policy.manage",
             Self::PanelNodesManage => "panel.nodes.manage",
             Self::PanelAuditExport => "panel.audit.export",
+            Self::PanelModsRead => "panel.mods.read",
+            Self::PanelModsManage => "panel.mods.manage",
+            Self::PanelModsRollout => "panel.mods.rollout",
         }
     }
 
@@ -299,6 +310,8 @@ impl Permission {
                 | Self::PanelConfigEdit
                 | Self::PanelPermsEdit
                 | Self::PanelRollbackExecute
+                | Self::PanelModsManage
+                | Self::PanelModsRollout
         )
     }
 }
@@ -499,6 +512,14 @@ pub fn action_permission(kind: ActionKind) -> Option<Permission> {
         ActionKind::AppealDecide => Permission::PanelAppealsHandle,
         ActionKind::LiveOpsSchedule | ActionKind::LiveOpsCancel => Permission::PanelLiveopsManage,
         ActionKind::StaffHandoverWrite => Permission::PanelStaffHandover,
+        ActionKind::ModInstallCatalog
+        | ActionKind::ModUploadInstall
+        | ActionKind::ModEnable
+        | ActionKind::ModDisable
+        | ActionKind::ModUpdate
+        | ActionKind::ModRemove
+        | ActionKind::ModRollback => Permission::PanelModsManage,
+        ActionKind::ModFleetRollout => Permission::PanelModsRollout,
     })
 }
 
@@ -583,6 +604,14 @@ pub fn base_action_policy(kind: ActionKind) -> ActionPolicy {
             (DangerLevel::Medium, true, false)
         }
         ActionKind::StaffHandoverWrite => (DangerLevel::Low, false, false),
+        ActionKind::ModInstallCatalog
+        | ActionKind::ModUploadInstall
+        | ActionKind::ModEnable
+        | ActionKind::ModDisable
+        | ActionKind::ModUpdate
+        | ActionKind::ModRemove
+        | ActionKind::ModRollback
+        | ActionKind::ModFleetRollout => (DangerLevel::Destructive, true, true),
     };
     ActionPolicy {
         permission,

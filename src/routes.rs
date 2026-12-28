@@ -11,7 +11,7 @@ use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{ConnectInfo, Extension, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -51,6 +51,7 @@ pub const ROUTE_TABLE: &[(&str, &str)] = &[
     ("GET", "/servers/{server_id}/config"),
     ("GET", "/permissions"),
     ("GET", "/files"),
+    ("GET", "/servers/{server_id}/mods"),
     ("GET", "/servers/{server_id}/panels"),
     ("GET", "/panels"),
     ("GET", "/panels/{panel_id}"),
@@ -70,6 +71,7 @@ pub const ROUTE_TABLE: &[(&str, &str)] = &[
     ("GET", "/api/v1/servers/{server_id}/metrics"),
     ("GET", "/api/v1/servers/{server_id}/logs"),
     ("GET", "/api/v1/servers/{server_id}/logs/stream"),
+    ("GET", "/api/v1/servers/{server_id}/mods"),
     ("GET", "/api/v1/stream"),
     ("GET", "/manifest.webmanifest"),
     ("GET", "/sw.js"),
@@ -97,6 +99,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         )
         .route("/servers/{server_id}/players/{player_id}", get(player_page))
         .route("/servers/{server_id}/config", get(config_page))
+        .route("/servers/{server_id}/mods", get(mods_page))
         .route("/permissions", get(permissions_page))
         .route("/files", get(files_page))
         .route("/servers/{server_id}/panels", get(server_panels_page))
@@ -156,7 +159,15 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/api/v1/files/read", get(api_files_read))
         .route(
             "/api/v1/panels/{panel_id}/actions/{action_id}",
-            post(action_handler),
+            post(action_handler).layer(DefaultBodyLimit::max(96 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/mods/upload",
+            post(mods_upload_handler).layer(DefaultBodyLimit::max(96 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/mods/report-applied",
+            post(mods_report_applied),
         )
         .route("/api/v1/servers/{server_id}/metrics", get(api_metrics))
         .route("/api/v1/servers/{server_id}/logs", get(api_logs))
@@ -164,6 +175,7 @@ pub fn app(state: Arc<AppState>) -> Router {
             "/api/v1/servers/{server_id}/logs/stream",
             get(api_log_stream),
         )
+        .route("/api/v1/servers/{server_id}/mods", get(api_mods_view))
         .route("/api/v1/stream", get(api_event_stream))
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
@@ -239,12 +251,20 @@ fn is_e1d_ingest_path(path: &str) -> bool {
     path == "/api/v1/node-agent/heartbeat"
 }
 
+fn is_e1f_mods_mutation_path(path: &str) -> bool {
+    path.starts_with("/api/v1/servers/")
+        && (path.ends_with("/mods/upload") || path.ends_with("/mods/report-applied"))
+}
+
 /// Typed POST action/ingest routes are the only mutating routes; everything else stays closed.
 async fn method_guard(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     if method == Method::POST
-        && (is_e1b_mutation_path(&path) || is_e1c_mutation_path(&path) || is_e1d_ingest_path(&path))
+        && (is_e1b_mutation_path(&path)
+            || is_e1c_mutation_path(&path)
+            || is_e1d_ingest_path(&path)
+            || is_e1f_mods_mutation_path(&path))
     {
         return next.run(request).await;
     }
@@ -1846,11 +1866,22 @@ async fn audit_detail_page(
 async fn plugins_page(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
-) -> Html<String> {
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if !can_at_network(&principal, Permission::PanelModsRead) {
+        return forbidden_page(&state, &identity, "panel.mods.read is required");
+    }
+    let catalog = state.catalog_entries();
     let snapshots = state.store.list_snapshots();
     let mut rows = String::new();
     for (name, desc) in crate::world::PLUGIN_CATALOG {
-        let installed = snapshots.iter().any(|s| s.plugin_id == name);
+        let installed = snapshots.iter().any(|s| s.plugin_id == name)
+            || catalog
+                .iter()
+                .any(|c| c.canonical_id == crate::mods::canonical_mod_id(name) && c.installed);
+        let catalog_entry = catalog
+            .iter()
+            .find(|c| c.canonical_id == crate::mods::canonical_mod_id(name));
         let state_badge = if installed {
             html::badge("ok", "installed · panels present")
         } else if name == "sunrise-panel"
@@ -1861,18 +1892,289 @@ async fn plugins_page(
         } else {
             html::badge("unknown", "not installed / no panels")
         };
+        let pinned = catalog_entry
+            .map(|c| {
+                format!(
+                    "{} · <code>{}</code>",
+                    html::clean(&c.version, 32),
+                    html::esc(&c.sha256)
+                )
+            })
+            .unwrap_or_else(|| "—".into());
         rows.push_str(&format!(
-            "<tr><td><code>{}</code></td><td>{}</td><td>{}</td></tr>",
+            "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td></tr>",
             html::esc(name),
             html::clean(desc, 120),
+            pinned,
             state_badge
         ));
     }
+    let installed = state.global_installed_mods();
+    let installed_rows: String = if installed.is_empty() {
+        "<p class=\"muted\">No server mods installed yet.</p>".into()
+    } else {
+        let mut out = String::from("<ul>");
+        for (server_id, record) in installed {
+            let pending = state
+                .mutations
+                .lock()
+                .unwrap()
+                .mods_pending_restart(&server_id);
+            out.push_str(&format!(
+                "<li><a href=\"/servers/{sid}/mods\">{mid}</a> on {sid} · {} · {} · {}</li>",
+                html::clean(&record.version, 32),
+                html::badge(
+                    if record.provenance == crate::mods::ModProvenance::Catalog {
+                        "ok"
+                    } else {
+                        "warn"
+                    },
+                    record.provenance.as_str()
+                ),
+                if pending {
+                    html::badge("warn", "pending restart")
+                } else {
+                    html::badge("ok", "applied")
+                },
+                sid = html::esc(&server_id),
+                mid = html::esc(&record.mod_id),
+            ));
+        }
+        out.push_str("</ul>");
+        out
+    };
     let content = format!(
-        "<header class=\"page-head\"><h1>23-plugin catalog</h1><p class=\"muted\">Read-only availability matrix. Unknown/absent plugins are shown honestly; no install controls exist in E1a.</p></header>\
-<section class=\"card\"><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Plugin ID</th><th scope=\"col\">Description</th><th scope=\"col\">Availability</th></tr></thead><tbody>{rows}</tbody></table></div></section>"
+        "<header class=\"page-head\"><h1>23-plugin catalog</h1><p class=\"muted\">Pinned catalog SHA-256 availability matrix with per-server .smod install state. Unknown/absent plugins are shown honestly.</p></header>\
+<section class=\"card\"><div class=\"card-head\"><h2>Pinned catalog</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Plugin ID</th><th scope=\"col\">Description</th><th scope=\"col\">Pinned release</th><th scope=\"col\">Availability</th></tr></thead><tbody>{rows}</tbody></table></div></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Installed .smods</h2></div>{installed_rows}</section>"
     );
-    render(&state, &identity, "Plugin catalog", "plugins", &content)
+    render(&state, &identity, "Plugin catalog", "plugins", &content).into_response()
+}
+
+async fn mods_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+) -> Response {
+    let Some(server) = state.server(&server_id) else {
+        return not_found_page(&state, &identity, &format!("unknown server {server_id}"));
+    };
+    if !can_at_server(&state, &principal, Permission::PanelModsRead, &server_id) {
+        return forbidden_page(&state, &identity, "panel.mods.read is required");
+    }
+    let view = state.mods_view(&server_id);
+    let pending_badge = if view.pending_restart {
+        html::badge("warn", "pending restart")
+    } else {
+        html::badge("ok", "in sync")
+    };
+    let desired_rows: String = view
+        .installed
+        .iter()
+        .map(|m| {
+            format!(
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td></tr>",
+                html::esc(&m.mod_id),
+                html::clean(&m.version, 32),
+                html::clean(&m.api, 16),
+                html::clean(&m.side, 16),
+                html::badge(
+                    if m.provenance == crate::mods::ModProvenance::Catalog {
+                        "ok"
+                    } else {
+                        "warn"
+                    },
+                    m.provenance.as_str()
+                ),
+                html::esc(&m.archive_sha256),
+                if m.enabled { "enabled" } else { "disabled" }
+            )
+        })
+        .collect();
+    let applied_rows: String = view
+        .applied
+        .iter()
+        .map(|m| {
+            format!(
+                "<tr><td><code>{}</code></td><td>{}</td><td><code>{}</code></td><td>{}</td></tr>",
+                html::esc(&m.mod_id),
+                html::clean(&m.version, 32),
+                html::esc(&m.archive_sha256),
+                html::clean(m.provenance.as_str(), 16)
+            )
+        })
+        .collect();
+    let snap_rows: String = view
+        .snapshots
+        .iter()
+        .map(|s| {
+            format!(
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html::esc(&s.snapshot_id),
+                html::fmt_ts(s.created_at_ms),
+                html::clean(&s.reason, 120),
+                s.mod_count,
+                s.file_count
+            )
+        })
+        .collect();
+    let rollout_html = view
+        .last_rollout
+        .as_ref()
+        .map(|r| {
+            format!(
+                "<p>{} · {} · targets {} · applied {} · rolled_back {}</p>",
+                html::esc(&r.rollout_id),
+                html::badge(
+                    if r.status == "completed" {
+                        "ok"
+                    } else {
+                        "warn"
+                    },
+                    &r.status
+                ),
+                html::clean(&r.targets.join(", "), 200),
+                html::clean(&r.applied_targets.join(", "), 200),
+                r.rolled_back
+            )
+        })
+        .unwrap_or_else(|| "<p class=\"muted\">No fleet rollout recorded.</p>".into());
+    let content = format!(
+        "<header class=\"page-head\"><h1>.smod Manager · {sid}</h1><p>{label} · desired vs applied {pending}</p></header>\
+<section class=\"card\"><div class=\"card-head\"><h2>Desired mods</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Mod</th><th scope=\"col\">Version</th><th scope=\"col\">API</th><th scope=\"col\">Side</th><th scope=\"col\">Provenance</th><th scope=\"col\">SHA-256</th><th scope=\"col\">State</th></tr></thead><tbody>{desired_rows}</tbody></table></div></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Applied runtime</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Mod</th><th scope=\"col\">Version</th><th scope=\"col\">SHA-256</th><th scope=\"col\">Provenance</th></tr></thead><tbody>{applied_rows}</tbody></table></div></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Fleet rollout</h2></div>{rollout_html}</section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Pre-change snapshots</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Snapshot</th><th scope=\"col\">Created</th><th scope=\"col\">Reason</th><th scope=\"col\">Mods</th><th scope=\"col\">Files</th></tr></thead><tbody>{snap_rows}</tbody></table></div></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Actions API</h2></div><p class=\"muted\">Use typed actions <code>mod_install_catalog</code>, <code>mod_upload_install</code>, <code>mod_enable</code>, <code>mod_disable</code>, <code>mod_update</code>, <code>mod_remove</code>, <code>mod_rollback</code>, <code>mod_fleet_rollout</code> with exact <code>expected_revision</code>, step-up, reason and audit-before-apply. Custom uploads stay permanently tagged <code>untrusted</code>; native cdylib only, zero WASM.</p></section>",
+        sid = html::esc(&server_id),
+        label = html::clean(&server.label, 100),
+        pending = pending_badge,
+    );
+    render(
+        &state,
+        &identity,
+        &format!(".smod Manager · {server_id}"),
+        "servers",
+        &content,
+    )
+    .into_response()
+}
+
+async fn api_mods_view(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) =
+        require_server_permission(&state, &principal, Permission::PanelModsRead, &server_id)
+    {
+        return res;
+    }
+    let view = state.mods_view(&server_id);
+    (
+        StatusCode::OK,
+        Json(json!({ "schema_version": 1, "mods": view })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModsUploadBody {
+    filename: String,
+    content_b64: String,
+    #[serde(default)]
+    sha256: Option<String>,
+    reason: String,
+    expected_revision: u64,
+    idempotency_key: String,
+    #[serde(default)]
+    step_up_token: Option<String>,
+}
+
+async fn mods_upload_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    body: Result<Json<ModsUploadBody>, JsonRejection>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    let Ok(Json(body)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed mod upload request body",
+        );
+    };
+    let request = ActionRequest {
+        schema_version: 1,
+        panel_id: "mods.panel".into(),
+        action_id: "upload".into(),
+        kind: wire::ActionKind::ModUploadInstall,
+        target: wire::ActionTarget::Server {
+            server_id: server_id.clone(),
+        },
+        expected_revision: body.expected_revision,
+        idempotency_key: body.idempotency_key,
+        reason: Some(body.reason),
+        step_up_token: body.step_up_token,
+        input: wire::ActionInput::ModUploadInstall {
+            server_id,
+            filename: body.filename,
+            content_b64: body.content_b64,
+            sha256: body.sha256,
+        },
+    };
+    let outcome = state.execute_mutation(&principal, &request);
+    let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(outcome.body)).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModsReportAppliedBody {
+    applied: Vec<String>,
+}
+
+async fn mods_report_applied(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    body: Result<Json<ModsReportAppliedBody>, JsonRejection>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) =
+        require_server_permission(&state, &principal, Permission::PanelModsManage, &server_id)
+    {
+        return res;
+    }
+    let Ok(Json(body)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed applied report body",
+        );
+    };
+    let matched = state.report_applied_mods(&server_id, &body.applied);
+    let view = state.mods_view(&server_id);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "schema_version": 1,
+            "matched": matched,
+            "pending_restart": view.pending_restart,
+            "mods": view,
+        })),
+    )
+        .into_response()
 }
 
 async fn evidence_page(

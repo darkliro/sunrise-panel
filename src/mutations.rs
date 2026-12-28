@@ -17,6 +17,10 @@ use crate::e1e::{
     anticheat_group_key, build_anticheat_groups, economy_health, staff_ops_view, validate_note,
     validate_timezone,
 };
+use crate::mods::{
+    self, AppliedMod, ModProvenance, ModRecord, ModsError, ModsManager, ModsPlan, build_package,
+    decode_upload_b64, new_rollout_id, new_snapshot_id, validate_server_id,
+};
 use crate::permissions::{
     self, PermissionError, PermissionPreview, PermissionSnapshotRecord, PermissionSnapshotSummary,
     PermissionTreePatch, PermissionTreeState, PermissionTreeView,
@@ -252,6 +256,9 @@ enum StateMutation {
         key: String,
         record: UnmaskRecord,
     },
+    ApplyMods {
+        plan: ModsPlan,
+    },
 }
 
 struct PreparedAction {
@@ -293,6 +300,7 @@ pub struct MutationEngine {
     unmask_records: HashMap<String, UnmaskRecord>,
     files_root: PathBuf,
     config_root: PathBuf,
+    mods: ModsManager,
     assertion_secret: Vec<u8>,
     assertion_replay: ReplayCache,
     pub policy_version: u64,
@@ -338,6 +346,7 @@ impl Default for MutationEngine {
             unmask_records: HashMap::new(),
             files_root: PathBuf::from("data/server"),
             config_root: PathBuf::from("data/server/config"),
+            mods: ModsManager::default(),
             assertion_secret: secret,
             assertion_replay: ReplayCache::new(),
             policy_version: rbac::PANEL_POLICY_VERSION,
@@ -425,6 +434,14 @@ pub fn action_kind_name(kind: ActionKind) -> &'static str {
         ActionKind::LiveOpsSchedule => "liveops_schedule",
         ActionKind::LiveOpsCancel => "liveops_cancel",
         ActionKind::StaffHandoverWrite => "staff_handover_write",
+        ActionKind::ModInstallCatalog => "mod_install_catalog",
+        ActionKind::ModUploadInstall => "mod_upload_install",
+        ActionKind::ModEnable => "mod_enable",
+        ActionKind::ModDisable => "mod_disable",
+        ActionKind::ModUpdate => "mod_update",
+        ActionKind::ModRemove => "mod_remove",
+        ActionKind::ModRollback => "mod_rollback",
+        ActionKind::ModFleetRollout => "mod_fleet_rollout",
     }
 }
 
@@ -1389,6 +1406,18 @@ impl MutationEngine {
                     record.audit_event_id = audit.event_id.clone();
                     self.unmask_records.insert(key, record);
                 }
+                StateMutation::ApplyMods { plan } => {
+                    if let Err(e) = self.mods.apply_plan(&plan) {
+                        return self.mods_apply_failed(store, &audit, &e, &request.action_id);
+                    }
+                    if let ModsPlan::FleetRollout { targets, .. } = &plan {
+                        for target in targets {
+                            let key = format!("mods:{target}");
+                            let current = self.revisions.get(&key).copied().unwrap_or(1);
+                            self.revisions.insert(key, current + 1);
+                        }
+                    }
+                }
             }
         }
         self.consume_preview_for_request(request);
@@ -1689,6 +1718,16 @@ impl MutationEngine {
                 note,
                 unresolved_items,
             } => self.prepare_staff_handover(request, note, unresolved_items, principal, now),
+            ActionInput::ModInstallCatalog { .. }
+            | ActionInput::ModUploadInstall { .. }
+            | ActionInput::ModEnable { .. }
+            | ActionInput::ModDisable { .. }
+            | ActionInput::ModUpdate { .. }
+            | ActionInput::ModRemove { .. }
+            | ActionInput::ModRollback { .. }
+            | ActionInput::ModFleetRollout { .. } => {
+                self.prepare_mods_action(request, target_scope, now)
+            }
             ActionInput::ConsoleCommand { .. }
             | ActionInput::FileWrite { .. }
             | ActionInput::FileDelete { .. }
@@ -1696,6 +1735,470 @@ impl MutationEngine {
                 "action kind is not enabled in this slice",
             )),
         }
+    }
+
+    fn prepare_mods_action(
+        &self,
+        request: &ActionRequest,
+        target_scope: &TargetScope,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        match &request.input {
+            ActionInput::ModInstallCatalog {
+                server_id,
+                mod_id,
+                sha256,
+                content_b64,
+            } => {
+                validate_server_id(server_id).map_err(mods_error)?;
+                self.require_mods_server_scope(target_scope, server_id)?;
+                let provided = content_b64
+                    .as_deref()
+                    .map(mods::decode_upload_b64)
+                    .transpose()
+                    .map_err(mods_error)?;
+                let package = self.load_catalog_package(mod_id, sha256, provided)?;
+                self.prepare_mods_install(request, server_id, package, now)
+            }
+            ActionInput::ModUploadInstall {
+                server_id,
+                filename,
+                content_b64,
+                sha256,
+            } => {
+                validate_server_id(server_id).map_err(mods_error)?;
+                self.require_mods_server_scope(target_scope, server_id)?;
+                validate_upload_filename(filename).map_err(mods_error)?;
+                let bytes = decode_upload_b64(content_b64).map_err(mods_error)?;
+                if let Some(expected) = sha256.as_deref()
+                    && !expected.trim().is_empty()
+                {
+                    if !mods::is_sha256_hex(expected.trim()) {
+                        return Err(MutationError::invalid(
+                            "sha256 must be an exact 64-hex digest",
+                        ));
+                    }
+                    if sha256_hex(&bytes) != expected.trim().to_ascii_lowercase() {
+                        return Err(MutationError::invalid("upload sha256 mismatch"));
+                    }
+                }
+                let (_validated, package) =
+                    build_package(bytes, ModProvenance::Untrusted).map_err(mods_error)?;
+                self.prepare_mods_install(request, server_id, package, now)
+            }
+            ActionInput::ModUpdate {
+                server_id,
+                mod_id,
+                sha256,
+                content_b64,
+            } => {
+                validate_server_id(server_id).map_err(mods_error)?;
+                self.require_mods_server_scope(target_scope, server_id)?;
+                let canonical = mods::validate_mod_id(mod_id).map_err(mods_error)?;
+                if self.mods.installed_mod(server_id, &canonical).is_none() {
+                    return Err(MutationError::new(
+                        404,
+                        ErrorCode::NotFound,
+                        "mod is not installed on this server",
+                    ));
+                }
+                let provided = content_b64
+                    .as_deref()
+                    .map(mods::decode_upload_b64)
+                    .transpose()
+                    .map_err(mods_error)?;
+                let package = self.load_catalog_package(&canonical, sha256, provided)?;
+                if package.mod_id != canonical {
+                    return Err(MutationError::invalid(
+                        "update artifact manifest id does not match mod_id",
+                    ));
+                }
+                self.prepare_mods_install(request, server_id, package, now)
+            }
+            ActionInput::ModEnable { server_id, mod_id } => {
+                validate_server_id(server_id).map_err(mods_error)?;
+                self.require_mods_server_scope(target_scope, server_id)?;
+                self.prepare_mods_toggle(request, server_id, mod_id, true, now)
+            }
+            ActionInput::ModDisable { server_id, mod_id } => {
+                validate_server_id(server_id).map_err(mods_error)?;
+                self.require_mods_server_scope(target_scope, server_id)?;
+                self.prepare_mods_toggle(request, server_id, mod_id, false, now)
+            }
+            ActionInput::ModRemove { server_id, mod_id } => {
+                validate_server_id(server_id).map_err(mods_error)?;
+                self.require_mods_server_scope(target_scope, server_id)?;
+                self.prepare_mods_remove(request, server_id, mod_id, now)
+            }
+            ActionInput::ModRollback {
+                server_id,
+                snapshot_id,
+            } => {
+                validate_server_id(server_id).map_err(mods_error)?;
+                self.require_mods_server_scope(target_scope, server_id)?;
+                self.prepare_mods_rollback(request, server_id, snapshot_id, now)
+            }
+            ActionInput::ModFleetRollout {
+                mod_id,
+                sha256,
+                targets,
+                content_b64,
+            } => {
+                if !matches!(target_scope, TargetScope::Network) {
+                    return Err(MutationError::invalid(
+                        "fleet rollout requires a network/panel target",
+                    ));
+                }
+                if targets.is_empty() || targets.len() > 32 {
+                    return Err(MutationError::invalid(
+                        "fleet rollout requires 1..=32 targets",
+                    ));
+                }
+                let mut seen = std::collections::HashSet::new();
+                for target in targets {
+                    validate_server_id(target).map_err(mods_error)?;
+                    if !seen.insert(target.clone()) {
+                        return Err(MutationError::invalid(
+                            "duplicate server in fleet rollout targets",
+                        ));
+                    }
+                }
+                let provided = content_b64
+                    .as_deref()
+                    .map(mods::decode_upload_b64)
+                    .transpose()
+                    .map_err(mods_error)?;
+                let package = self.load_catalog_package(mod_id, sha256, provided)?;
+                let key = "mods-fleet".to_string();
+                let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+                let snapshot_map: Vec<(String, String, String)> = targets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        (
+                            t.clone(),
+                            new_snapshot_id(now.saturating_add(i as u64)),
+                            format!("rollout-{}-{}", request.idempotency_key, i),
+                        )
+                    })
+                    .collect();
+                let rollout_id = new_rollout_id(now);
+                let before_json = json!({"rollouts": targets}).to_string();
+                let after_json = json!({
+                    "rollout_id": rollout_id,
+                    "mod_id": package.mod_id,
+                    "sha256": package.archive_sha256,
+                    "targets": targets,
+                    "canary": targets.first(),
+                    "max_unavailable": 1,
+                    "pending_restart": true,
+                })
+                .to_string();
+                let plan = ModsPlan::FleetRollout {
+                    package,
+                    targets: targets.clone(),
+                    snapshot_map,
+                    rollout_id: rollout_id.clone(),
+                    reason: request.reason.clone().unwrap_or_default(),
+                };
+                Ok(PreparedAction {
+                    before_sha: sha256_hex(before_json.as_bytes()),
+                    after_sha: sha256_hex(after_json.as_bytes()),
+                    new_revision,
+                    result: json!({
+                        "rollout_id": rollout_id,
+                        "mod_id": mod_id,
+                        "sha256": sha256,
+                        "targets": targets,
+                        "canary": targets.first(),
+                        "max_unavailable": 1,
+                        "pending_restart": true,
+                    }),
+                    mutations: vec![
+                        StateMutation::ApplyMods { plan },
+                        StateMutation::SetRevision {
+                            key,
+                            revision: new_revision,
+                        },
+                    ],
+                    diff_before: before_json,
+                    diff_after: after_json,
+                })
+            }
+            _ => Err(MutationError::invalid("not a mods action")),
+        }
+    }
+
+    fn require_mods_server_scope(
+        &self,
+        target_scope: &TargetScope,
+        server_id: &str,
+    ) -> Result<(), MutationError> {
+        match target_scope {
+            TargetScope::Server {
+                server_id: scope_server,
+                ..
+            } if scope_server == server_id => Ok(()),
+            _ => Err(MutationError::invalid(
+                "target scope mismatch for mods action",
+            )),
+        }
+    }
+
+    fn load_catalog_package(
+        &self,
+        mod_id: &str,
+        sha256: &str,
+        provided: Option<Vec<u8>>,
+    ) -> Result<mods::ModPackage, MutationError> {
+        let plugin = self
+            .mods
+            .verify_catalog_entry(mod_id, sha256)
+            .map_err(mods_error)?;
+        let bytes = self
+            .mods
+            .load_catalog_artifact(&plugin, sha256, provided.as_deref())
+            .map_err(mods_error)?;
+        let (_validated, package) =
+            build_package(bytes, ModProvenance::Catalog).map_err(mods_error)?;
+        if package.mod_id != plugin.canonical_id {
+            return Err(MutationError::invalid(
+                "artifact manifest id does not match pinned catalog entry",
+            ));
+        }
+        Ok(package)
+    }
+
+    fn prepare_mods_install(
+        &self,
+        request: &ActionRequest,
+        server_id: &str,
+        package: mods::ModPackage,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        let key = format!("mods:{server_id}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let state = self.mods.server_state(server_id);
+        let existing = state.mods.get(&package.mod_id).cloned();
+        let enabled = existing.as_ref().map(|m| m.enabled).unwrap_or(true);
+        let record = package.record(enabled, now, existing.as_ref());
+        let snapshot_id = new_snapshot_id(now);
+        let request_id = format!("install-{}", request.idempotency_key);
+        let reason = request.reason.clone().unwrap_or_default();
+        let mut after_mods = state.mods.clone();
+        after_mods.insert(record.mod_id.clone(), record.clone());
+        let pending = desired_active_map(&after_mods) != state.applied;
+        let before_json = serde_json::to_string(&state.mods).unwrap_or_default();
+        let after_json = serde_json::to_string(&after_mods).unwrap_or_default();
+        let snapshot_id_out = snapshot_id.clone();
+        let plan = ModsPlan::Install {
+            server_id: server_id.to_string(),
+            package,
+            enabled,
+            snapshot_id,
+            request_id,
+            reason,
+        };
+        Ok(PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result: json!({
+                "server_id": server_id,
+                "mod": record,
+                "desired": desired_active_map(&after_mods),
+                "applied": state.applied,
+                "pending_restart": pending,
+                "snapshot_id": snapshot_id_out,
+            }),
+            mutations: vec![
+                StateMutation::ApplyMods { plan },
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        })
+    }
+
+    fn prepare_mods_toggle(
+        &self,
+        request: &ActionRequest,
+        server_id: &str,
+        mod_id: &str,
+        enabled: bool,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        let canonical = mods::validate_mod_id(mod_id).map_err(mods_error)?;
+        let state = self.mods.server_state(server_id);
+        let Some(existing) = state.mods.get(&canonical).cloned() else {
+            return Err(MutationError::new(
+                404,
+                ErrorCode::NotFound,
+                "mod is not installed on this server",
+            ));
+        };
+        let key = format!("mods:{server_id}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let snapshot_id = new_snapshot_id(now);
+        let mut after_mods = state.mods.clone();
+        if let Some(record) = after_mods.get_mut(&canonical) {
+            record.enabled = enabled;
+            record.updated_at_ms = now;
+        }
+        let pending = desired_active_map(&after_mods) != state.applied;
+        let before_json = serde_json::to_string(&state.mods).unwrap_or_default();
+        let after_json = serde_json::to_string(&after_mods).unwrap_or_default();
+        let snapshot_out = snapshot_id.clone();
+        let plan = if enabled {
+            ModsPlan::Toggle {
+                server_id: server_id.to_string(),
+                mod_id: canonical.clone(),
+                enabled: true,
+                snapshot_id,
+                reason: request.reason.clone().unwrap_or_default(),
+            }
+        } else {
+            ModsPlan::Toggle {
+                server_id: server_id.to_string(),
+                mod_id: canonical.clone(),
+                enabled: false,
+                snapshot_id,
+                reason: request.reason.clone().unwrap_or_default(),
+            }
+        };
+        Ok(PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result: json!({
+                "server_id": server_id,
+                "mod_id": canonical,
+                "model": existing,
+                "enabled": enabled,
+                "desired": desired_active_map(&after_mods),
+                "applied": state.applied,
+                "pending_restart": pending,
+                "snapshot_id": snapshot_out,
+            }),
+            mutations: vec![
+                StateMutation::ApplyMods { plan },
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        })
+    }
+
+    fn prepare_mods_remove(
+        &self,
+        request: &ActionRequest,
+        server_id: &str,
+        mod_id: &str,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        let canonical = mods::validate_mod_id(mod_id).map_err(mods_error)?;
+        let state = self.mods.server_state(server_id);
+        if !state.mods.contains_key(&canonical) {
+            return Err(MutationError::new(
+                404,
+                ErrorCode::NotFound,
+                "mod is not installed on this server",
+            ));
+        }
+        let key = format!("mods:{server_id}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let snapshot_id = new_snapshot_id(now);
+        let mut after_mods = state.mods.clone();
+        after_mods.remove(&canonical);
+        let pending = desired_active_map(&after_mods) != state.applied;
+        let before_json = serde_json::to_string(&state.mods).unwrap_or_default();
+        let after_json = serde_json::to_string(&after_mods).unwrap_or_default();
+        let snapshot_out = snapshot_id.clone();
+        let plan = ModsPlan::Remove {
+            server_id: server_id.to_string(),
+            mod_id: canonical.clone(),
+            snapshot_id,
+            reason: request.reason.clone().unwrap_or_default(),
+        };
+        Ok(PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result: json!({
+                "server_id": server_id,
+                "mod_id": canonical,
+                "desired": desired_active_map(&after_mods),
+                "applied": state.applied,
+                "pending_restart": pending,
+                "snapshot_id": snapshot_out,
+            }),
+            mutations: vec![
+                StateMutation::ApplyMods { plan },
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        })
+    }
+
+    fn prepare_mods_rollback(
+        &self,
+        request: &ActionRequest,
+        server_id: &str,
+        snapshot_id: &str,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        let snapshot = self
+            .mods
+            .verify_snapshot(server_id, snapshot_id)
+            .map_err(mods_error)?;
+        let key = format!("mods:{server_id}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let pre_snapshot_id = new_snapshot_id(now);
+        let state = self.mods.server_state(server_id);
+        let pending = desired_active_map(&snapshot.mods) != snapshot.applied;
+        let before_json = serde_json::to_string(&state.mods).unwrap_or_default();
+        let after_json = serde_json::to_string(&snapshot.mods).unwrap_or_default();
+        let target_out = snapshot_id.to_string();
+        let pre_out = pre_snapshot_id.clone();
+        let plan = ModsPlan::Rollback {
+            server_id: server_id.to_string(),
+            target_snapshot_id: snapshot_id.to_string(),
+            pre_snapshot_id,
+            request_id: format!("rollback-{}", request.idempotency_key),
+            reason: request.reason.clone().unwrap_or_default(),
+        };
+        Ok(PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result: json!({
+                "server_id": server_id,
+                "restored_snapshot_id": target_out,
+                "snapshot_id": pre_out,
+                "desired": desired_active_map(&snapshot.mods),
+                "applied": snapshot.applied,
+                "pending_restart": pending,
+            }),
+            mutations: vec![
+                StateMutation::ApplyMods { plan },
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        })
     }
 
     fn prepare_inventory(
@@ -3478,6 +3981,39 @@ impl MutationEngine {
     pub fn configure_roots(&mut self, files_root: PathBuf, config_root: PathBuf) {
         self.files_root = files_root;
         self.config_root = config_root;
+        self.mods.configure(&self.files_root);
+    }
+
+    pub fn set_mod_catalog_path(&mut self, path: Option<PathBuf>) {
+        self.mods.set_catalog_path(path);
+    }
+
+    pub fn mods_view(&self, server_id: &str) -> mods::ServerModsView {
+        self.mods.server_view(server_id)
+    }
+
+    pub fn catalog_entries(&self) -> Vec<mods::CatalogEntryView> {
+        self.mods.catalog_entries()
+    }
+
+    pub fn global_installed_mods(&self) -> Vec<(String, ModRecord)> {
+        self.mods.global_installed()
+    }
+
+    pub fn mods_pending_restart(&self, server_id: &str) -> bool {
+        self.mods.pending_restart(server_id)
+    }
+
+    pub fn set_mod_probe_failure(&mut self, server_id: &str, fail: bool) {
+        self.mods.set_probe_failure(server_id, fail);
+    }
+
+    pub fn report_mods_applied(&mut self, server_id: &str, reported: &[String]) -> bool {
+        self.mods.report_applied_mods(server_id, reported)
+    }
+
+    pub fn latest_mod_rollout(&self) -> Option<mods::RolloutRecord> {
+        self.mods.latest_rollout()
     }
 
     pub fn seed_e1e_fixtures(&mut self, store: &Store, now: u64) {
@@ -5221,6 +5757,35 @@ impl MutationEngine {
         })
     }
 
+    fn mods_apply_failed(
+        &self,
+        store: &Store,
+        audit: &AuditRecord,
+        err: &ModsError,
+        action_id: &str,
+    ) -> MutationHttpOutcome {
+        let _ = store.append_audit(
+            "system:panel",
+            "mutation.commit_failed",
+            &err.message,
+            Some(&audit.event_id),
+            None,
+            None,
+            &json!({ "event_id": audit.event_id, "error": err.message, "code": err.code })
+                .to_string(),
+        );
+        let me = MutationError {
+            status: err.status,
+            code: err.code,
+            message: err.message.clone(),
+            current_revision: None,
+        };
+        MutationHttpOutcome {
+            status: err.status,
+            body: self.error_body(&me, Some(&audit.event_id), action_id),
+        }
+    }
+
     fn audit_append_failed(
         &self,
         store: &Store,
@@ -5473,6 +6038,43 @@ fn mutation_failure(
     }
 }
 
+fn mods_error(e: ModsError) -> MutationError {
+    MutationError {
+        status: e.status,
+        code: e.code,
+        message: e.message,
+        current_revision: None,
+    }
+}
+
+fn validate_upload_filename(name: &str) -> Result<(), ModsError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(ModsError::invalid("invalid upload filename"));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.chars().any(|c| c.is_control()) {
+        return Err(ModsError::invalid("invalid upload filename"));
+    }
+    Ok(())
+}
+
+fn desired_active_map(mods: &BTreeMap<String, ModRecord>) -> BTreeMap<String, AppliedMod> {
+    mods.values()
+        .filter(|m| m.enabled)
+        .map(|m| {
+            (
+                m.mod_id.clone(),
+                AppliedMod {
+                    mod_id: m.mod_id.clone(),
+                    version: m.version.clone(),
+                    archive_sha256: m.archive_sha256.clone(),
+                    provenance: m.provenance,
+                },
+            )
+        })
+        .collect()
+}
+
 fn resolve_request_scope(
     request: &ActionRequest,
     resolve_node: &dyn Fn(&str) -> Option<String>,
@@ -5669,6 +6271,17 @@ fn resolve_request_scope(
             }),
             _ => Ok(TargetScope::Network),
         },
+        ActionInput::ModInstallCatalog { server_id, .. }
+        | ActionInput::ModUploadInstall { server_id, .. }
+        | ActionInput::ModEnable { server_id, .. }
+        | ActionInput::ModDisable { server_id, .. }
+        | ActionInput::ModUpdate { server_id, .. }
+        | ActionInput::ModRemove { server_id, .. }
+        | ActionInput::ModRollback { server_id, .. } => Ok(TargetScope::Server {
+            server_id: server_id.clone(),
+            node_id: resolve_node(server_id),
+        }),
+        ActionInput::ModFleetRollout { .. } => Ok(TargetScope::Network),
     }
 }
 

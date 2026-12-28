@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 
 pub const MAX_LOG_BACKLOG_PER_SERVER: i64 = 2000;
 
+pub const MAX_STEP_UP_TTL_SECS: u64 = 300;
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -439,7 +441,8 @@ impl Store {
         let token = format!("sr_live_{prefix}_{secret}");
         let hash = sha256_hex(token.as_bytes());
         let now = now_ms();
-        let expires = now.saturating_add(ttl_secs.saturating_mul(1000));
+        let bounded_ttl = ttl_secs.clamp(1, MAX_STEP_UP_TTL_SECS);
+        let expires = now.saturating_add(bounded_ttl.saturating_mul(1000));
         self.lock()
             .execute(
                 "INSERT INTO scoped_tokens(prefix, hash, name, role, scope_kind, scope_id, created_at_ms, expires_at_ms, revoked)
@@ -678,6 +681,17 @@ impl Store {
             )
             .map_err(|e| format!("store step-up ticket: {e}"))?;
         Ok(token)
+    }
+
+    pub fn expire_step_up_ticket(&self, token: &str) -> bool {
+        let hash = sha256_hex(token.as_bytes());
+        self.lock()
+            .execute(
+                "UPDATE step_up_tickets SET expires_at_ms=0 WHERE token_hash=?1",
+                params![hash],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false)
     }
 
     pub fn consume_step_up_ticket(
