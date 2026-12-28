@@ -683,8 +683,10 @@ pub enum ActionKind {
     InventorySlotEdit,
     ServerLifecycle,
     ConsoleCommand,
+    ModerationWarn,
     ModerationKick,
     ModerationMute,
+    ModerationTempban,
     ModerationBan,
     ModerationUnban,
     AnnouncementSend,
@@ -1279,4 +1281,279 @@ pub fn widget_common(w: &PanelWidget) -> &WidgetCommon {
         PanelWidget::KeyValue(x) => &x.common,
         PanelWidget::LogFeed(x) => &x.common,
     }
+}
+
+// ─── E1b action request/response wire contract ──────────────────────────────
+pub const MAX_SLOT_EDITS_PER_ACTION: usize = 16;
+pub const MAX_NBT_BYTES_PER_STACK: usize = 8192;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionRequest {
+    pub schema_version: u16,
+    pub panel_id: PanelId,
+    pub action_id: String,
+    pub kind: ActionKind,
+    pub target: ActionTarget,
+    pub expected_revision: Revision,
+    pub idempotency_key: String,
+    pub input: ActionInput,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub step_up_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ActionInput {
+    InventorySlotEdit {
+        container: ContainerRef,
+        edits: Vec<SlotEdit>,
+    },
+    ServerLifecycle {
+        server_id: String,
+        op: LifecycleOp,
+        countdown_secs: u16,
+    },
+    ConsoleCommand {
+        server_id: String,
+        command: String,
+    },
+    Moderation {
+        player_id: PlayerId,
+        op: ModerationOp,
+        duration_secs: Option<u32>,
+    },
+    AnnouncementSend {
+        scope: AnnouncementScope,
+        message: String,
+    },
+    FileWrite {
+        path: String,
+        content_b64: String,
+    },
+    FileDelete {
+        path: String,
+    },
+    FileRename {
+        path: String,
+        new_path: String,
+    },
+    BackupCreate {
+        server_id: String,
+        label: Option<String>,
+    },
+    BackupRestore {
+        server_id: String,
+        backup_id: String,
+        confirm_sha256: String,
+    },
+    BackupDelete {
+        server_id: String,
+        backup_id: String,
+    },
+    CronUpsert {
+        job_id: Option<String>,
+        name: String,
+        schedule: String,
+        action: CronActionKind,
+        enabled: bool,
+    },
+    CronDelete {
+        job_id: String,
+    },
+    CronRunNow {
+        job_id: String,
+    },
+}
+
+impl ActionInput {
+    pub fn kind(&self) -> ActionKind {
+        match self {
+            Self::InventorySlotEdit { .. } => ActionKind::InventorySlotEdit,
+            Self::ServerLifecycle { .. } => ActionKind::ServerLifecycle,
+            Self::ConsoleCommand { .. } => ActionKind::ConsoleCommand,
+            Self::Moderation { op, .. } => match op {
+                ModerationOp::Warn => ActionKind::ModerationWarn,
+                ModerationOp::Kick => ActionKind::ModerationKick,
+                ModerationOp::Mute => ActionKind::ModerationMute,
+                ModerationOp::Tempban => ActionKind::ModerationTempban,
+                ModerationOp::Ban => ActionKind::ModerationBan,
+                ModerationOp::Unban => ActionKind::ModerationUnban,
+            },
+            Self::AnnouncementSend { .. } => ActionKind::AnnouncementSend,
+            Self::FileWrite { .. } => ActionKind::FileWrite,
+            Self::FileDelete { .. } => ActionKind::FileDelete,
+            Self::FileRename { .. } => ActionKind::FileRename,
+            Self::BackupCreate { .. } => ActionKind::BackupCreate,
+            Self::BackupRestore { .. } => ActionKind::BackupRestore,
+            Self::BackupDelete { .. } => ActionKind::BackupDelete,
+            Self::CronUpsert { .. } => ActionKind::CronUpsert,
+            Self::CronDelete { .. } => ActionKind::CronDelete,
+            Self::CronRunNow { .. } => ActionKind::CronRunNow,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleOp {
+    Start,
+    GracefulStop,
+    Restart,
+    Kill,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModerationOp {
+    Warn,
+    Mute,
+    Kick,
+    Tempban,
+    Ban,
+    Unban,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AnnouncementScope {
+    Network,
+    Server { server_id: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CronActionKind {
+    BackupCreate,
+    AnnouncementSend,
+    ServerRestart,
+    ServerGracefulStop,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotEdit {
+    pub index: u16,
+    pub expected: SlotExpectation,
+    pub new_item: Option<NewItemStack>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SlotExpectation {
+    Empty,
+    Item {
+        item_id: String,
+        count: u16,
+        nbt_sha256: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewItemStack {
+    pub item_id: String,
+    pub count: u16,
+    #[serde(default)]
+    pub nbt_snbt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PanelActionResult {
+    pub schema_version: u16,
+    pub ok: bool,
+    pub action_id: String,
+    pub request_id: String,
+    pub idempotency_key: String,
+    pub outcome: ActionOutcome,
+    pub new_revision: Option<Revision>,
+    pub audit_event_id: String,
+    pub refresh: RefreshHint,
+    pub result: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionOutcome {
+    Applied,
+    AlreadyApplied,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshHint {
+    pub panel: bool,
+    pub widget_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    Unauthorized,
+    Forbidden,
+    StepUpRequired,
+    ReasonRequired,
+    StaleRevision,
+    SlotMismatch,
+    CapExceeded,
+    InvalidInput,
+    RateLimited,
+    NotFound,
+    Conflict,
+    UnsupportedSchema,
+    NodeUnreachable,
+    StalePolicy,
+    PluginFault,
+    ReadOnlyMode,
+    Timeout,
+    PayloadTooLarge,
+    CsrfFailed,
+    OriginRejected,
+    AuditUnavailable,
+    IdempotencyConflict,
+    Internal,
+}
+
+impl ErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unauthorized => "unauthorized",
+            Self::Forbidden => "forbidden",
+            Self::StepUpRequired => "step_up_required",
+            Self::ReasonRequired => "reason_required",
+            Self::StaleRevision => "stale_revision",
+            Self::SlotMismatch => "slot_mismatch",
+            Self::CapExceeded => "cap_exceeded",
+            Self::InvalidInput => "invalid_input",
+            Self::RateLimited => "rate_limited",
+            Self::NotFound => "not_found",
+            Self::Conflict => "conflict",
+            Self::UnsupportedSchema => "unsupported_schema",
+            Self::NodeUnreachable => "node_unreachable",
+            Self::StalePolicy => "stale_policy",
+            Self::PluginFault => "plugin_fault",
+            Self::ReadOnlyMode => "read_only_mode",
+            Self::Timeout => "timeout",
+            Self::PayloadTooLarge => "payload_too_large",
+            Self::CsrfFailed => "csrf_failed",
+            Self::OriginRejected => "origin_rejected",
+            Self::AuditUnavailable => "audit_unavailable",
+            Self::IdempotencyConflict => "idempotency_conflict",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireError {
+    pub schema_version: u16,
+    pub code: ErrorCode,
+    pub message: String,
+    pub retry_after_ms: Option<u64>,
+    pub current_revision: Option<Revision>,
+    pub details: Option<serde_json::Value>,
 }

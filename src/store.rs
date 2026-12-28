@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -97,6 +98,60 @@ pub struct AuditRecord {
 pub struct Store {
     conn: Mutex<Connection>,
     path: String,
+    fail_audits: AtomicBool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScopedTokenInfo {
+    pub prefix: String,
+    pub name: String,
+    pub role: String,
+    pub scope_kind: String,
+    pub scope_id: String,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub session_id: String,
+    pub actor_id: String,
+    pub role: String,
+    pub scope_kind: String,
+    pub scope_id: String,
+    pub csrf_token: String,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepUpTicket {
+    pub session_id: String,
+    pub actor_id: String,
+    pub action_kind: String,
+    pub target_fingerprint: String,
+    pub expected_revision: Option<u64>,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepUpFailure {
+    Invalid,
+    Expired,
+    Mismatch,
+    AlreadyUsed,
+}
+
+impl StepUpFailure {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Invalid => "invalid_step_up",
+            Self::Expired => "expired_step_up",
+            Self::Mismatch => "step_up_mismatch",
+            Self::AlreadyUsed => "step_up_reused",
+        }
+    }
 }
 
 impl Store {
@@ -127,12 +182,27 @@ impl Store {
              CREATE TABLE IF NOT EXISTS log_lines(
                 server_id TEXT NOT NULL, seq INTEGER NOT NULL, ts_ms INTEGER NOT NULL,
                 level TEXT NOT NULL, source TEXT NOT NULL, message TEXT NOT NULL,
-                PRIMARY KEY(server_id, seq));",
+                PRIMARY KEY(server_id, seq));
+             CREATE TABLE IF NOT EXISTS scoped_tokens(
+                prefix TEXT PRIMARY KEY, hash TEXT NOT NULL, name TEXT NOT NULL,
+                role TEXT NOT NULL, scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS sessions(
+                id_hash TEXT PRIMARY KEY, actor_id TEXT NOT NULL, role TEXT NOT NULL,
+                scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL, csrf_token TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS step_up_tickets(
+                token_hash TEXT PRIMARY KEY, session_id TEXT NOT NULL, actor_id TEXT NOT NULL,
+                action_kind TEXT NOT NULL, target_fingerprint TEXT NOT NULL,
+                expected_revision INTEGER, issued_at_ms INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);",
         )
         .map_err(|e| format!("migrate sqlite: {e}"))?;
         Ok(Self {
             conn: Mutex::new(conn),
             path: path.display().to_string(),
+            fail_audits: AtomicBool::new(false),
         })
     }
 
@@ -227,6 +297,398 @@ impl Store {
             read_only: read_only != 0,
             created_at_ms: created_at_ms as u64,
         })
+    }
+
+    pub fn set_fail_audits(&self, fail: bool) {
+        self.fail_audits.store(fail, Ordering::SeqCst);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_audit_checked(
+        &self,
+        actor: &str,
+        action_kind: &str,
+        summary: &str,
+        target: Option<&str>,
+        before_sha256: Option<&str>,
+        after_sha256: Option<&str>,
+        payload: &str,
+    ) -> Result<AuditRecord, String> {
+        if self.fail_audits.load(Ordering::SeqCst) {
+            return Err("audit_sink_unavailable".into());
+        }
+        let ts_ms = now_ms();
+        let conn = self.lock();
+        let (prev_hash, prev_seq): (String, i64) = conn
+            .query_row(
+                "SELECT hash, seq FROM audit_events ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| ("0".repeat(64), 0));
+        let event_id = make_uuidv7(ts_ms);
+        let canonical = format!(
+            "{prev_hash}|{event_id}|{ts_ms}|{actor}|{action_kind}|{summary}|{}|{}|{}|{payload}",
+            target.unwrap_or(""),
+            before_sha256.unwrap_or(""),
+            after_sha256.unwrap_or(""),
+        );
+        let hash = sha256_hex(canonical.as_bytes());
+        let seq = prev_seq + 1;
+        conn.execute(
+            "INSERT INTO audit_events(seq, event_id, ts_ms, actor, action_kind, summary, target,
+                before_sha256, after_sha256, prev_hash, hash, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                seq,
+                event_id,
+                ts_ms as i64,
+                actor,
+                action_kind,
+                summary,
+                target,
+                before_sha256,
+                after_sha256,
+                prev_hash,
+                hash,
+                payload
+            ],
+        )
+        .map_err(|e| format!("audit write failed: {e}"))?;
+        Ok(AuditRecord {
+            seq,
+            event_id,
+            ts_ms,
+            actor: actor.to_string(),
+            action_kind: action_kind.to_string(),
+            summary: summary.to_string(),
+            target: target.map(str::to_string),
+            before_sha256: before_sha256.map(str::to_string),
+            after_sha256: after_sha256.map(str::to_string),
+            prev_hash,
+            hash,
+            payload: payload.to_string(),
+        })
+    }
+
+    pub fn issue_scoped_token(
+        &self,
+        name: &str,
+        role: &str,
+        scope_kind: &str,
+        scope_id: &str,
+        ttl_secs: u64,
+    ) -> Result<(String, String), String> {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 64 || name.chars().any(|c| c.is_control()) {
+            return Err("token name must be 1..=64 printable chars".into());
+        }
+        let random = random_bytes(36)?;
+        let prefix = hex::encode(&random[..4]);
+        let secret = hex::encode(&random[4..36]);
+        let token = format!("sr_live_{prefix}_{secret}");
+        let hash = sha256_hex(token.as_bytes());
+        let now = now_ms();
+        let expires = now.saturating_add(ttl_secs.saturating_mul(1000));
+        self.lock()
+            .execute(
+                "INSERT INTO scoped_tokens(prefix, hash, name, role, scope_kind, scope_id, created_at_ms, expires_at_ms, revoked)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+                params![
+                    prefix,
+                    hash,
+                    name,
+                    role,
+                    scope_kind,
+                    scope_id,
+                    now as i64,
+                    expires as i64
+                ],
+            )
+            .map_err(|e| format!("store scoped token: {e}"))?;
+        Ok((token, prefix))
+    }
+
+    pub fn verify_scoped_token(&self, token: &str) -> Option<ScopedTokenInfo> {
+        let mut parts = token.split('_');
+        if parts.next()? != "sr" || parts.next()? != "live" {
+            return None;
+        }
+        let prefix = parts.next()?;
+        let secret = parts.next()?;
+        if parts.next().is_some() || prefix.len() != 8 || secret.len() != 64 {
+            return None;
+        }
+        let now = now_ms();
+        let stored: Option<(String, String, String, String, String, String, i64)> = self
+            .lock()
+            .query_row(
+                "SELECT prefix, hash, name, role, scope_kind, scope_id, created_at_ms FROM scoped_tokens
+                 WHERE prefix=?1 AND revoked=0",
+                params![prefix],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get::<_, i64>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (prefix, hash, name, role, scope_kind, scope_id, created_at_ms) = stored?;
+        let candidate = sha256_hex(token.as_bytes());
+        if !constant_time_eq(candidate.as_bytes(), hash.as_bytes()) {
+            return None;
+        }
+        let expires_at_ms: i64 = self
+            .lock()
+            .query_row(
+                "SELECT expires_at_ms FROM scoped_tokens WHERE prefix=?1",
+                params![prefix],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        if (expires_at_ms as u64) <= now {
+            return None;
+        }
+        Some(ScopedTokenInfo {
+            prefix,
+            name,
+            role,
+            scope_kind,
+            scope_id,
+            created_at_ms: created_at_ms as u64,
+            expires_at_ms: expires_at_ms as u64,
+        })
+    }
+
+    pub fn list_scoped_tokens(&self) -> Vec<ScopedTokenInfo> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT prefix, name, role, scope_kind, scope_id, created_at_ms, expires_at_ms
+                 FROM scoped_tokens WHERE revoked=0 ORDER BY created_at_ms",
+            )
+            .ok();
+        let Some(stmt) = stmt.as_mut() else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |r| {
+            Ok(ScopedTokenInfo {
+                prefix: r.get(0)?,
+                name: r.get(1)?,
+                role: r.get(2)?,
+                scope_kind: r.get(3)?,
+                scope_id: r.get(4)?,
+                created_at_ms: r.get::<_, i64>(5)? as u64,
+                expires_at_ms: r.get::<_, i64>(6)? as u64,
+            })
+        });
+        match rows {
+            Ok(iter) => iter.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn revoke_scoped_token(&self, prefix: &str) -> bool {
+        self.lock()
+            .execute(
+                "UPDATE scoped_tokens SET revoked=1 WHERE prefix=?1",
+                params![prefix],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    pub fn create_session(
+        &self,
+        actor_id: &str,
+        role: &str,
+        scope_kind: &str,
+        scope_id: &str,
+        ttl_secs: u64,
+    ) -> Result<SessionInfo, String> {
+        let raw = random_bytes(32)?;
+        let token = hex::encode(raw);
+        let csrf = hex::encode(random_bytes(24)?);
+        let now = now_ms();
+        let expires = now.saturating_add(ttl_secs.saturating_mul(1000));
+        let id_hash = sha256_hex(token.as_bytes());
+        self.lock()
+            .execute(
+                "INSERT INTO sessions(id_hash, actor_id, role, scope_kind, scope_id, csrf_token, created_at_ms, expires_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    id_hash,
+                    actor_id,
+                    role,
+                    scope_kind,
+                    scope_id,
+                    csrf,
+                    now as i64,
+                    expires as i64
+                ],
+            )
+            .map_err(|e| format!("store session: {e}"))?;
+        Ok(SessionInfo {
+            session_id: token,
+            actor_id: actor_id.to_string(),
+            role: role.to_string(),
+            scope_kind: scope_kind.to_string(),
+            scope_id: scope_id.to_string(),
+            csrf_token: csrf,
+            created_at_ms: now,
+            expires_at_ms: expires,
+        })
+    }
+
+    pub fn get_session(&self, session_token: &str) -> Option<SessionInfo> {
+        let id_hash = sha256_hex(session_token.as_bytes());
+        let row: Option<(String, String, String, String, String, i64, i64)> = self
+            .lock()
+            .query_row(
+                "SELECT actor_id, role, scope_kind, scope_id, csrf_token, created_at_ms, expires_at_ms
+                 FROM sessions WHERE id_hash=?1",
+                params![id_hash],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (actor_id, role, scope_kind, scope_id, csrf_token, created_at_ms, expires_at_ms) = row?;
+        if (expires_at_ms as u64) <= now_ms() {
+            return None;
+        }
+        Some(SessionInfo {
+            session_id: session_token.to_string(),
+            actor_id,
+            role,
+            scope_kind,
+            scope_id,
+            csrf_token,
+            created_at_ms: created_at_ms as u64,
+            expires_at_ms: expires_at_ms as u64,
+        })
+    }
+
+    pub fn delete_session(&self, session_token: &str) -> bool {
+        let id_hash = sha256_hex(session_token.as_bytes());
+        self.lock()
+            .execute("DELETE FROM sessions WHERE id_hash=?1", params![id_hash])
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_step_up_ticket(
+        &self,
+        session_id: &str,
+        actor_id: &str,
+        action_kind: &str,
+        target_fingerprint: &str,
+        expected_revision: Option<u64>,
+        ttl_secs: u64,
+    ) -> Result<String, String> {
+        let token = hex::encode(random_bytes(32)?);
+        let hash = sha256_hex(token.as_bytes());
+        let now = now_ms();
+        let expires = now.saturating_add(ttl_secs.saturating_mul(1000));
+        self.lock()
+            .execute(
+                "INSERT INTO step_up_tickets(token_hash, session_id, actor_id, action_kind, target_fingerprint, expected_revision, issued_at_ms, expires_at_ms, used)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+                params![
+                    hash,
+                    session_id,
+                    actor_id,
+                    action_kind,
+                    target_fingerprint,
+                    expected_revision.map(|r| r as i64),
+                    now as i64,
+                    expires as i64
+                ],
+            )
+            .map_err(|e| format!("store step-up ticket: {e}"))?;
+        Ok(token)
+    }
+
+    pub fn consume_step_up_ticket(
+        &self,
+        token: &str,
+        session_id: &str,
+        actor_id: &str,
+        action_kind: &str,
+        target_fingerprint: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<StepUpTicket, StepUpFailure> {
+        let hash = sha256_hex(token.as_bytes());
+        let conn = self.lock();
+        let row = conn
+            .query_row(
+                "SELECT session_id, actor_id, action_kind, target_fingerprint, expected_revision,
+                        issued_at_ms, expires_at_ms, used FROM step_up_tickets WHERE token_hash=?1",
+                params![hash],
+                |r| {
+                    Ok((
+                        StepUpTicket {
+                            session_id: r.get(0)?,
+                            actor_id: r.get(1)?,
+                            action_kind: r.get(2)?,
+                            target_fingerprint: r.get(3)?,
+                            expected_revision: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+                            issued_at_ms: r.get::<_, i64>(5)? as u64,
+                            expires_at_ms: r.get::<_, i64>(6)? as u64,
+                        },
+                        r.get::<_, i64>(7)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((ticket, used)) = row else {
+            return Err(StepUpFailure::Invalid);
+        };
+        if used != 0 {
+            return Err(StepUpFailure::AlreadyUsed);
+        }
+        if ticket.expires_at_ms <= now_ms() {
+            return Err(StepUpFailure::Expired);
+        }
+        if ticket.session_id != session_id
+            || ticket.actor_id != actor_id
+            || ticket.action_kind != action_kind
+            || ticket.target_fingerprint != target_fingerprint
+            || ticket.expected_revision != expected_revision
+        {
+            return Err(StepUpFailure::Mismatch);
+        }
+        conn.execute(
+            "UPDATE step_up_tickets SET used=1 WHERE token_hash=?1 AND used=0",
+            params![hash],
+        )
+        .map_err(|_| StepUpFailure::Invalid)?;
+        Ok(ticket)
     }
 
     pub fn mark_seeded(&self, key: &str) -> bool {
@@ -576,7 +1038,7 @@ fn map_audit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AuditRecord> {
     })
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

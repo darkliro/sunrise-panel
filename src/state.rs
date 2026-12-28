@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::doctor::{self, Incident, TimelineHint};
 use crate::host::{DiskForecast, HostCollector, HostSample, forecast_disk};
+use crate::mutations::MutationEngine;
 use crate::store::{Store, now_ms};
 use crate::wire::InventoryGrid;
 use crate::world::{self, PlayerInfo, WorldCensus};
@@ -66,6 +67,7 @@ pub struct AppState {
     pub collector: HostCollector,
     pub sse_active: AtomicUsize,
     pub tick_seq: AtomicU64,
+    pub mutations: Mutex<MutationEngine>,
 }
 
 impl AppState {
@@ -166,6 +168,7 @@ impl AppState {
             collector,
             sse_active: AtomicUsize::new(0),
             tick_seq: AtomicU64::new(0),
+            mutations: Mutex::new(MutationEngine::default()),
         });
 
         // Seed runtime rings.
@@ -301,6 +304,21 @@ impl AppState {
             }
             if let Some(this) = Arc::get_mut(&mut state) {
                 this.doctor = incidents;
+            }
+        }
+        {
+            let mut engine = state.mutations.lock().unwrap_or_else(|p| p.into_inner());
+            for ((server_id, _player), list) in &state.inventories {
+                for (_, grid) in list {
+                    let slots = grid.slots.iter().map(|s| s.item.clone()).collect();
+                    engine.seed_container(
+                        server_id,
+                        &grid.container,
+                        grid.revision,
+                        grid.capacity,
+                        slots,
+                    );
+                }
             }
         }
         Ok(state)

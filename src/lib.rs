@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 
 pub mod alerts;
+pub mod auth;
 pub mod config;
 pub mod doctor;
 pub mod host;
 pub mod html;
 pub mod identity;
+pub mod mutations;
+pub mod rbac;
 pub mod routes;
 pub mod state;
 pub mod store;

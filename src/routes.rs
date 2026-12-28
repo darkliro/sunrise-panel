@@ -9,23 +9,26 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, Extension, Path, Query, Request, State};
-use axum::http::header::{ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
+use axum::http::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::auth::{Principal, resolve_principal, validate_csrf_origin};
 use crate::host;
 use crate::html;
-use crate::identity::{AuthContext, Identity, IdentitySource, resolve_identity};
+use crate::identity::{Identity, IdentitySource};
+use crate::rbac::PluginActionClaim;
 use crate::state::{AppState, MAX_SSE_CONNECTIONS};
 use crate::store::{LogRecord, now_ms};
-use crate::wire::{self, PanelDescriptor};
+use crate::wire::{self, ActionRequest, PanelDescriptor};
 
 pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'";
 
@@ -90,6 +93,10 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/api/v1/flight", get(api_flight))
         .route("/api/v1/panels", get(api_panels))
         .route("/api/v1/audit", get(api_audit))
+        .route(
+            "/api/v1/panels/{panel_id}/actions/{action_id}",
+            post(action_handler),
+        )
         .route("/api/v1/servers/{server_id}/metrics", get(api_metrics))
         .route("/api/v1/servers/{server_id}/logs", get(api_logs))
         .route(
@@ -156,16 +163,24 @@ async fn security_headers(
     res
 }
 
-/// Every non-GET/HEAD method fails closed before auth or routing.
+fn is_e1b_mutation_path(path: &str) -> bool {
+    path.starts_with("/api/v1/panels/") && path.contains("/actions/")
+}
+
+/// E1b POST actions are the only mutating routes; everything else stays closed.
 async fn method_guard(request: Request, next: Next) -> Response {
     let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    if method == Method::POST && is_e1b_mutation_path(&path) {
+        return next.run(request).await;
+    }
     if method != Method::GET && method != Method::HEAD {
         let mut res = (
             StatusCode::METHOD_NOT_ALLOWED,
             Json(json!({
                 "schema_version": 1,
                 "code": "read_only_mode",
-                "message": "sunrise-panel E1a is strictly read-only; POST/PUT/PATCH/DELETE are disabled",
+                "message": "read-only route inventory; only typed POST action routes are enabled",
                 "method": method.as_str(),
             })),
         )
@@ -193,27 +208,35 @@ async fn auth_mw(State(state): State<Arc<AppState>>, request: Request, next: Nex
     let Some(peer) = peer else {
         return unauthorized(&path, "no peer address");
     };
-    let auth_header = request
-        .headers()
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let ctx = AuthContext {
-        store: &state.store,
-        dev_mode: state.cfg.dev_mode,
-        tailscale_socket: &state.cfg.tailscale_socket,
-    };
-    match resolve_identity(&ctx, peer, auth_header.as_deref()).await {
-        Ok(identity) => {
+    let is_mutation = request.method() == Method::POST;
+    let query = request.uri().query().map(str::to_string);
+    let headers = request.headers().clone();
+    match resolve_principal(&state.store, &state.cfg, peer, &headers).await {
+        Ok((identity, principal)) => {
+            if is_mutation
+                && let Err(err) = validate_csrf_origin(
+                    &principal,
+                    &headers,
+                    query.as_deref(),
+                    &state.cfg.public_origin,
+                )
+            {
+                return api_error(
+                    StatusCode::FORBIDDEN,
+                    err.code(),
+                    "request origin/CSRF check failed",
+                );
+            }
             let mut req = request;
             req.extensions_mut().insert(identity);
+            req.extensions_mut().insert(principal);
             next.run(req).await
         }
         Err(failure) => {
             let _ = state.store.append_audit(
                 "anonymous",
                 "access.denied",
-                &format!("read access denied: {}", failure.code()),
+                &format!("access denied: {}", failure.code()),
                 Some(&path),
                 None,
                 None,
@@ -368,6 +391,48 @@ fn asset_response(content_type: &'static str, body: &'static str) -> Response {
         body,
     )
         .into_response()
+}
+
+async fn action_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path((panel_id, action_id)): Path<(String, String)>,
+    body: Result<Json<ActionRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(request)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed action request body",
+        );
+    };
+    if request.panel_id != panel_id || request.action_id != action_id {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "route panel_id/action_id does not match request body",
+        );
+    }
+    let mut plugin: Option<PluginActionClaim> = None;
+    if let Some(row) = state.store.get_snapshot(&panel_id)
+        && let Ok(descriptor) = serde_json::from_str::<PanelDescriptor>(&row.json)
+        && let Some(action) = descriptor.actions.iter().find(|a| a.action_id == action_id)
+    {
+        if action.kind != request.kind {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                "action kind does not match referenced plugin action",
+            );
+        }
+        plugin = Some(PluginActionClaim {
+            declared_danger: Some(action.danger),
+            requested_permissions: descriptor.requested_permissions.clone(),
+        });
+    }
+    let outcome = state.execute_mutation_with_plugin(&principal, &request, plugin.as_ref());
+    let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(outcome.body)).into_response()
 }
 
 async fn flight_board(
