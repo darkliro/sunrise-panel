@@ -328,9 +328,7 @@ impl Permission {
                 | Self::PanelRollbackExecute
                 | Self::PanelModsManage
                 | Self::PanelModsRollout
-                | Self::PanelDatapacksRead
                 | Self::PanelDatapacksManage
-                | Self::PanelResourcepacksRead
                 | Self::PanelResourcepacksManage
         )
     }
@@ -416,6 +414,15 @@ impl TargetScope {
 }
 
 impl Scope {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Network => "network".into(),
+            Self::Node { node_id } => format!("node:{node_id}"),
+            Self::Server { server_id } => format!("server:{server_id}"),
+            Self::Proxy { proxy_id } => format!("proxy:{proxy_id}"),
+        }
+    }
+
     pub fn covers(&self, target: &TargetScope) -> bool {
         match (self, target) {
             (Scope::Network, _) => true,

@@ -45,6 +45,7 @@ use crate::rolling::{ROLLING_STEPS, RollingRestartRun, RollingTransition};
 use crate::state::AppState;
 use crate::store::{
     AuditRecord, StepUpFailure, Store, make_uuidv7, now_ms, random_bytes, sha256_hex,
+    step_up_fingerprint,
 };
 use crate::wire::{
     ActionInput, ActionKind, ActionOutcome, ActionRequest, ActionTarget, AnnouncementScope,
@@ -493,6 +494,18 @@ pub fn action_fingerprint(request: &ActionRequest) -> String {
 
 fn fingerprint_target_label(request: &ActionRequest) -> String {
     serde_json::to_string(&request.target).unwrap_or_default()
+}
+
+fn target_server_id(target: &ActionTarget) -> String {
+    match target {
+        ActionTarget::Server { server_id }
+        | ActionTarget::Player { server_id, .. }
+        | ActionTarget::Container { server_id, .. }
+        | ActionTarget::File { server_id, .. }
+        | ActionTarget::Backup { server_id, .. }
+        | ActionTarget::Config { server_id, .. } => server_id.clone(),
+        _ => String::new(),
+    }
 }
 
 fn request_hash(request: &ActionRequest) -> String {
@@ -1210,14 +1223,39 @@ impl MutationEngine {
                 return self.cache_and_return(cache_key, req_hash, now, outcome);
             };
             let kind_name = action_kind_name(request.kind);
-            match store.consume_step_up_ticket(
+            let direct = store.consume_step_up_ticket(
                 token,
                 principal.step_up_session_id(),
                 &principal.actor_id,
                 kind_name,
                 &fingerprint,
                 Some(request.expected_revision),
-            ) {
+            );
+            let consumed = match direct {
+                Err(StepUpFailure::Mismatch) => {
+                    let server_id = target_server_id(&request.target);
+                    let alt = step_up_fingerprint(
+                        kind_name,
+                        &server_id,
+                        None,
+                        Some(request.expected_revision),
+                    );
+                    if alt != fingerprint {
+                        store.consume_step_up_ticket(
+                            token,
+                            principal.step_up_session_id(),
+                            &principal.actor_id,
+                            kind_name,
+                            &alt,
+                            Some(request.expected_revision),
+                        )
+                    } else {
+                        direct
+                    }
+                }
+                other => other,
+            };
+            match consumed {
                 Ok(_) => step_up_used = true,
                 Err(StepUpFailure::Invalid)
                 | Err(StepUpFailure::Expired)

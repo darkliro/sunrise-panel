@@ -12,6 +12,25 @@ use sha2::{Digest, Sha256};
 pub const MAX_LOG_BACKLOG_PER_SERVER: i64 = 2000;
 
 pub const MAX_STEP_UP_TTL_SECS: u64 = 300;
+pub const MAX_SCOPED_TOKEN_TTL_SECS: u64 = 365 * 24 * 60 * 60;
+pub const SESSION_IDLE_TTL_SECS: u64 = 30 * 60;
+pub const SESSION_ABSOLUTE_TTL_SECS: u64 = 8 * 60 * 60;
+
+pub fn step_up_fingerprint(
+    action_kind: &str,
+    server_id: &str,
+    resource: Option<&str>,
+    expected_revision: Option<u64>,
+) -> String {
+    let canonical = format!(
+        "step_up\n{}\n{}\n{}\n{}",
+        action_kind,
+        server_id,
+        resource.unwrap_or(""),
+        expected_revision.map(|r| r.to_string()).unwrap_or_default()
+    );
+    sha256_hex(canonical.as_bytes())
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -139,6 +158,7 @@ pub struct ScopedTokenInfo {
     pub scope_id: String,
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
+    pub revoked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,6 +171,7 @@ pub struct SessionInfo {
     pub csrf_token: String,
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
+    pub last_seen_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,7 +241,8 @@ impl Store {
              CREATE TABLE IF NOT EXISTS sessions(
                 id_hash TEXT PRIMARY KEY, actor_id TEXT NOT NULL, role TEXT NOT NULL,
                 scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL, csrf_token TEXT NOT NULL,
-                created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL);
+                created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
+                last_seen_at_ms INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS step_up_tickets(
                 token_hash TEXT PRIMARY KEY, session_id TEXT NOT NULL, actor_id TEXT NOT NULL,
                 action_kind TEXT NOT NULL, target_fingerprint TEXT NOT NULL,
@@ -245,6 +267,21 @@ impl Store {
                 updated_at_ms INTEGER NOT NULL);",
         )
         .map_err(|e| format!("migrate sqlite: {e}"))?;
+        let has_last_seen: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name='last_seen_at_ms'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        if !has_last_seen {
+            conn.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN last_seen_at_ms INTEGER NOT NULL DEFAULT 0;
+                 UPDATE sessions SET last_seen_at_ms=created_at_ms WHERE last_seen_at_ms=0;",
+            )
+            .map_err(|e| format!("migrate sessions: {e}"))?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             path: path.display().to_string(),
@@ -437,7 +474,7 @@ impl Store {
         let token = format!("sr_live_{prefix}_{secret}");
         let hash = sha256_hex(token.as_bytes());
         let now = now_ms();
-        let bounded_ttl = ttl_secs.clamp(1, MAX_STEP_UP_TTL_SECS);
+        let bounded_ttl = ttl_secs.clamp(1, MAX_SCOPED_TOKEN_TTL_SECS);
         let expires = now.saturating_add(bounded_ttl.saturating_mul(1000));
         self.lock()
             .execute(
@@ -556,6 +593,7 @@ impl Store {
             scope_id,
             created_at_ms: created_at_ms as u64,
             expires_at_ms: expires_at_ms as u64,
+            revoked: false,
         })
     }
 
@@ -563,8 +601,8 @@ impl Store {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT prefix, name, role, scope_kind, scope_id, created_at_ms, expires_at_ms
-                 FROM scoped_tokens WHERE revoked=0 ORDER BY created_at_ms",
+                "SELECT prefix, name, role, scope_kind, scope_id, created_at_ms, expires_at_ms, revoked
+                 FROM scoped_tokens ORDER BY created_at_ms",
             )
             .ok();
         let Some(stmt) = stmt.as_mut() else {
@@ -579,6 +617,7 @@ impl Store {
                 scope_id: r.get(4)?,
                 created_at_ms: r.get::<_, i64>(5)? as u64,
                 expires_at_ms: r.get::<_, i64>(6)? as u64,
+                revoked: r.get::<_, i64>(7)? != 0,
             })
         });
         match rows {
@@ -613,8 +652,8 @@ impl Store {
         let id_hash = sha256_hex(token.as_bytes());
         self.lock()
             .execute(
-                "INSERT INTO sessions(id_hash, actor_id, role, scope_kind, scope_id, csrf_token, created_at_ms, expires_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO sessions(id_hash, actor_id, role, scope_kind, scope_id, csrf_token, created_at_ms, expires_at_ms, last_seen_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7)",
                 params![
                     id_hash,
                     actor_id,
@@ -636,15 +675,21 @@ impl Store {
             csrf_token: csrf,
             created_at_ms: now,
             expires_at_ms: expires,
+            last_seen_at_ms: now,
         })
     }
 
     pub fn get_session(&self, session_token: &str) -> Option<SessionInfo> {
+        self.get_session_at(session_token, now_ms())
+    }
+
+    pub fn get_session_at(&self, session_token: &str, now: u64) -> Option<SessionInfo> {
         let id_hash = sha256_hex(session_token.as_bytes());
-        let row: Option<(String, String, String, String, String, i64, i64)> = self
-            .lock()
+        let conn = self.lock();
+        type SessionRow = (String, String, String, String, String, i64, i64, i64);
+        let row: Option<SessionRow> = conn
             .query_row(
-                "SELECT actor_id, role, scope_kind, scope_id, csrf_token, created_at_ms, expires_at_ms
+                "SELECT actor_id, role, scope_kind, scope_id, csrf_token, created_at_ms, expires_at_ms, last_seen_at_ms
                  FROM sessions WHERE id_hash=?1",
                 params![id_hash],
                 |r| {
@@ -656,16 +701,38 @@ impl Store {
                         r.get(4)?,
                         r.get::<_, i64>(5)?,
                         r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
                     ))
                 },
             )
             .optional()
             .ok()
             .flatten();
-        let (actor_id, role, scope_kind, scope_id, csrf_token, created_at_ms, expires_at_ms) = row?;
-        if (expires_at_ms as u64) <= now_ms() {
+        let (
+            actor_id,
+            role,
+            scope_kind,
+            scope_id,
+            csrf_token,
+            created_at_ms,
+            expires_at_ms,
+            last_seen_at_ms,
+        ) = row?;
+        let created = created_at_ms as u64;
+        let last_seen = if last_seen_at_ms <= 0 {
+            created
+        } else {
+            last_seen_at_ms as u64
+        };
+        let idle_deadline = last_seen.saturating_add(SESSION_IDLE_TTL_SECS.saturating_mul(1000));
+        if (expires_at_ms as u64) <= now || idle_deadline <= now {
+            let _ = conn.execute("DELETE FROM sessions WHERE id_hash=?1", params![id_hash]);
             return None;
         }
+        let _ = conn.execute(
+            "UPDATE sessions SET last_seen_at_ms=?2 WHERE id_hash=?1",
+            params![id_hash, now as i64],
+        );
         Some(SessionInfo {
             session_id: session_token.to_string(),
             actor_id,
@@ -673,8 +740,9 @@ impl Store {
             scope_kind,
             scope_id,
             csrf_token,
-            created_at_ms: created_at_ms as u64,
+            created_at_ms: created,
             expires_at_ms: expires_at_ms as u64,
+            last_seen_at_ms: now,
         })
     }
 
@@ -699,7 +767,8 @@ impl Store {
         let token = hex::encode(random_bytes(32)?);
         let hash = sha256_hex(token.as_bytes());
         let now = now_ms();
-        let expires = now.saturating_add(ttl_secs.saturating_mul(1000));
+        let bounded_ttl = ttl_secs.clamp(1, MAX_STEP_UP_TTL_SECS);
+        let expires = now.saturating_add(bounded_ttl.saturating_mul(1000));
         self.lock()
             .execute(
                 "INSERT INTO step_up_tickets(token_hash, session_id, actor_id, action_kind, target_fingerprint, expected_revision, issued_at_ms, expires_at_ms, used)

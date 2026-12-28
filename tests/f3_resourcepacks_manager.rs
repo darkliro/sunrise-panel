@@ -325,7 +325,7 @@ fn f3_policy_rbac_closed_actions_sha1_and_headers() {
     assert!(!Role::Viewer.has(Permission::PanelResourcepacksRead));
     assert!(!Role::Moderator.has(Permission::PanelResourcepacksRead));
     assert!(!Role::Moderator.has(Permission::PanelResourcepacksManage));
-    assert!(Permission::PanelResourcepacksRead.requires_explicit_target_scope());
+    assert!(!Permission::PanelResourcepacksRead.requires_explicit_target_scope());
     assert!(Permission::PanelResourcepacksManage.requires_explicit_target_scope());
     assert_eq!(
         Permission::parse("panel.resourcepacks.read"),
@@ -544,7 +544,13 @@ async fn f3_hosted_upload_download_headers_rbac_and_active_delete_block() {
     assert!(page.contains("Rollback"));
     assert!(page.contains("reconnect"));
     assert!(page.contains("external fetch disabled"));
-    for tok in [&admin_net, &viewer_smp, &moderator_smp] {
+    let (status, _, _) = send(
+        &app,
+        get_with_bearer("/servers/smp-main/resource-packs", &admin_net),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for tok in [&viewer_smp, &moderator_smp] {
         let (status, _, _) = send(
             &app,
             get_with_bearer("/servers/smp-main/resource-packs", tok),
@@ -573,7 +579,7 @@ async fn f3_hosted_upload_download_headers_rbac_and_active_delete_block() {
         get_with_bearer("/api/v1/servers/smp-main/resource-packs", &admin_net),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::OK);
 
     // Route is registered through method_guard and still requires step-up.
     let zip = resourcepack_zip("pack", &[("assets/demo.txt", b"hello")]);
@@ -687,7 +693,9 @@ async fn f3_hosted_upload_download_headers_rbac_and_active_delete_block() {
         .unwrap();
     assert_eq!(bytes.as_ref(), zip.as_slice());
 
-    for tok in [&admin_net, &viewer_smp, &moderator_smp] {
+    let (status, _, _) = send(&app, get_with_bearer(&download_path, &admin_net)).await;
+    assert_eq!(status, StatusCode::OK);
+    for tok in [&viewer_smp, &moderator_smp] {
         let (status, _, _) = send(&app, get_with_bearer(&download_path, tok)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
     }

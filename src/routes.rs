@@ -12,7 +12,9 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, Request, State};
-use axum::http::header::{ALLOW, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER};
+use axum::http::header::{
+    ALLOW, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER, SET_COOKIE,
+};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -22,7 +24,12 @@ use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::auth::{AuthMethod, Principal, resolve_principal, validate_csrf_origin};
+use crate::auth::{
+    AuthMethod, LOGIN_BACKOFF_BASE_MS, LOGIN_BACKOFF_MAX_MS, LOGIN_MAX_FAILURES, LOGIN_WINDOW_MS,
+    Principal, SESSION_COOKIE, STEP_UP_BACKOFF_BASE_MS, STEP_UP_BACKOFF_MAX_MS,
+    STEP_UP_MAX_FAILURES, STEP_UP_WINDOW_MS, clear_session_cookie_header, cookie_secure,
+    cookie_value, resolve_principal, session_cookie_header, validate_csrf_origin,
+};
 use crate::config_form::ConfigPatch;
 use crate::e1e;
 use crate::files::FileJail;
@@ -30,10 +37,12 @@ use crate::host;
 use crate::html;
 use crate::identity::{Identity, IdentitySource};
 use crate::permissions::PermissionTreePatch;
-use crate::rbac::{Permission, PluginActionClaim, TargetScope};
+use crate::rbac::{Permission, PluginActionClaim, Role, Scope, TargetScope};
 use crate::rollback::PreviewRequest;
 use crate::state::{AppState, MAX_SSE_CONNECTIONS};
-use crate::store::{LogRecord, now_ms};
+use crate::store::{
+    LogRecord, MAX_STEP_UP_TTL_SECS, SESSION_ABSOLUTE_TTL_SECS, now_ms, step_up_fingerprint,
+};
 use crate::wire::{self, ActionRequest, PanelDescriptor};
 
 pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'";
@@ -255,6 +264,11 @@ pub fn app(state: Arc<AppState>) -> Router {
             get(api_resourcepacks_view),
         )
         .route("/api/v1/stream", get(api_event_stream))
+        .route("/login", get(login_page))
+        .route("/api/v1/auth/session", post(auth_session_create))
+        .route("/api/v1/auth/logout", post(auth_logout))
+        .route("/api/v1/step-up", post(step_up_handler))
+        .route("/static/login.js", get(static_login_js))
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
         .route("/static/app.css", get(static_css))
@@ -272,6 +286,8 @@ pub fn app(state: Arc<AppState>) -> Router {
 
 fn is_public_path(path: &str) -> bool {
     path == "/healthz"
+        || path == "/login"
+        || path == "/api/v1/auth/session"
         || path == "/api/v1/node-agent/heartbeat"
         || path == "/manifest.webmanifest"
         || path == "/sw.js"
@@ -351,6 +367,13 @@ fn is_f3_resourcepacks_mutation_path(path: &str) -> bool {
             || path.ends_with("/resource-packs/properties/preview"))
 }
 
+fn is_h2_auth_mutation_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/v1/auth/session" | "/api/v1/auth/logout" | "/api/v1/step-up"
+    )
+}
+
 /// Typed POST action/ingest routes are the only mutating routes; everything else stays closed.
 async fn method_guard(request: Request, next: Next) -> Response {
     let method = request.method().clone();
@@ -361,7 +384,8 @@ async fn method_guard(request: Request, next: Next) -> Response {
             || is_e1d_ingest_path(&path)
             || is_e1f_mods_mutation_path(&path)
             || is_f2_datapacks_mutation_path(&path)
-            || is_f3_resourcepacks_mutation_path(&path))
+            || is_f3_resourcepacks_mutation_path(&path)
+            || is_h2_auth_mutation_path(&path))
     {
         return next.run(request).await;
     }
@@ -805,6 +829,519 @@ fn asset_response(content_type: &'static str, body: &'static str) -> Response {
             (CACHE_CONTROL, HeaderValue::from_static("no-store")),
         ],
         body,
+    )
+        .into_response()
+}
+
+async fn static_login_js() -> Response {
+    asset_response(
+        "application/javascript; charset=utf-8",
+        include_str!("../static/login.js"),
+    )
+}
+
+async fn login_page() -> Response {
+    let body = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+<title>Sign in · sunrise-panel</title>\
+<link rel=\"stylesheet\" href=\"/static/app.css\"></head>\
+<body><main class=\"content stand-alone\">\
+<header class=\"page-head\"><h1>Sign in to sunrise-panel</h1>\
+<p class=\"muted\">Dawn control plane · browser session login</p></header>\
+<section class=\"card\"><div class=\"card-head\"><h2>Scoped token sign-in</h2></div>\
+<p class=\"muted\">Paste a scoped <code>sr_live_</code> token. Tokens are verified hashed at rest; the raw token is never stored or logged. Successful login creates a rotating <code>HttpOnly; SameSite=Strict</code> session cookie bound to a CSRF token.</p>\
+<form id=\"login-form\" class=\"form-grid\" autocomplete=\"off\">\
+<label for=\"login-token\">Scoped token</label>\
+<input id=\"login-token\" name=\"token\" type=\"password\" required minlength=\"79\" autocomplete=\"off\" spellcheck=\"false\" placeholder=\"sr_live_...\">\
+<div><button type=\"submit\" class=\"btn-primary\">Sign in</button></div>\
+<div id=\"login-status\" class=\"muted\" role=\"status\"></div>\
+</form></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>How to mint a token</h2></div>\
+<p>From the server host, run:</p>\
+<pre><code>sunrise-panel token issue --role admin --scope network --name browser-login</code></pre>\
+<p>Or use the bootstrap admin token issued by <code>sunrise-setup</code>. The raw token is printed once to stdout; keep it secret. Revoke it with <code>sunrise-panel token revoke &lt;prefix&gt;</code>.</p></section>\
+</main><script src=\"/static/login.js\" defer></script></body></html>";
+    (
+        StatusCode::OK,
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn login_rate_keys(peer: std::net::IpAddr, token: &str) -> Vec<String> {
+    let mut keys = vec![format!("login:ip:{peer}")];
+    let mut parts = token.split('_');
+    if parts.next() == Some("sr")
+        && parts.next() == Some("live")
+        && let Some(prefix) = parts.next()
+        && prefix.len() == 8
+    {
+        keys.push(format!("login:prefix:{prefix}"));
+    }
+    keys
+}
+
+fn auth_origin_ok(cfg: &crate::config::Config, headers: &HeaderMap) -> bool {
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        let origin = origin.trim().trim_end_matches('/');
+        let expected = cfg.public_origin.trim().trim_end_matches('/');
+        if origin != expected {
+            return false;
+        }
+    }
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && !site.trim().eq_ignore_ascii_case("same-origin")
+    {
+        return false;
+    }
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoginRequest {
+    token: String,
+}
+
+fn login_deny(
+    state: &AppState,
+    keys: &[String],
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    retry_after: Option<u64>,
+) -> Response {
+    let now = now_ms();
+    {
+        let mut limiter = state.auth_limiter.lock().unwrap_or_else(|p| p.into_inner());
+        for key in keys {
+            limiter.record_failure(
+                key,
+                now,
+                LOGIN_MAX_FAILURES,
+                LOGIN_WINDOW_MS,
+                LOGIN_BACKOFF_BASE_MS,
+                LOGIN_BACKOFF_MAX_MS,
+            );
+        }
+    }
+    let _ = state.store.append_audit(
+        "anonymous",
+        "auth.login.failed",
+        &format!("browser login failed: {code}"),
+        Some("auth/session"),
+        None,
+        None,
+        &json!({ "result": "denied", "code": code }).to_string(),
+    );
+    let mut res = api_error(status, code, message);
+    if let Some(secs) = retry_after {
+        res.headers_mut().insert(
+            RETRY_AFTER,
+            HeaderValue::from_str(&secs.to_string()).unwrap_or(HeaderValue::from_static("1")),
+        );
+    }
+    res
+}
+
+async fn auth_session_create(
+    State(state): State<Arc<AppState>>,
+    Extension(ConnectInfo(peer)): Extension<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    body: Result<Json<LoginRequest>, JsonRejection>,
+) -> Response {
+    if !auth_origin_ok(&state.cfg, &headers) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "origin_rejected",
+            "request origin check failed",
+        );
+    }
+    let Ok(Json(req)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed login request body",
+        );
+    };
+    let token = req.token.trim();
+    if token.is_empty() || token.len() > 256 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "token is required",
+        );
+    }
+    let keys = login_rate_keys(peer.ip(), token);
+    let now = now_ms();
+    let limited_for = {
+        let mut limiter = state.auth_limiter.lock().unwrap_or_else(|p| p.into_inner());
+        keys.iter().find_map(|key| limiter.is_limited(key, now))
+    };
+    if let Some(secs) = limited_for {
+        return login_deny(
+            &state,
+            &keys,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many failed login attempts; retry later",
+            Some(secs),
+        );
+    }
+    let Some(info) = state.store.verify_scoped_token(token) else {
+        return login_deny(
+            &state,
+            &keys,
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "invalid or expired scoped token",
+            None,
+        );
+    };
+    let Some(role) = Role::parse(&info.role) else {
+        return login_deny(
+            &state,
+            &keys,
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "invalid or expired scoped token",
+            None,
+        );
+    };
+    let Some(scope) = Scope::from_parts(&info.scope_kind, &info.scope_id) else {
+        return login_deny(
+            &state,
+            &keys,
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "invalid or expired scoped token",
+            None,
+        );
+    };
+    if let Some(old) = cookie_value(&headers, SESSION_COOKIE) {
+        let _ = state.store.delete_session(&old);
+    }
+    let actor_id = format!("token:{}", info.prefix);
+    let session = match state.store.create_session(
+        &actor_id,
+        role.as_str(),
+        &info.scope_kind,
+        &info.scope_id,
+        SESSION_ABSOLUTE_TTL_SECS,
+    ) {
+        Ok(s) => s,
+        Err(_) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "could not create session",
+            );
+        }
+    };
+    {
+        let mut limiter = state.auth_limiter.lock().unwrap_or_else(|p| p.into_inner());
+        for key in &keys {
+            limiter.record_success(key);
+        }
+    }
+    let _ = state.store.append_audit(
+        &actor_id,
+        "auth.login.success",
+        "browser session created",
+        Some("auth/session"),
+        None,
+        None,
+        &json!({
+            "result": "ok",
+            "role": role.as_str(),
+            "scope": scope.label(),
+        })
+        .to_string(),
+    );
+    let cookie = session_cookie_header(
+        &session.session_id,
+        SESSION_ABSOLUTE_TTL_SECS,
+        cookie_secure(&state.cfg),
+    );
+    let mut res = (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "role": role.as_str(),
+            "scope": scope.label(),
+            "csrf_token": session.csrf_token,
+        })),
+    )
+        .into_response();
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        res.headers_mut().insert(SET_COOKIE, value);
+    }
+    res
+}
+
+async fn auth_logout(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    let (session_id, removed) = match &principal.method {
+        AuthMethod::Session { session_id, .. } => {
+            (session_id.clone(), state.store.delete_session(session_id))
+        }
+        _ => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "session_required",
+                "logout requires a browser session",
+            );
+        }
+    };
+    let _ = session_id;
+    let _ = state.store.append_audit(
+        &principal.actor_id,
+        "auth.logout",
+        "browser session revoked",
+        Some("auth/logout"),
+        None,
+        None,
+        &json!({ "result": "ok", "revoked": removed }).to_string(),
+    );
+    let cookie = clear_session_cookie_header(cookie_secure(&state.cfg));
+    let mut res = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        res.headers_mut().insert(SET_COOKIE, value);
+    }
+    res
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StepUpRequest {
+    #[serde(alias = "reverify_token", alias = "sr_live_token")]
+    token: String,
+    reason: String,
+    #[serde(alias = "action_kind")]
+    action: String,
+    server_id: String,
+    #[serde(default)]
+    resource: Option<String>,
+    #[serde(default, alias = "expected_revision")]
+    revision: Option<u64>,
+}
+
+fn step_up_deny(
+    state: &AppState,
+    principal: &Principal,
+    keys: &[String],
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    detail: Value,
+) -> Response {
+    let now = now_ms();
+    {
+        let mut limiter = state.auth_limiter.lock().unwrap_or_else(|p| p.into_inner());
+        for key in keys {
+            limiter.record_failure(
+                key,
+                now,
+                STEP_UP_MAX_FAILURES,
+                STEP_UP_WINDOW_MS,
+                STEP_UP_BACKOFF_BASE_MS,
+                STEP_UP_BACKOFF_MAX_MS,
+            );
+        }
+    }
+    let _ = state.store.append_audit(
+        &principal.actor_id,
+        "step_up.denied",
+        &format!("step-up denied: {code}"),
+        Some("step_up"),
+        None,
+        None,
+        &json!({ "result": "denied", "code": code, "detail": detail }).to_string(),
+    );
+    api_error(status, code, message)
+}
+
+async fn step_up_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Extension(ConnectInfo(peer)): Extension<ConnectInfo<SocketAddr>>,
+    body: Result<Json<StepUpRequest>, JsonRejection>,
+) -> Response {
+    let now = now_ms();
+    let keys = vec![
+        format!("step_up:actor:{}", principal.actor_id),
+        format!("step_up:ip:{}", peer.ip()),
+    ];
+    {
+        let mut limiter = state.auth_limiter.lock().unwrap_or_else(|p| p.into_inner());
+        for key in &keys {
+            if let Some(secs) = limiter.is_limited(key, now) {
+                let mut res = api_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    "too many step-up attempts; retry later",
+                );
+                res.headers_mut().insert(
+                    RETRY_AFTER,
+                    HeaderValue::from_str(&secs.to_string())
+                        .unwrap_or(HeaderValue::from_static("1")),
+                );
+                let _ = state.store.append_audit(
+                    &principal.actor_id,
+                    "step_up.denied",
+                    "step-up denied: rate_limited",
+                    Some("step_up"),
+                    None,
+                    None,
+                    &json!({ "result": "denied", "code": "rate_limited" }).to_string(),
+                );
+                return res;
+            }
+        }
+    }
+    let Ok(Json(req)) = body else {
+        return step_up_deny(
+            &state,
+            &principal,
+            &keys,
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed step-up request body",
+            json!({}),
+        );
+    };
+    let reason = req.reason.trim();
+    let action = req.action.trim();
+    let server_id = req.server_id.trim();
+    let resource = req
+        .resource
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if reason.is_empty() || reason.len() > 512 || reason.chars().any(|c| c.is_control()) {
+        return step_up_deny(
+            &state,
+            &principal,
+            &keys,
+            StatusCode::BAD_REQUEST,
+            "reason_required",
+            "a non-empty printable reason is required",
+            json!({ "action": action }),
+        );
+    }
+    if action.is_empty()
+        || action.len() > 64
+        || !action
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return step_up_deny(
+            &state,
+            &principal,
+            &keys,
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "invalid action identifier",
+            json!({}),
+        );
+    }
+    if server_id.is_empty() || server_id.len() > 128 || server_id.chars().any(|c| c.is_control()) {
+        return step_up_deny(
+            &state,
+            &principal,
+            &keys,
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "invalid server_id",
+            json!({ "action": action }),
+        );
+    }
+    if let Some(resource) = resource
+        && (resource.len() > 256 || resource.chars().any(|c| c.is_control()))
+    {
+        return step_up_deny(
+            &state,
+            &principal,
+            &keys,
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "invalid resource",
+            json!({ "action": action, "server_id": server_id }),
+        );
+    }
+    let verified = state
+        .store
+        .verify_scoped_token(req.token.trim())
+        .is_some_and(|info| format!("token:{}", info.prefix) == principal.actor_id);
+    if !verified {
+        return step_up_deny(
+            &state,
+            &principal,
+            &keys,
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "re-verification token is invalid",
+            json!({ "action": action, "server_id": server_id }),
+        );
+    }
+    let fingerprint = step_up_fingerprint(action, server_id, resource, req.revision);
+    let session_id = principal.step_up_session_id();
+    let token = match state.store.issue_step_up_ticket(
+        session_id,
+        &principal.actor_id,
+        action,
+        &fingerprint,
+        req.revision,
+        MAX_STEP_UP_TTL_SECS,
+    ) {
+        Ok(t) => t,
+        Err(_) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "could not issue step-up ticket",
+            );
+        }
+    };
+    {
+        let mut limiter = state.auth_limiter.lock().unwrap_or_else(|p| p.into_inner());
+        for key in &keys {
+            limiter.record_success(key);
+        }
+    }
+    let _ = state.store.append_audit(
+        &principal.actor_id,
+        "step_up.issued",
+        "step-up ticket issued",
+        Some("step_up"),
+        None,
+        None,
+        &json!({
+            "result": "ok",
+            "action": action,
+            "server_id": server_id,
+            "resource": resource,
+            "revision": req.revision,
+            "ttl_secs": MAX_STEP_UP_TTL_SECS,
+        })
+        .to_string(),
+    );
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "step_up_token": token,
+            "expires_in_secs": MAX_STEP_UP_TTL_SECS,
+        })),
     )
         .into_response()
 }

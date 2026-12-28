@@ -339,7 +339,7 @@ fn f2_policy_rbac_closed_actions_and_canonicalization() {
     assert!(Role::Owner.has(Permission::PanelDatapacksManage));
     assert!(!Role::Viewer.has(Permission::PanelDatapacksRead));
     assert!(!Role::Moderator.has(Permission::PanelDatapacksManage));
-    assert!(Permission::PanelDatapacksRead.requires_explicit_target_scope());
+    assert!(!Permission::PanelDatapacksRead.requires_explicit_target_scope());
     assert!(Permission::PanelDatapacksManage.requires_explicit_target_scope());
     assert_eq!(
         Permission::parse("panel.datapacks.read"),
@@ -615,7 +615,7 @@ async fn f2_ssr_api_rbac_and_negative_actions_zero_write() {
         get_with_bearer("/servers/smp-main/datapacks", &admin_net),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::OK);
     let (status, _, _) = send(
         &app,
         get_with_bearer("/servers/smp-main/datapacks", &viewer_smp),

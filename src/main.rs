@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use sunrise_panel::alerts::{AlertPayload, deliver_all};
 use sunrise_panel::config::{Config, validate_bind};
+use sunrise_panel::rbac::Role;
 use sunrise_panel::routes;
 use sunrise_panel::state::AppState;
 use sunrise_panel::store::{Store, now_ms};
@@ -21,8 +22,10 @@ USAGE:
   sunrise-panel serve [--bind ADDR] [--data-dir DIR] [--dev] [--fixtures]
                       [--config FILE] [--tailscale-socket PATH] [--insecure-bind]
   sunrise-panel token issue --read-only --name NAME [--data-dir DIR] [--config FILE]
+  sunrise-panel token issue --role ROLE --scope SCOPE [--ttl-hours N] [--name NAME]
+                             [--data-dir DIR] [--config FILE]
   sunrise-panel token list [--data-dir DIR] [--config FILE]
-  sunrise-panel token revoke --prefix PREFIX [--data-dir DIR] [--config FILE]
+  sunrise-panel token revoke ID [--data-dir DIR] [--config FILE]
   sunrise-panel alert test [--data-dir DIR] [--config FILE]
   sunrise-panel import-panel --file FILE [--data-dir DIR] [--config FILE]
   sunrise-panel doctor [--data-dir DIR] [--config FILE]
@@ -95,6 +98,40 @@ fn open_store(cfg: &Config) -> Result<Store, String> {
     Store::open(&std::path::Path::new(&cfg.data_dir).join("panel.sqlite"))
 }
 
+fn parse_cli_role(raw: &str) -> Option<Role> {
+    match raw.trim() {
+        "operator" => Some(Role::Admin),
+        other => Role::parse(other),
+    }
+}
+
+fn parse_cli_scope(raw: &str) -> Result<(&'static str, String), String> {
+    let raw = raw.trim();
+    if raw == "network" {
+        return Ok(("network", String::new()));
+    }
+    let Some((kind, id)) = raw.split_once(':') else {
+        return Err("invalid --scope; expected network|server:ID|node:ID".into());
+    };
+    let id = id.trim();
+    if id.is_empty() || id.len() > 128 || id.chars().any(|c| c.is_control()) {
+        return Err("invalid --scope identifier".into());
+    }
+    match kind {
+        "server" => Ok(("server", id.to_string())),
+        "node" => Ok(("node", id.to_string())),
+        _ => Err("invalid --scope; expected network|server:ID|node:ID".into()),
+    }
+}
+
+fn cli_scope_label(kind: &str, id: &str) -> String {
+    if kind == "network" {
+        "network".to_string()
+    } else {
+        format!("{kind}:{id}")
+    }
+}
+
 fn run(raw: Vec<String>) -> Result<(), String> {
     if raw.first().map(String::as_str) == Some("setup") {
         return sunrise_panel::setup_wizard::run_setup_cli(raw[1..].to_vec());
@@ -146,16 +183,78 @@ fn run(raw: Vec<String>) -> Result<(), String> {
             let sub = args.remove(0);
             match sub.as_str() {
                 "issue" => {
-                    if !take_flag(&mut args, "--read-only") {
-                        return Err(
-                            "read-only mode requires a read-only token: pass --read-only".into(),
-                        );
-                    }
-                    let name = take_opt(&mut args, "--name").ok_or("--name NAME is required")?;
+                    let read_only = take_flag(&mut args, "--read-only");
+                    let name = take_opt(&mut args, "--name");
+                    let role_arg = take_opt(&mut args, "--role");
+                    let scope_arg = take_opt(&mut args, "--scope");
+                    let ttl_hours = take_opt(&mut args, "--ttl-hours");
                     ensure_no_extra(&args)?;
+                    if read_only {
+                        if role_arg.is_some() || scope_arg.is_some() || ttl_hours.is_some() {
+                            return Err(
+                                "--read-only cannot be combined with --role/--scope/--ttl-hours"
+                                    .into(),
+                            );
+                        }
+                        let name = name.ok_or("--name NAME is required")?;
+                        let store = open_store(&cfg)?;
+                        let (token, prefix) = store.issue_readonly_token(&name)?;
+                        println!("issued read-only token prefix={prefix} name={name}");
+                        println!("token (shown once): {token}");
+                        println!(
+                            "store: {} (hash at rest, 256-bit random secret)",
+                            store.path()
+                        );
+                        return Ok(());
+                    }
+                    let role_str =
+                        role_arg.ok_or("--role ROLE is required (or pass --read-only)")?;
+                    let role = parse_cli_role(&role_str).ok_or(
+                        "invalid --role; expected viewer|moderator|operator|admin (or helper|owner)",
+                    )?;
+                    let scope_raw =
+                        scope_arg.ok_or("--scope network|server:ID|node:ID is required")?;
+                    let (scope_kind, scope_id) = parse_cli_scope(&scope_raw)?;
+                    let name = name.unwrap_or_else(|| format!("cli-{}", role.as_str()));
+                    let hours: u64 = match ttl_hours {
+                        Some(raw) => raw
+                            .parse()
+                            .map_err(|_| "--ttl-hours must be a positive integer".to_string())?,
+                        None => 24,
+                    };
+                    if hours == 0 || hours > 24 * 365 {
+                        return Err("--ttl-hours must be between 1 and 8760".into());
+                    }
+                    let now = now_ms();
+                    let expires_at_ms =
+                        now.saturating_add(hours.saturating_mul(3600).saturating_mul(1000));
                     let store = open_store(&cfg)?;
-                    let (token, prefix) = store.issue_readonly_token(&name)?;
-                    println!("issued read-only token prefix={prefix} name={name}");
+                    let (token, prefix) = store.issue_scoped_token(
+                        &name,
+                        role.as_str(),
+                        scope_kind,
+                        &scope_id,
+                        hours.saturating_mul(3600),
+                    )?;
+                    let scope_label = cli_scope_label(scope_kind, &scope_id);
+                    store.append_audit(
+                        "cli",
+                        "token.issue",
+                        &format!("scoped token issued prefix={prefix} role={} scope={scope_label}", role.as_str()),
+                        Some(&format!("token:{prefix}")),
+                        None,
+                        None,
+                        &format!(
+                            "{{\"prefix\":\"{prefix}\",\"name\":\"{}\",\"role\":\"{}\",\"scope\":\"{}\",\"expires_at_ms\":{expires_at_ms}}}",
+                            name.replace('"', ""),
+                            role.as_str(),
+                            scope_label.replace('"', ""),
+                        ),
+                    );
+                    println!(
+                        "issued scoped token prefix={prefix} name={name} role={} scope={scope_label} expires_at_ms={expires_at_ms}",
+                        role.as_str()
+                    );
                     println!("token (shown once): {token}");
                     println!(
                         "store: {} (hash at rest, 256-bit random secret)",
@@ -166,21 +265,53 @@ fn run(raw: Vec<String>) -> Result<(), String> {
                 "list" => {
                     ensure_no_extra(&args)?;
                     let store = open_store(&cfg)?;
+                    for t in store.list_scoped_tokens() {
+                        println!(
+                            "prefix={} name={} role={} scope={} expires_at_ms={} revoked={}",
+                            t.prefix,
+                            t.name,
+                            t.role,
+                            cli_scope_label(&t.scope_kind, &t.scope_id),
+                            t.expires_at_ms,
+                            t.revoked
+                        );
+                    }
                     for t in store.list_tokens() {
                         println!(
-                            "prefix={} name={} read_only={} created_at_ms={}",
-                            t.prefix, t.name, t.read_only, t.created_at_ms
+                            "prefix={} name={} role=viewer scope=network expires_at_ms=0 revoked=false read_only={}",
+                            t.prefix, t.name, t.read_only
                         );
                     }
                     Ok(())
                 }
                 "revoke" => {
-                    let prefix =
-                        take_opt(&mut args, "--prefix").ok_or("--prefix PREFIX is required")?;
+                    let id = match take_opt(&mut args, "--prefix") {
+                        Some(v) => v,
+                        None if !args.is_empty() && !args[0].starts_with("--") => args.remove(0),
+                        None => return Err("token ID is required: token revoke <id>".into()),
+                    };
                     ensure_no_extra(&args)?;
                     let store = open_store(&cfg)?;
-                    if store.revoke_token(&prefix) {
-                        println!("revoked token prefix={prefix}");
+                    let scoped = store.revoke_scoped_token(&id);
+                    let legacy = if scoped {
+                        false
+                    } else {
+                        store.revoke_token(&id)
+                    };
+                    if scoped || legacy {
+                        store.append_audit(
+                            "cli",
+                            "token.revoke",
+                            &format!("token revoked prefix={id}"),
+                            Some(&format!("token:{id}")),
+                            None,
+                            None,
+                            &format!(
+                                "{{\"prefix\":\"{}\",\"revoked\":true}}",
+                                id.replace('"', "")
+                            ),
+                        );
+                        println!("revoked token prefix={id}");
                         Ok(())
                     } else {
                         Err("token prefix not found".into())

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::auth::FailureLimiter;
 use crate::config::Config;
 use crate::doctor::{self, Incident, TimelineHint};
 use crate::fleet::{
@@ -74,6 +75,7 @@ pub struct AppState {
     pub sse_active: AtomicUsize,
     pub tick_seq: AtomicU64,
     pub mutations: Mutex<MutationEngine>,
+    pub auth_limiter: Mutex<FailureLimiter>,
 }
 
 impl AppState {
@@ -175,6 +177,7 @@ impl AppState {
             sse_active: AtomicUsize::new(0),
             tick_seq: AtomicU64::new(0),
             mutations: Mutex::new(MutationEngine::default()),
+            auth_limiter: Mutex::new(FailureLimiter::new()),
         });
 
         // Seed runtime rings.
