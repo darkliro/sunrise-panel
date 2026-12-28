@@ -323,7 +323,14 @@ pub fn canonical_mod_id(id: &str) -> String {
 
 pub fn validate_mod_id(id: &str) -> Result<String, ModsError> {
     let trimmed = id.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
+    {
         return Err(ModsError::invalid("invalid mod id"));
     }
     if !trimmed
@@ -333,6 +340,18 @@ pub fn validate_mod_id(id: &str) -> Result<String, ModsError> {
         return Err(ModsError::invalid("invalid mod id characters"));
     }
     Ok(canonical_mod_id(trimmed))
+}
+
+pub fn validate_snapshot_id(snapshot_id: &str) -> Result<(), ModsError> {
+    if snapshot_id.is_empty()
+        || snapshot_id.len() > 64
+        || !snapshot_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ModsError::invalid("invalid snapshot_id"));
+    }
+    Ok(())
 }
 
 pub fn validate_server_id(server_id: &str) -> Result<(), ModsError> {
@@ -1190,6 +1209,7 @@ impl ModsManager {
         now: u64,
     ) -> Result<SnapshotRecord, ModsError> {
         validate_server_id(server_id)?;
+        validate_snapshot_id(snapshot_id)?;
         let state = self.state(server_id);
         let snap_dir = self.snapshots_dir(server_id).join(snapshot_id);
         fs::create_dir_all(&snap_dir).map_err(|e| ModsError::internal(e.to_string()))?;
@@ -1248,6 +1268,7 @@ impl ModsManager {
         snapshot_id: &str,
     ) -> Result<SnapshotRecord, ModsError> {
         validate_server_id(server_id)?;
+        validate_snapshot_id(snapshot_id)?;
         let manifest_path = self
             .snapshots_dir(server_id)
             .join(snapshot_id)
@@ -1290,6 +1311,8 @@ impl ModsManager {
         request_id: &str,
         now: u64,
     ) -> Result<(), ModsError> {
+        validate_server_id(server_id)?;
+        validate_snapshot_id(snapshot_id)?;
         let record = self.verify_snapshot(server_id, snapshot_id)?;
         let snap_files = self
             .snapshots_dir(server_id)
@@ -1653,4 +1676,53 @@ pub fn new_snapshot_id(now: u64) -> String {
 
 pub fn new_rollout_id(now: u64) -> String {
     format!("rollout-{}", make_uuidv7(now))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_mod_id_rejects_dot_segments_and_traversal() {
+        for bad in [".", "..", ".hidden", "mod.", "a..b", "../evil", ""] {
+            assert!(validate_mod_id(bad).is_err(), "expected err for {bad:?}");
+        }
+        assert_eq!(
+            validate_mod_id("sunrise_clearlag").unwrap(),
+            "sunrise-clearlag"
+        );
+        assert_eq!(
+            validate_mod_id("com.example.mod").unwrap(),
+            "com.example.mod"
+        );
+    }
+
+    #[test]
+    fn validate_snapshot_id_rejects_traversal_and_verify_snapshot_blocks_escape() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../files/evil",
+            "snap/1",
+            "snap\\1",
+            "snap.1",
+        ] {
+            assert!(
+                validate_snapshot_id(bad).is_err(),
+                "expected err for {bad:?}"
+            );
+        }
+        assert!(validate_snapshot_id("snap-01941234_abcd").is_ok());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "sunrise-mods-f4-{}",
+            make_uuidv7(1_700_000_000_000)
+        ));
+        let mut mgr = ModsManager::default();
+        mgr.configure(&tmp);
+        let err = mgr.verify_snapshot("srv-1", "../files/evil").unwrap_err();
+        assert!(err.message.contains("invalid snapshot_id"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
