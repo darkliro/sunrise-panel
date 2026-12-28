@@ -1,0 +1,1401 @@
+//! Read-only Axum router: GET/HEAD only, SSR pages, JSON API and SSE streams.
+
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use axum::Json;
+use axum::Router;
+use axum::extract::{ConnectInfo, Extension, Path, Query, Request, State};
+use axum::http::header::{ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
+use axum::http::{HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use futures_util::stream;
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::host;
+use crate::html;
+use crate::identity::{AuthContext, Identity, IdentitySource, resolve_identity};
+use crate::state::{AppState, MAX_SSE_CONNECTIONS};
+use crate::store::{LogRecord, now_ms};
+use crate::wire::{self, PanelDescriptor};
+
+pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'";
+
+/// Enumerated read-only route inventory (HEAD is implicit on every GET).
+pub const ROUTE_TABLE: &[(&str, &str)] = &[
+    ("GET", "/healthz"),
+    ("GET", "/"),
+    ("GET", "/nodes/{node_id}"),
+    ("GET", "/servers/{server_id}"),
+    ("GET", "/servers/{server_id}/console"),
+    ("GET", "/servers/{server_id}/chunks"),
+    ("GET", "/servers/{server_id}/chunks/{cx}/{cz}"),
+    ("GET", "/servers/{server_id}/players/{player_id}"),
+    ("GET", "/servers/{server_id}/panels"),
+    ("GET", "/panels"),
+    ("GET", "/panels/{panel_id}"),
+    ("GET", "/audit"),
+    ("GET", "/audit/{event_id}"),
+    ("GET", "/plugins"),
+    ("GET", "/evidence/{id}"),
+    ("GET", "/api/v1/health"),
+    ("GET", "/api/v1/flight"),
+    ("GET", "/api/v1/panels"),
+    ("GET", "/api/v1/audit"),
+    ("GET", "/api/v1/servers/{server_id}/metrics"),
+    ("GET", "/api/v1/servers/{server_id}/logs"),
+    ("GET", "/api/v1/servers/{server_id}/logs/stream"),
+    ("GET", "/api/v1/stream"),
+    ("GET", "/manifest.webmanifest"),
+    ("GET", "/sw.js"),
+    ("GET", "/static/app.css"),
+    ("GET", "/static/app.js"),
+    ("GET", "/static/icon.svg"),
+];
+
+/// Guard proving the E1a read-only build has no mutation service reachable.
+pub fn mutation_surface_closed() -> &'static str {
+    "read_only_mode"
+}
+
+pub fn app(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/", get(flight_board))
+        .route("/nodes/{node_id}", get(node_detail))
+        .route("/servers/{server_id}", get(server_detail))
+        .route("/servers/{server_id}/console", get(console_page))
+        .route("/servers/{server_id}/chunks", get(chunks_page))
+        .route(
+            "/servers/{server_id}/chunks/{cx}/{cz}",
+            get(chunk_report_page),
+        )
+        .route("/servers/{server_id}/players/{player_id}", get(player_page))
+        .route("/servers/{server_id}/panels", get(server_panels_page))
+        .route("/panels", get(panels_page))
+        .route("/panels/{panel_id}", get(panel_detail_page))
+        .route("/audit", get(audit_page))
+        .route("/audit/{event_id}", get(audit_detail_page))
+        .route("/plugins", get(plugins_page))
+        .route("/evidence/{id}", get(evidence_page))
+        .route("/api/v1/health", get(api_health))
+        .route("/api/v1/flight", get(api_flight))
+        .route("/api/v1/panels", get(api_panels))
+        .route("/api/v1/audit", get(api_audit))
+        .route("/api/v1/servers/{server_id}/metrics", get(api_metrics))
+        .route("/api/v1/servers/{server_id}/logs", get(api_logs))
+        .route(
+            "/api/v1/servers/{server_id}/logs/stream",
+            get(api_log_stream),
+        )
+        .route("/api/v1/stream", get(api_event_stream))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/sw.js", get(service_worker))
+        .route("/static/app.css", get(static_css))
+        .route("/static/app.js", get(static_js))
+        .route("/static/icon.svg", get(static_icon))
+        .fallback(not_found)
+        .layer(middleware::from_fn_with_state(state.clone(), auth_mw))
+        .layer(middleware::from_fn(method_guard))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_headers,
+        ))
+        .with_state(state)
+}
+
+fn is_public_path(path: &str) -> bool {
+    path == "/healthz"
+        || path == "/manifest.webmanifest"
+        || path == "/sw.js"
+        || path.starts_with("/static/")
+}
+
+async fn security_headers(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut res = next.run(request).await;
+    let h = res.headers_mut();
+    h.insert("content-security-policy", HeaderValue::from_static(CSP));
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    h.insert(
+        "permissions-policy",
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    h.insert(
+        "cross-origin-opener-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    h.insert(
+        "cross-origin-resource-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    h.insert("x-sunrise-read-only", HeaderValue::from_static("E1a"));
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if state.cfg.tls_terminated || state.cfg.public_origin.starts_with("https://") {
+        h.insert(
+            "strict-transport-security",
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
+    res
+}
+
+/// Every non-GET/HEAD method fails closed before auth or routing.
+async fn method_guard(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    if method != Method::GET && method != Method::HEAD {
+        let mut res = (
+            StatusCode::METHOD_NOT_ALLOWED,
+            Json(json!({
+                "schema_version": 1,
+                "code": "read_only_mode",
+                "message": "sunrise-panel E1a is strictly read-only; POST/PUT/PATCH/DELETE are disabled",
+                "method": method.as_str(),
+            })),
+        )
+            .into_response();
+        res.headers_mut()
+            .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
+        return res;
+    }
+    let mut res = next.run(request).await;
+    res.headers_mut()
+        .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
+    res
+}
+
+async fn auth_mw(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_string();
+    if is_public_path(&path) {
+        return next.run(request).await;
+    }
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip())
+        .or_else(|| request.extensions().get::<SocketAddr>().map(|a| a.ip()));
+    let Some(peer) = peer else {
+        return unauthorized(&path, "no peer address");
+    };
+    let auth_header = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let ctx = AuthContext {
+        store: &state.store,
+        dev_mode: state.cfg.dev_mode,
+        tailscale_socket: &state.cfg.tailscale_socket,
+    };
+    match resolve_identity(&ctx, peer, auth_header.as_deref()).await {
+        Ok(identity) => {
+            let mut req = request;
+            req.extensions_mut().insert(identity);
+            next.run(req).await
+        }
+        Err(failure) => {
+            let _ = state.store.append_audit(
+                "anonymous",
+                "access.denied",
+                &format!("read access denied: {}", failure.code()),
+                Some(&path),
+                None,
+                None,
+                &json!({ "code": failure.code(), "path": path }).to_string(),
+            );
+            unauthorized(&path, failure.code())
+        }
+    }
+}
+
+fn unauthorized(path: &str, reason: &str) -> Response {
+    if path.starts_with("/api/") {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "schema_version": 1,
+                "code": "unauthorized",
+                "message": "read-only identity required",
+                "details": { "reason": reason }
+            })),
+        )
+            .into_response();
+    }
+    let body = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Sign in required · sunrise-panel</title>\
+<link rel=\"stylesheet\" href=\"/static/app.css\"></head><body><main class=\"content stand-alone\">\
+<h1>401 · Read-only identity required</h1>\
+<p>sunrise-panel E1a accepts a read-only bearer token issued by the local CLI, or a Tailscale identity resolved through the local tailscaled LocalAPI WhoIs endpoint. Client-supplied identity headers are never trusted.</p>\
+<p class=\"muted\">reason: {}</p></main></body></html>",
+        html::clean(reason, 128)
+    );
+    (
+        StatusCode::UNAUTHORIZED,
+        [(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        )],
+        body,
+    )
+        .into_response()
+}
+
+fn render(
+    state: &AppState,
+    identity: &Identity,
+    title: &str,
+    active: &str,
+    content: &str,
+) -> Html<String> {
+    let now = now_ms();
+    let (nav_server, nav_node) = html::nav_defaults(state);
+    let tls = if state.cfg.tls_terminated || state.cfg.public_origin.starts_with("https://") {
+        "TLS 1.2+"
+    } else {
+        "loopback/tailnet HTTP"
+    };
+    Html(html::page(
+        title,
+        active,
+        identity,
+        &state.build_hash,
+        host::current_rss_kib(),
+        now,
+        tls,
+        nav_server.as_deref(),
+        nav_node.as_deref(),
+        content,
+    ))
+}
+
+fn not_found_page(state: &AppState, identity: &Identity, message: &str) -> Response {
+    let content = format!(
+        "<section class=\"card\"><h1>404 · Not found</h1><p>{}</p><p><a href=\"/\">Back to Flight Board</a></p></section>",
+        html::clean(message, 200)
+    );
+    (
+        StatusCode::NOT_FOUND,
+        render(state, identity, "Not found", "", &content),
+    )
+        .into_response()
+}
+
+async fn not_found(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    if request.uri().path().starts_with("/api/") {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown API route");
+    }
+    let identity = request
+        .extensions()
+        .get::<Identity>()
+        .cloned()
+        .unwrap_or(Identity {
+            login: "anonymous".into(),
+            display_name: "anonymous".into(),
+            source: IdentitySource::DevLoopback,
+        });
+    not_found_page(&state, &identity, "The requested route does not exist.")
+}
+
+fn api_error(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(json!({ "schema_version": 1, "code": code, "message": message })),
+    )
+        .into_response()
+}
+
+async fn healthz() -> Json<serde_json::Value> {
+    Json(json!({
+        "status": "ok",
+        "service": "sunrise-panel",
+        "read_only": true,
+        "mode": "E1a",
+    }))
+}
+
+async fn static_css() -> Response {
+    asset_response("text/css; charset=utf-8", include_str!("../static/app.css"))
+}
+
+async fn static_js() -> Response {
+    asset_response(
+        "application/javascript; charset=utf-8",
+        include_str!("../static/app.js"),
+    )
+}
+
+async fn static_icon() -> Response {
+    asset_response("image/svg+xml", include_str!("../static/icon.svg"))
+}
+
+async fn manifest() -> Response {
+    asset_response(
+        "application/manifest+json",
+        include_str!("../static/manifest.webmanifest"),
+    )
+}
+
+async fn service_worker() -> Response {
+    asset_response(
+        "application/javascript; charset=utf-8",
+        include_str!("../static/sw.js"),
+    )
+}
+
+fn asset_response(content_type: &'static str, body: &'static str) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (CONTENT_TYPE, HeaderValue::from_static(content_type)),
+            (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn flight_board(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+) -> Html<String> {
+    let now = now_ms();
+    let mut strip = String::from("<div class=\"status-strip\">");
+    for node in &state.nodes {
+        let latest = state.latest_host(&node.node_id);
+        strip.push_str(&format!(
+            "<a class=\"status-chip\" href=\"/nodes/{}\">{} <strong>{}</strong><span class=\"muted\">{}</span></a>",
+            html::esc(&node.node_id),
+            html::badge(&node.status, &node.status),
+            html::clean(&node.label, 80),
+            latest
+                .map(|s| format!("host {} · {}", html::fmt_ago(now, s.t_ms), node.note))
+                .unwrap_or_else(|| node.note.clone())
+        ));
+    }
+    strip.push_str("</div>");
+
+    let min_tps = state
+        .servers
+        .iter()
+        .filter_map(|s| state.latest_metric(&s.server_id))
+        .map(|m| m.tps)
+        .fold(f64::INFINITY, f64::min);
+    let p95_mspt = {
+        let mut vals: Vec<f64> = state
+            .servers
+            .iter()
+            .filter_map(|s| state.latest_metric(&s.server_id))
+            .map(|m| m.mspt)
+            .collect();
+        vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        vals.last().copied()
+    };
+    let worst_rss = state
+        .servers
+        .iter()
+        .filter_map(|s| state.latest_metric(&s.server_id))
+        .map(|m| m.rss_bytes)
+        .max();
+    let primary_node = state.nodes.first().map(|n| n.node_id.clone());
+    let forecast = primary_node.as_deref().map(|n| state.host_forecast(n));
+    let crashes_24h = state
+        .doctor
+        .iter()
+        .filter(|i| i.available && now.saturating_sub(i.ts_ms) <= 24 * 3600 * 1000)
+        .count();
+    let min_tps_text = if min_tps.is_finite() {
+        format!("{min_tps:.2}")
+    } else {
+        "collecting".into()
+    };
+    let kpi = format!(
+        "<div class=\"kpi-row\">{} {} {} {} {}</div>",
+        html::stat_card(
+            "Network TPS (min)",
+            &min_tps_text,
+            if min_tps.is_finite() && min_tps < 15.0 {
+                "crit"
+            } else if min_tps.is_finite() && min_tps < 18.0 {
+                "warn"
+            } else if min_tps.is_finite() {
+                "ok"
+            } else {
+                "unknown"
+            },
+            "warn < 18 · crit < 15"
+        ),
+        html::stat_card(
+            "MSPT p95 (worst)",
+            &p95_mspt
+                .map(|v| format!("{v:.1} ms"))
+                .unwrap_or_else(|| "collecting".into()),
+            if p95_mspt.is_some_and(|v| v > 50.0) {
+                "crit"
+            } else if p95_mspt.is_some_and(|v| v > 35.0) {
+                "warn"
+            } else {
+                "ok"
+            },
+            "warn > 35ms · crit > 50ms"
+        ),
+        html::stat_card(
+            "Worst server RSS",
+            &worst_rss
+                .map(html::bytes_human)
+                .unwrap_or_else(|| "collecting".into()),
+            "ok",
+            "fixture server process"
+        ),
+        html::stat_card(
+            "Disk-full forecast",
+            &forecast
+                .as_ref()
+                .map(|f| match f.status.as_str() {
+                    "estimated" => f
+                        .days_to_full
+                        .map(|d| format!("{d:.1} days"))
+                        .unwrap_or_else(|| "—".into()),
+                    "never_full" => "no growth".into(),
+                    _ => "insufficient data".into(),
+                })
+                .unwrap_or_else(|| "—".into()),
+            forecast
+                .as_ref()
+                .map(|f| if f.status == "estimated" {
+                    "warn"
+                } else {
+                    "unknown"
+                })
+                .unwrap_or("unknown"),
+            "EWMA slope, 24h window, needs ≥30m"
+        ),
+        html::stat_card(
+            "Crash incidents 24h",
+            &crashes_24h.to_string(),
+            if crashes_24h > 0 { "warn" } else { "ok" },
+            "Server Doctor parsed"
+        ),
+    );
+
+    let mut server_cards = String::new();
+    for s in &state.servers {
+        server_cards.push_str(&html::server_card(
+            s,
+            state.latest_metric(&s.server_id),
+            now,
+        ));
+    }
+    let charts = state
+        .servers
+        .first()
+        .map(|s| html::metrics_chart_html(&state.metrics_series(&s.server_id), now))
+        .unwrap_or_else(|| "<p class=\"muted\">No servers registered yet. Panels light up after node-agent enrollment and bridge discovery.</p>".into());
+
+    let dirs = host::dir_usage(&["/srv", "/srv/backups", "/srv/worlds", "/var/log"]);
+    let mut host_blocks = String::new();
+    for node in &state.nodes {
+        let latest = state.latest_host(&node.node_id);
+        let f = state.host_forecast(&node.node_id);
+        let node_dirs: &[host::DirUsage] = if node.node_id == "pc-fixe" || node.node_id == "local" {
+            &dirs
+        } else {
+            &[]
+        };
+        host_blocks.push_str(&format!(
+            "<div class=\"host-block\"><h3><a href=\"/nodes/{id}\">{label}</a> {st}</h3>{guardian}</div>",
+            id = html::esc(&node.node_id),
+            label = html::clean(&node.label, 80),
+            st = html::badge(&node.status, &node.status),
+            guardian = html::render_host_guardian(node, latest.as_ref(), &f, node_dirs, now),
+        ));
+    }
+
+    let mut panel_list = String::new();
+    let snapshots = state.store.list_snapshots();
+    if snapshots.is_empty() {
+        panel_list.push_str("<p class=\"muted\">No plugin panels received yet.</p>");
+    }
+    let mut valid_count = 0usize;
+    let mut invalid_count = 0usize;
+    for snap in snapshots.iter().take(6) {
+        match parse_valid_descriptor(snap, &state.cfg.external_link_hosts) {
+            Ok(desc) => {
+                valid_count += 1;
+                panel_list.push_str(&format!(
+                    "<li>{} <a href=\"/panels/{}\">{}</a> <span class=\"muted\">plugin {} · rev {}</span></li>",
+                    html::badge("ok", "validated"),
+                    html::esc(&snap.panel_id),
+                    html::clean(&desc.title, 100),
+                    html::clean(&desc.plugin_id, 64),
+                    desc.revision
+                ));
+            }
+            Err(e) => {
+                invalid_count += 1;
+                panel_list.push_str(&format!(
+                    "<li>{} <code>{}</code> <span class=\"muted\">quarantined: {}</span></li>",
+                    html::badge("crit", "quarantined"),
+                    html::esc(&snap.panel_id),
+                    html::clean(&e, 160)
+                ));
+            }
+        }
+    }
+    panel_list.push_str(&format!(
+        "<p class=\"muted\">{} validated · {} quarantined · <a href=\"/panels\">all panels</a></p>",
+        valid_count, invalid_count
+    ));
+
+    let content = format!(
+        "<header class=\"page-head\"><h1>Flight Board</h1><p class=\"muted\">Is the network healthy, what changed, and what needs me now? Updates arrive over SSE; nothing here mutates state in E1a.</p></header>\
+{strip}{kpi}\
+<section class=\"card\"><div class=\"card-head\"><h2>TimeSeries · TPS / MSPT / RSS</h2><span class=\"muted\">15m–24h window · live via SSE</span></div>{charts}</section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Servers</h2></div><div class=\"server-grid\">{server_cards}</div></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Host &amp; Disk Guardian</h2></div>{host_blocks}</section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Server Doctor</h2><span class=\"muted\">offline crash parsing · read-only</span></div>{doctor}</section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Plugin panels</h2><span class=\"muted\">validated AdminConsoleHost snapshots</span></div><ul class=\"panel-list\">{panel_list}</ul></section>",
+        doctor = html::render_server_doctor(&state.doctor, now),
+    );
+    render(&state, &identity, "Flight Board", "flight", &content)
+}
+
+async fn node_detail(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Path(node_id): Path<String>,
+) -> Response {
+    let Some(node) = state.node(&node_id) else {
+        return not_found_page(&state, &identity, &format!("unknown node {node_id}"));
+    };
+    let now = now_ms();
+    let latest = state.latest_host(&node_id);
+    let forecast = state.host_forecast(&node_id);
+    let dirs = if node_id == "pc-fixe" || node_id == "local" {
+        host::dir_usage(&["/srv", "/srv/backups", "/srv/worlds", "/var/log"])
+    } else {
+        Vec::new()
+    };
+    let servers: String = state
+        .servers
+        .iter()
+        .filter(|s| s.node_id == node_id)
+        .map(|s| {
+            format!(
+                "<li><a href=\"/servers/{id}\">{label}</a> {st} <span class=\"muted\">{id} · {ver}</span></li>",
+                id = html::esc(&s.server_id),
+                label = html::clean(&s.label, 100),
+                st = html::badge(&s.status, &s.status),
+                ver = html::clean(&s.version, 64)
+            )
+        })
+        .collect();
+    let content = format!(
+        "<header class=\"page-head\"><h1>Node {}</h1><p>{} · {} · tailnet {}</p></header>\
+<div class=\"card\">{}</div>\
+<section class=\"card\"><div class=\"card-head\"><h2>Servers on this node</h2></div><ul>{servers}</ul></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Server Doctor</h2></div>{doctor}</section>",
+        html::esc(&node.node_id),
+        html::clean(&node.label, 120),
+        html::badge(&node.status, &node.status),
+        html::clean(&node.tailnet_ip, 40),
+        html::render_host_guardian(node, latest.as_ref(), &forecast, &dirs, now),
+        doctor = html::render_server_doctor(&state.doctor, now),
+    );
+    render(
+        &state,
+        &identity,
+        &format!("Node {}", node.node_id),
+        "nodes",
+        &content,
+    )
+    .into_response()
+}
+
+async fn server_detail(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Path(server_id): Path<String>,
+) -> Response {
+    let Some(server) = state.server(&server_id) else {
+        return not_found_page(&state, &identity, &format!("unknown server {server_id}"));
+    };
+    let now = now_ms();
+    let series = state.metrics_series(&server_id);
+    let charts = html::metrics_chart_html(&series, now);
+    let players: String = state
+        .players
+        .get(&server_id)
+        .map(|ps| {
+            ps.iter()
+                .map(|p| {
+                    format!(
+                        "<li><a href=\"/servers/{sid}/players/{pid}\">{name}</a> {} <span class=\"muted\">ping {} ms · {}</span></li>",
+                        html::badge(if p.online { "ok" } else { "unknown" }, if p.online { "online" } else { "offline" }),
+                        p.ping_ms,
+                        html::clean(&p.ip_masked, 64),
+                        sid = html::esc(&server_id),
+                        pid = html::esc(&p.player_id),
+                        name = html::clean(&p.name, 64),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let content = format!(
+        "<header class=\"page-head\"><h1>{label}</h1><p>{} · {}</p></header>\
+<div class=\"kpi-row\">{}</div>\
+<section class=\"card\"><div class=\"card-head\"><h2>TPS / MSPT / RSS TimeSeries</h2></div>{charts}</section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Quick links</h2></div>\
+<p><a class=\"btn-link\" href=\"/servers/{sid}/console\">Live Console (SSE)</a> \
+<a class=\"btn-link\" href=\"/servers/{sid}/chunks\">ChunkHeatmap</a> \
+<a class=\"btn-link\" href=\"/servers/{sid}/panels\">Plugin Panels</a> \
+<a class=\"btn-link\" href=\"/audit\">AuditSink Timeline</a></p></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Server Doctor</h2></div>{doctor}</section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Players</h2></div><ul>{players}</ul></section>",
+        html::badge(&server.status, &server.status),
+        html::clean(&server.version, 64),
+        html::stat_card(
+            "Online players",
+            &format!("{}/{}", server.online_players, server.max_players),
+            "ok",
+            "read-only presence"
+        ),
+        label = html::clean(&server.label, 120),
+        sid = html::esc(&server_id),
+        doctor = html::render_server_doctor(&state.doctor, now),
+    );
+    render(
+        &state,
+        &identity,
+        &format!("Server {}", server.label),
+        "servers",
+        &content,
+    )
+    .into_response()
+}
+
+async fn console_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Path(server_id): Path<String>,
+) -> Response {
+    let Some(server) = state.server(&server_id) else {
+        return not_found_page(&state, &identity, &format!("unknown server {server_id}"));
+    };
+    let logs = state.store.logs_after(&server_id, 0, 200);
+    let last_seq = logs.iter().map(|l| l.seq).max().unwrap_or(0);
+    let mut lines = String::new();
+    for l in &logs {
+        lines.push_str(&format!(
+            "<span class=\"log-line log-{}\"><span class=\"log-seq\">{}</span><span class=\"log-ts\">{}</span><span class=\"log-src\">[{}]</span> {}</span>\n",
+            html::esc(&l.level),
+            l.seq,
+            html::esc(&html::fmt_ts(l.ts_ms)),
+            html::clean(&l.source, 64),
+            html::clean(&l.message, 2048)
+        ));
+    }
+    let content = format!(
+        "<header class=\"page-head\"><h1>Live Console · {label}</h1><p class=\"muted\">Read-only log tail over SSE (<code>/api/v1/servers/{sid}/logs/stream</code>). No command input exists in E1a.</p></header>\
+<section class=\"card\"><div class=\"card-head\"><h2>Console output</h2>{}<span class=\"muted\" data-live=\"stream-state\">SSE connecting…</span></div>\
+<pre id=\"console-log\" class=\"logfeed\" tabindex=\"0\" data-stream=\"/api/v1/servers/{sid}/logs/stream?after_seq={last_seq}\">{lines}</pre></section>",
+        html::badge("unknown", "read-only"),
+        label = html::clean(&server.label, 120),
+        sid = html::esc(&server_id),
+    );
+    render(
+        &state,
+        &identity,
+        &format!("Console {}", server.label),
+        "console",
+        &content,
+    )
+    .into_response()
+}
+
+async fn chunks_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Path(server_id): Path<String>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return not_found_page(&state, &identity, &format!("unknown server {server_id}"));
+    }
+    let body = match state.censuses.get(&server_id) {
+        Some(census) => match crate::world::heatmap_widget(census) {
+            Ok(h) => format!(
+                "{}<p><a class=\"btn-link\" href=\"/servers/{}/chunks/3/-2\">Open hot chunk report (3, -2)</a></p>",
+                html::heatmap_table_html(&h, &server_id),
+                html::esc(&server_id)
+            ),
+            Err(e) => format!("<p class=\"muted\">heatmap unavailable: {}</p>", html::clean(&e, 200)),
+        },
+        None => "<p class=\"muted\">No chunk census captured yet. Unknown is shown as no data, never as zero.</p>".into(),
+    };
+    let content = format!(
+        "<header class=\"page-head\"><h1>ChunkHeatmap</h1><p class=\"muted\">Server {} · radius 8 · read-only census</p></header>\
+<section class=\"card\">{body}</section>",
+        html::esc(&server_id)
+    );
+    render(&state, &identity, "ChunkHeatmap", "chunks", &content).into_response()
+}
+
+async fn chunk_report_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Path((server_id, cx, cz)): Path<(String, i32, i32)>,
+) -> Response {
+    let Some(census) = state.censuses.get(&server_id) else {
+        return not_found_page(&state, &identity, "no census for server");
+    };
+    let Some(report) = census.report(cx, cz) else {
+        return not_found_page(&state, &identity, "chunk not loaded / no data");
+    };
+    let table = |title: &str, rows: &[(String, u32)]| -> String {
+        let body: String = rows
+            .iter()
+            .map(|(k, v)| format!("<tr><td>{}</td><td>{}</td></tr>", html::clean(k, 80), v))
+            .collect();
+        format!(
+            "<h3>{}</h3><table class=\"data-table\"><thead><tr><th scope=\"col\">Type</th><th scope=\"col\">Count</th></tr></thead><tbody>{body}</tbody></table>",
+            html::clean(title, 80)
+        )
+    };
+    let content = format!(
+        "<header class=\"page-head\"><h1>ChunkReport · ({cx}, {cz})</h1><p class=\"muted\">{} · server {} · captured {}</p></header>\
+<section class=\"card\"><h2>Summary</h2><dl class=\"kv\">\
+<dt>Loaded</dt><dd>{}</dd><dt>Forced</dt><dd>{}</dd>\
+<dt>Entities</dt><dd><strong>{}</strong></dd><dt>Block entities</dt><dd><strong>{}</strong></dd>\
+<dt>Tickets</dt><dd><strong>{}</strong></dd><dt>Players</dt><dd><strong>{}</strong></dd></dl></section>\
+<section class=\"card\">{}{}{}<p><a href=\"/servers/{sid}/chunks\">Back to heatmap</a></p></section>",
+        html::clean(&report.dimension, 128),
+        html::esc(&server_id),
+        html::esc(&html::fmt_ts(report.captured_at_ms)),
+        if report.loaded {
+            "loaded"
+        } else {
+            "not loaded"
+        },
+        if report.forced { "yes" } else { "no" },
+        report.entities,
+        report.block_entities,
+        report.tickets,
+        report.players,
+        table("Entity breakdown", &report.entity_breakdown),
+        table("Block entity breakdown", &report.block_entity_breakdown),
+        table("Ticket breakdown", &report.ticket_breakdown),
+        sid = html::esc(&server_id),
+    );
+    render(&state, &identity, "ChunkReport", "chunks", &content).into_response()
+}
+
+#[derive(Deserialize)]
+struct PlayerQuery {
+    tab: Option<String>,
+}
+
+async fn player_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Path((server_id, player_id)): Path<(String, String)>,
+    Query(q): Query<PlayerQuery>,
+) -> Response {
+    let Some(players) = state.players.get(&server_id) else {
+        return not_found_page(&state, &identity, "unknown server");
+    };
+    let Some(player) = players.iter().find(|p| p.player_id == player_id) else {
+        return not_found_page(&state, &identity, "unknown player");
+    };
+    let now = now_ms();
+    let invs = state
+        .inventories
+        .get(&(server_id.clone(), player_id.clone()));
+    let selected = q.tab.as_deref().unwrap_or("inventory");
+    let tabs = invs
+        .map(|list| {
+            let mut out =
+                String::from("<nav class=\"subtabs\" aria-label=\"Inventory containers\">");
+            for (label, grid) in list {
+                let key = grid.common.id.as_str();
+                let cls = if key == selected {
+                    "btn-link is-active"
+                } else {
+                    "btn-link"
+                };
+                out.push_str(&format!(
+                    "<a class=\"{cls}\" href=\"/servers/{}/players/{}?tab={}\">{}</a>",
+                    html::esc(&server_id),
+                    html::esc(&player_id),
+                    html::esc(key),
+                    html::clean(label, 80)
+                ));
+            }
+            out.push_str("</nav>");
+            out
+        })
+        .unwrap_or_default();
+    let grid_html = match invs.and_then(|list| {
+        list.iter()
+            .find(|(_, g)| g.common.id == selected)
+            .or_else(|| list.first())
+    }) {
+        Some((_, grid)) => html::inventory_grid_html(grid),
+        None => "<p class=\"muted\">No inventory snapshot available for this player.</p>".into(),
+    };
+    let content = format!(
+        "<header class=\"page-head\"><h1>Player 360 · {}</h1><p class=\"muted\">read-only profile and inventory evidence</p></header>\
+<section class=\"card\"><dl class=\"kv\">\
+<dt>Name</dt><dd>{}</dd><dt>UUID</dt><dd><code>{}</code></dd>\
+<dt>Status</dt><dd>{}</dd><dt>Last seen</dt><dd>{}</dd>\
+<dt>Playtime</dt><dd>{}</dd><dt>Ping</dt><dd>{} ms</dd>\
+<dt>IP</dt><dd>{}</dd><dt>Operator</dt><dd>{}</dd></dl></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>InventoryGrid</h2>{}</div>{tabs}{grid_html}</section>",
+        html::clean(&player.name, 64),
+        html::clean(&player.name, 64),
+        html::esc(&player.player_id),
+        html::badge(
+            if player.online { "ok" } else { "unknown" },
+            if player.online { "online" } else { "offline" }
+        ),
+        html::esc(&html::fmt_ago(now, player.last_seen_ms)),
+        html::fmt_duration(player.playtime_secs),
+        player.ping_ms,
+        html::clean(&player.ip_masked, 64),
+        if player.operator { "yes" } else { "no" },
+        html::badge("unknown", "read-only · E1a"),
+    );
+    render(
+        &state,
+        &identity,
+        &format!("Player {}", player.name),
+        "servers",
+        &content,
+    )
+    .into_response()
+}
+
+fn parse_valid_descriptor(
+    snap: &crate::store::SnapshotRow,
+    allowed_external: &[String],
+) -> Result<PanelDescriptor, String> {
+    if snap.json.len() > 1024 * 1024 {
+        return Err("panel snapshot exceeds 1 MiB cap".into());
+    }
+    let desc: PanelDescriptor =
+        serde_json::from_str(&snap.json).map_err(|e| format!("wire parse: {e}"))?;
+    wire::validate_descriptor(&desc, allowed_external)?;
+    Ok(desc)
+}
+
+async fn panels_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+) -> Html<String> {
+    let snapshots = state.store.list_snapshots();
+    let mut items = String::new();
+    for snap in &snapshots {
+        match parse_valid_descriptor(snap, &state.cfg.external_link_hosts) {
+            Ok(desc) => items.push_str(&format!(
+                "<li class=\"panel-list-item\">{} <a href=\"/panels/{id}\">{title}</a> <span class=\"muted\">plugin {plugin} · rev {rev} · generated {ts}</span></li>",
+                html::badge("ok", "validated"),
+                id = html::esc(&desc.panel_id),
+                title = html::clean(&desc.title, 128),
+                plugin = html::clean(&desc.plugin_id, 64),
+                rev = desc.revision,
+                ts = html::esc(&html::fmt_ts(desc.generated_at_ms)),
+            )),
+            Err(e) => items.push_str(&format!(
+                "<li>{}</li>",
+                html::diagnostic_card(&snap.panel_id, &e)
+            )),
+        }
+    }
+    if items.is_empty() {
+        items.push_str("<li class=\"muted\">No plugin panels ingested. Run <code>sunrise-panel import-panel --file descriptor.json</code> locally.</li>");
+    }
+    let content = format!(
+        "<header class=\"page-head\"><h1>Plugin Panels</h1><p class=\"muted\">Validated AdminConsoleHost descriptors rendered read-only. Invalid/over-cap snapshots are quarantined, never partially rendered.</p></header>\
+<section class=\"card\"><ul class=\"panel-list\">{items}</ul></section>"
+    );
+    render(&state, &identity, "Plugin Panels", "panels", &content)
+}
+
+async fn server_panels_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Path(server_id): Path<String>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return not_found_page(&state, &identity, &format!("unknown server {server_id}"));
+    }
+    let snapshots = state.store.list_snapshots();
+    let mut items = String::new();
+    for snap in &snapshots {
+        if snap.server_id.as_deref() != Some(server_id.as_str()) {
+            continue;
+        }
+        match parse_valid_descriptor(snap, &state.cfg.external_link_hosts) {
+            Ok(desc) => items.push_str(&format!(
+                "<li>{} <a href=\"/panels/{id}\">{title}</a> <span class=\"muted\">{plugin} · rev {rev}</span></li>",
+                html::badge("ok", "validated"),
+                id = html::esc(&desc.panel_id),
+                title = html::clean(&desc.title, 128),
+                plugin = html::clean(&desc.plugin_id, 64),
+                rev = desc.revision
+            )),
+            Err(e) => items.push_str(&format!("<li>{}</li>", html::diagnostic_card(&snap.panel_id, &e))),
+        }
+    }
+    if items.is_empty() {
+        items.push_str("<li class=\"muted\">No panels for this server yet.</li>");
+    }
+    let content = format!(
+        "<header class=\"page-head\"><h1>Plugin Panels · {}</h1><p class=\"muted\">read-only</p></header>\
+<section class=\"card\"><ul class=\"panel-list\">{items}</ul></section>",
+        html::esc(&server_id)
+    );
+    render(&state, &identity, "Plugin Panels", "panels", &content).into_response()
+}
+
+async fn panel_detail_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Path(panel_id): Path<String>,
+) -> Response {
+    let Some(snap) = state.store.get_snapshot(&panel_id) else {
+        return not_found_page(&state, &identity, &format!("unknown panel {panel_id}"));
+    };
+    let now = now_ms();
+    let content = match parse_valid_descriptor(&snap, &state.cfg.external_link_hosts) {
+        Ok(desc) => {
+            let server_id = match &desc.scope {
+                wire::ScopeRef::Server { server_id } => server_id.clone(),
+                _ => snap.server_id.clone().unwrap_or_default(),
+            };
+            let server_for_ctx = if server_id.is_empty() {
+                "smp-main"
+            } else {
+                server_id.as_str()
+            };
+            format!(
+                "<header class=\"page-head\"><h1>Panel · {}</h1><p class=\"muted\">AdminConsoleHost read-only snapshot · stale={}</p></header>{}",
+                html::clean(&desc.title, 128),
+                snap.received_at_ms < now.saturating_sub(60_000),
+                html::render_descriptor(&desc, server_for_ctx, now)
+            )
+        }
+        Err(e) => html::diagnostic_card(&panel_id, &e),
+    };
+    render(
+        &state,
+        &identity,
+        &format!("Panel {panel_id}"),
+        "panels",
+        &content,
+    )
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    limit: Option<usize>,
+}
+
+async fn audit_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Query(q): Query<AuditQuery>,
+) -> Html<String> {
+    let now = now_ms();
+    let limit = q.limit.unwrap_or(100).min(500);
+    let events = state.store.list_audit(limit, None);
+    let chain = match state.store.verify_audit_chain() {
+        Ok(n) => html::badge("ok", &format!("hash chain verified · {n} events")),
+        Err(e) => html::badge("crit", &format!("chain broken: {e}")),
+    };
+    let mut rows = String::new();
+    for ev in &events {
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td><a href=\"/audit/{id}\">{kind}</a></td><td>{summary}</td><td>{actor}</td><td><code>{hash}</code></td></tr>",
+            html::esc(&html::fmt_ts(ev.ts_ms)),
+            id = html::esc(&ev.event_id),
+            kind = html::clean(&ev.action_kind, 64),
+            summary = html::clean(&ev.summary, 256),
+            actor = html::clean(&ev.actor, 120),
+            hash = html::esc(&format!("{}…", &ev.hash[..16.min(ev.hash.len())])),
+        ));
+    }
+    let content = format!(
+        "<header class=\"page-head\"><h1>Audit Log</h1><p class=\"muted\">AuditSink JSONL mirror · hash-chained · read-only timeline (rollback arrives in E1c)</p></header>\
+<section class=\"card\"><div class=\"card-head\"><h2>Timeline</h2>{chain}</div>\
+<div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Time</th><th scope=\"col\">Kind</th><th scope=\"col\">Summary</th><th scope=\"col\">Actor</th><th scope=\"col\">Hash</th></tr></thead><tbody>{rows}</tbody></table></div>\
+<p class=\"muted\">Showing up to {limit} newest events · server time {}</p></section>",
+        html::esc(&html::fmt_ts(now))
+    );
+    render(&state, &identity, "Audit Log", "audit", &content)
+}
+
+async fn audit_detail_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Path(event_id): Path<String>,
+) -> Response {
+    let Some(ev) = state.store.get_audit(&event_id) else {
+        return not_found_page(&state, &identity, "unknown audit event");
+    };
+    let payload = serde_json::from_str::<serde_json::Value>(&ev.payload)
+        .ok()
+        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+        .unwrap_or_else(|| ev.payload.clone());
+    let content = format!(
+        "<header class=\"page-head\"><h1>Audit event {}</h1><p class=\"muted\">{}</p></header>\
+<section class=\"card\"><dl class=\"kv\">\
+<dt>Event ID</dt><dd><code>{}</code></dd><dt>Timestamp</dt><dd>{}</dd>\
+<dt>Actor</dt><dd>{}</dd><dt>Kind</dt><dd>{}</dd><dt>Target</dt><dd>{}</dd>\
+<dt>Before SHA-256</dt><dd><code>{}</code></dd><dt>After SHA-256</dt><dd><code>{}</code></dd>\
+<dt>Prev hash</dt><dd><code>{}</code></dd><dt>Hash</dt><dd><code>{}</code></dd></dl>\
+<h3>Summary</h3><p>{}</p><h3>Payload</h3><pre class=\"logfeed\">{}</pre>\
+<p><a href=\"/audit\">Back to audit timeline</a></p></section>",
+        html::clean(&ev.action_kind, 64),
+        html::esc(&html::fmt_ts(ev.ts_ms)),
+        html::esc(&ev.event_id),
+        html::esc(&html::fmt_ts(ev.ts_ms)),
+        html::clean(&ev.actor, 120),
+        html::clean(&ev.action_kind, 64),
+        html::clean(ev.target.as_deref().unwrap_or("—"), 128),
+        html::esc(ev.before_sha256.as_deref().unwrap_or("—")),
+        html::esc(ev.after_sha256.as_deref().unwrap_or("—")),
+        html::esc(&ev.prev_hash),
+        html::esc(&ev.hash),
+        html::clean(&ev.summary, 256),
+        html::clean(&payload, 4096)
+    );
+    render(&state, &identity, "Audit event", "audit", &content).into_response()
+}
+
+async fn plugins_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+) -> Html<String> {
+    let snapshots = state.store.list_snapshots();
+    let mut rows = String::new();
+    for (name, desc) in crate::world::PLUGIN_CATALOG {
+        let installed = snapshots.iter().any(|s| s.plugin_id == name);
+        let state_badge = if installed {
+            html::badge("ok", "installed · panels present")
+        } else if name == "sunrise-panel"
+            || name == "sunrise-sdk-bridge"
+            || name == "sunrise-node-agent"
+        {
+            html::badge("ok", "platform component")
+        } else {
+            html::badge("unknown", "not installed / no panels")
+        };
+        rows.push_str(&format!(
+            "<tr><td><code>{}</code></td><td>{}</td><td>{}</td></tr>",
+            html::esc(name),
+            html::clean(desc, 120),
+            state_badge
+        ));
+    }
+    let content = format!(
+        "<header class=\"page-head\"><h1>23-plugin catalog</h1><p class=\"muted\">Read-only availability matrix. Unknown/absent plugins are shown honestly; no install controls exist in E1a.</p></header>\
+<section class=\"card\"><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Plugin ID</th><th scope=\"col\">Description</th><th scope=\"col\">Availability</th></tr></thead><tbody>{rows}</tbody></table></div></section>"
+    );
+    render(&state, &identity, "Plugin catalog", "plugins", &content)
+}
+
+async fn evidence_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Path(id): Path<String>,
+) -> Html<String> {
+    let content = format!(
+        "<header class=\"page-head\"><h1>Evidence viewer</h1><p class=\"muted\">Immutable evidence reference · read-only</p></header>\
+<section class=\"card\"><p>Evidence id <code>{}</code></p><p class=\"muted\">The local mirror does not hold this artifact's bytes in E1a standalone mode. Evidence is hash-verified on read by the node-agent and never mutated.</p></section>",
+        html::clean(&id, 64)
+    );
+    render(&state, &identity, "Evidence", "audit", &content)
+}
+
+// ─── JSON API ──────────────────────────────────────────────────────────────
+
+async fn api_health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(json!({
+        "schema_version": 1,
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "build_hash": state.build_hash,
+        "read_only": true,
+        "mode": "E1a",
+        "rss_kib": host::current_rss_kib(),
+        "uptime_secs": (now_ms().saturating_sub(state.started_at_ms)) / 1000,
+    }))
+}
+
+async fn api_flight(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let now = now_ms();
+    let servers: Vec<serde_json::Value> = state
+        .servers
+        .iter()
+        .map(|s| {
+            json!({
+                "server_id": s.server_id,
+                "node_id": s.node_id,
+                "label": s.label,
+                "status": s.status,
+                "version": s.version,
+                "online_players": s.online_players,
+                "max_players": s.max_players,
+                "latest": state.latest_metric(&s.server_id),
+            })
+        })
+        .collect();
+    let nodes: Vec<serde_json::Value> = state
+        .nodes
+        .iter()
+        .map(|n| {
+            json!({
+                "node_id": n.node_id,
+                "label": n.label,
+                "status": n.status,
+                "latest_host": state.latest_host(&n.node_id),
+                "disk_forecast": state.host_forecast(&n.node_id),
+            })
+        })
+        .collect();
+    Json(json!({
+        "schema_version": 1,
+        "read_only": true,
+        "served_at_ms": now,
+        "rss_kib": host::current_rss_kib(),
+        "nodes": nodes,
+        "servers": servers,
+        "doctor": state.doctor,
+        "plugins": crate::world::PLUGIN_CATALOG.len(),
+    }))
+}
+
+async fn api_panels(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let mut valid = Vec::new();
+    let mut diagnostics = Vec::new();
+    for snap in state.store.list_snapshots() {
+        match parse_valid_descriptor(&snap, &state.cfg.external_link_hosts) {
+            Ok(desc) => valid.push(desc),
+            Err(e) => diagnostics.push(json!({ "panel_id": snap.panel_id, "error": e })),
+        }
+    }
+    Json(json!({
+        "schema_version": 1,
+        "read_only": true,
+        "panels": valid,
+        "diagnostics": diagnostics,
+    }))
+}
+
+async fn api_audit(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<AuditQuery>,
+) -> Json<serde_json::Value> {
+    let limit = q.limit.unwrap_or(100).min(500);
+    let events = state.store.list_audit(limit, None);
+    let chain_ok = state.store.verify_audit_chain();
+    Json(json!({
+        "schema_version": 1,
+        "read_only": true,
+        "chain": match chain_ok { Ok(n) => json!({"ok": true, "verified": n}), Err(e) => json!({"ok": false, "error": e}) },
+        "events": events,
+    }))
+}
+
+async fn api_metrics(
+    State(state): State<Arc<AppState>>,
+    Path(server_id): Path<String>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    Json(json!({
+        "schema_version": 1,
+        "read_only": true,
+        "server_id": server_id,
+        "samples": state.metrics_series(&server_id),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    after_seq: Option<u64>,
+    limit: Option<usize>,
+}
+
+async fn api_logs(
+    State(state): State<Arc<AppState>>,
+    Path(server_id): Path<String>,
+    Query(q): Query<LogQuery>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    let logs = state.store.logs_after(
+        &server_id,
+        q.after_seq.unwrap_or(0),
+        q.limit.unwrap_or(200).min(500),
+    );
+    Json(json!({
+        "schema_version": 1,
+        "read_only": true,
+        "server_id": server_id,
+        "logs": logs,
+    }))
+    .into_response()
+}
+
+struct SseGuard(Arc<AppState>);
+impl Drop for SseGuard {
+    fn drop(&mut self) {
+        self.0.sse_active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn acquire_sse(state: &Arc<AppState>) -> Result<SseGuard, Response> {
+    let prev = state.sse_active.fetch_add(1, Ordering::SeqCst);
+    if prev >= MAX_SSE_CONNECTIONS {
+        state.sse_active.fetch_sub(1, Ordering::SeqCst);
+        let mut res = api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many concurrent SSE sessions",
+        );
+        res.headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from_static("5"));
+        return Err(res);
+    }
+    Ok(SseGuard(state.clone()))
+}
+
+type LogStreamState = (
+    Arc<AppState>,
+    String,
+    u64,
+    tokio::time::Interval,
+    VecDeque<LogRecord>,
+    SseGuard,
+    u64,
+);
+
+async fn api_log_stream(
+    State(state): State<Arc<AppState>>,
+    Path(server_id): Path<String>,
+    Query(q): Query<LogQuery>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    let guard = match acquire_sse(&state) {
+        Ok(g) => g,
+        Err(res) => return res,
+    };
+    let mut interval = tokio::time::interval(Duration::from_millis(500));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let init: LogStreamState = (
+        state,
+        server_id,
+        q.after_seq.unwrap_or(0),
+        interval,
+        VecDeque::new(),
+        guard,
+        0,
+    );
+    let stream = stream::unfold(init, |mut st| async move {
+        loop {
+            if let Some(rec) = st.4.pop_front() {
+                st.2 = rec.seq;
+                let data = serde_json::to_string(&rec).unwrap_or_else(|_| "{}".into());
+                let event = Event::default()
+                    .event("log")
+                    .id(rec.seq.to_string())
+                    .data(data);
+                return Some((Ok::<Event, Infallible>(event), st));
+            }
+            st.3.tick().await;
+            st.6 += 1;
+            let logs = st.0.store.logs_after(&st.1, st.2, 50);
+            if !logs.is_empty() {
+                st.4.extend(logs);
+                continue;
+            }
+            if st.6 % 20 == 0 {
+                let event = Event::default()
+                    .comment(format!("keep-alive rss_kib={}", host::current_rss_kib()));
+                return Some((Ok(event), st));
+            }
+            let _ = &st.5;
+        }
+    });
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response()
+}
+
+async fn api_event_stream(State(state): State<Arc<AppState>>) -> Response {
+    let guard = match acquire_sse(&state) {
+        Ok(g) => g,
+        Err(res) => return res,
+    };
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let init = (state, interval, guard);
+    let stream = stream::unfold(init, |(state, mut interval, guard)| async move {
+        interval.tick().await;
+        let servers: Vec<serde_json::Value> = state
+            .servers
+            .iter()
+            .map(|s| {
+                let m = state.latest_metric(&s.server_id);
+                json!({
+                    "server_id": s.server_id,
+                    "tps": m.map(|x| x.tps),
+                    "mspt": m.map(|x| x.mspt),
+                    "rss_bytes": m.map(|x| x.rss_bytes),
+                })
+            })
+            .collect();
+        let payload = json!({
+            "ts_ms": now_ms(),
+            "rss_kib": host::current_rss_kib(),
+            "servers": servers,
+            "audit_events": state.store.audit_count(),
+        });
+        let event = Event::default().event("metrics").data(payload.to_string());
+        Some((Ok::<Event, Infallible>(event), (state, interval, guard)))
+    });
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response()
+}

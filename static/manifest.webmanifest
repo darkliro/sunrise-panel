@@ -1,0 +1,18 @@
+{
+  "name": "sunrise-panel (Read-only Control Plane)",
+  "short_name": "sunrise-panel",
+  "description": "Read-only observability control plane for self-hosted Sunrise Minecraft networks",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0b1016",
+  "theme_color": "#0b1016",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

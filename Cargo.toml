@@ -1,0 +1,37 @@
+[package]
+name = "sunrise-panel"
+version = "0.1.0-alpha.1"
+edition = "2024"
+license = "PolyForm-Shield-1.0.0"
+description = "Read-only control-plane observability panel for self-hosted Sunrise Minecraft networks"
+publish = false
+
+[[bin]]
+name = "sunrise-panel"
+path = "src/main.rs"
+
+[lib]
+name = "sunrise_panel"
+path = "src/lib.rs"
+
+[dependencies]
+axum = "0.8"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hex = "0.4"
+nix = { version = "0.32", features = ["fs"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync", "fs", "io-util"] }
+toml = "0.8"
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.cargo]
+unused_dependencies = "allow"

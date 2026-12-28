@@ -1,0 +1,572 @@
+//! Shared read-only application state, bounded in-memory rings and fixtures.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+use crate::doctor::{self, Incident, TimelineHint};
+use crate::host::{DiskForecast, HostCollector, HostSample, forecast_disk};
+use crate::store::{Store, now_ms};
+use crate::wire::InventoryGrid;
+use crate::world::{self, PlayerInfo, WorldCensus};
+
+pub const MAX_METRIC_SAMPLES: usize = 720;
+pub const MAX_HOST_SAMPLES: usize = 4320;
+pub const MAX_SSE_CONNECTIONS: usize = 8;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeInfo {
+    pub node_id: String,
+    pub label: String,
+    pub status: String,
+    pub note: String,
+    pub tailnet_ip: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerInfo {
+    pub server_id: String,
+    pub node_id: String,
+    pub label: String,
+    pub status: String,
+    pub version: String,
+    pub online_players: u32,
+    pub max_players: u32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MetricSample {
+    pub t_ms: u64,
+    pub tps: f64,
+    pub mspt: f64,
+    pub rss_bytes: u64,
+}
+
+pub struct Runtime {
+    pub metrics: Mutex<HashMap<String, VecDeque<MetricSample>>>,
+    pub host: Mutex<HashMap<String, Vec<HostSample>>>,
+}
+
+pub struct AppState {
+    pub cfg: Config,
+    pub store: Arc<Store>,
+    pub runtime: Runtime,
+    pub nodes: Vec<NodeInfo>,
+    pub servers: Vec<ServerInfo>,
+    pub players: HashMap<String, Vec<PlayerInfo>>,
+    pub censuses: HashMap<String, WorldCensus>,
+    pub inventories: HashMap<(String, String), Vec<(String, InventoryGrid)>>,
+    pub doctor: Vec<Incident>,
+    pub started_at_ms: u64,
+    pub build_hash: String,
+    pub collector: HostCollector,
+    pub sse_active: AtomicUsize,
+    pub tick_seq: AtomicU64,
+}
+
+impl AppState {
+    pub fn new(cfg: Config, build_hash: &str) -> Result<Arc<Self>, String> {
+        let db_path = Path::new(&cfg.data_dir).join("panel.sqlite");
+        let store = Arc::new(Store::open(&db_path)?);
+        let now = now_ms();
+        let fixtures = cfg.fixtures;
+
+        if fixtures && store.mark_seeded("fixtures_v1") {
+            seed_fixtures(&store, now)?;
+        }
+
+        let nodes = if fixtures {
+            vec![
+                NodeInfo {
+                    node_id: "pc-fixe".into(),
+                    label: "pc-fixe (this host)".into(),
+                    status: "online".into(),
+                    note: "tailnet 100.64.0.10 · local fixture host".into(),
+                    tailnet_ip: "100.64.0.10".into(),
+                },
+                NodeInfo {
+                    node_id: "node-eu-1".into(),
+                    label: "node-eu-1".into(),
+                    status: "degraded".into(),
+                    note: "tailnet 100.64.0.21 · disk I/O saturation".into(),
+                    tailnet_ip: "100.64.0.21".into(),
+                },
+                NodeInfo {
+                    node_id: "node-awaiting".into(),
+                    label: "node-awaiting".into(),
+                    status: "awaiting_enrollment".into(),
+                    note: "no agent stream yet".into(),
+                    tailnet_ip: "100.64.0.33".into(),
+                },
+            ]
+        } else {
+            vec![NodeInfo {
+                node_id: "local".into(),
+                label: "local host".into(),
+                status: "online".into(),
+                note: "procfs/statvfs collector".into(),
+                tailnet_ip: "-".into(),
+            }]
+        };
+        let servers = if fixtures {
+            vec![
+                ServerInfo {
+                    server_id: "smp-main".into(),
+                    node_id: "pc-fixe".into(),
+                    label: "SMP Main".into(),
+                    status: "running".into(),
+                    version: "Paper 1.21.4".into(),
+                    online_players: 2,
+                    max_players: 60,
+                },
+                ServerInfo {
+                    server_id: "events".into(),
+                    node_id: "node-eu-1".into(),
+                    label: "Events".into(),
+                    status: "degraded".into(),
+                    version: "Paper 1.21.4".into(),
+                    online_players: 0,
+                    max_players: 120,
+                },
+                ServerInfo {
+                    server_id: "creative".into(),
+                    node_id: "node-awaiting".into(),
+                    label: "Creative".into(),
+                    status: "awaiting enrollment".into(),
+                    version: "Paper 1.21.4".into(),
+                    online_players: 0,
+                    max_players: 40,
+                },
+            ]
+        } else {
+            Vec::new()
+        };
+
+        let collector = HostCollector::default();
+        let runtime = Runtime {
+            metrics: Mutex::new(HashMap::new()),
+            host: Mutex::new(HashMap::new()),
+        };
+        let mut state = Arc::new(Self {
+            cfg,
+            store,
+            runtime,
+            nodes,
+            servers,
+            players: HashMap::new(),
+            censuses: HashMap::new(),
+            inventories: HashMap::new(),
+            doctor: Vec::new(),
+            started_at_ms: now,
+            build_hash: build_hash.to_string(),
+            collector,
+            sse_active: AtomicUsize::new(0),
+            tick_seq: AtomicU64::new(0),
+        });
+
+        // Seed runtime rings.
+        {
+            let mut host_map = state.runtime.host.lock().unwrap();
+            if fixtures {
+                let mut pc = Vec::with_capacity(MAX_HOST_SAMPLES);
+                let total = 2u64 * 1024 * 1024 * 1024 * 1024;
+                let base = state.collector.collect("pc-fixe", now);
+                for i in 0..121u64 {
+                    let age = (120 - i) * 60_000;
+                    let t = now.saturating_sub(age);
+                    let used = total * 620 / 1000 + (120 - i) * 3_600_000;
+                    let mut s = base.clone();
+                    s.node_id = "pc-fixe".into();
+                    s.t_ms = t;
+                    s.disk_used_bytes = used;
+                    s.disk_total_bytes = total;
+                    s.disk_used_inodes = 1_420_000 + i * 20;
+                    s.disk_total_inodes = 10_000_000;
+                    pc.push(s);
+                }
+                host_map.insert("pc-fixe".into(), pc);
+                let total_eu = 1u64 << 40;
+                let mut eu = Vec::with_capacity(121);
+                for i in 0..121u64 {
+                    let age = (120 - i) * 60_000;
+                    eu.push(HostSample {
+                        node_id: "node-eu-1".into(),
+                        t_ms: now.saturating_sub(age),
+                        cpu_pct: 74.0 + (i % 7) as f64,
+                        steal_pct: 6.5 + (i % 3) as f64 * 0.4,
+                        ram_used_bytes: 13_600_000_000,
+                        ram_total_bytes: 16_000_000_000,
+                        swap_used_bytes: 512_000_000,
+                        swap_total_bytes: 2_000_000_000,
+                        disk_used_bytes: total_eu * 845 / 1000,
+                        disk_total_bytes: total_eu,
+                        disk_used_inodes: 8_400_000,
+                        disk_total_inodes: 20_000_000,
+                        nvme_util_pct: 97.0,
+                        load_1: 9.2,
+                    });
+                }
+                host_map.insert("node-eu-1".into(), eu);
+            } else {
+                let sample = state.collector.collect("local", now);
+                host_map.insert("local".into(), vec![sample]);
+            }
+        }
+        {
+            let mut metrics = state.runtime.metrics.lock().unwrap();
+            if fixtures {
+                for s in &state.servers {
+                    if s.node_id == "node-awaiting" {
+                        continue;
+                    }
+                    let base_tps = if s.server_id == "smp-main" {
+                        19.4
+                    } else {
+                        18.2
+                    };
+                    let base_mspt = if s.server_id == "smp-main" {
+                        24.7
+                    } else {
+                        38.4
+                    };
+                    let mut dq = VecDeque::new();
+                    for i in 0..60u64 {
+                        let phase = i as f64;
+                        let dip = if s.server_id == "smp-main" && (36..44).contains(&i) {
+                            1.6
+                        } else {
+                            0.0
+                        };
+                        dq.push_back(MetricSample {
+                            t_ms: now.saturating_sub((59 - i) * 5000),
+                            tps: base_tps - (phase * 0.57).sin().abs() * 0.35 - dip,
+                            mspt: base_mspt + (phase * 0.43).cos().abs() * 3.0 + dip * 8.0,
+                            rss_bytes: (512 + (i % 9) * 3) * 1024 * 1024,
+                        });
+                    }
+                    metrics.insert(s.server_id.clone(), dq);
+                }
+            }
+        }
+        {
+            let mut players = HashMap::new();
+            let mut censuses = HashMap::new();
+            let mut inventories = HashMap::new();
+            if fixtures {
+                for s in &state.servers {
+                    if s.server_id == "creative" {
+                        continue;
+                    }
+                    let list = world::fixture_players(&s.server_id, now);
+                    for p in &list {
+                        inventories.insert(
+                            (s.server_id.clone(), p.player_id.clone()),
+                            world::fixture_inventories(&s.server_id, &p.player_id, now),
+                        );
+                    }
+                    players.insert(s.server_id.clone(), list);
+                    censuses.insert(
+                        s.server_id.clone(),
+                        world::fixture_census(&s.server_id, now),
+                    );
+                }
+            }
+            {
+                let this = Arc::get_mut(&mut state).expect("unique state during construction");
+                this.players = players;
+                this.censuses = censuses;
+                this.inventories = inventories;
+            }
+            let hints: Vec<TimelineHint> = state
+                .store
+                .list_audit(100, None)
+                .into_iter()
+                .map(|a| TimelineHint {
+                    ts_ms: a.ts_ms,
+                    label: a.summary,
+                    kind: a.action_kind,
+                })
+                .collect();
+            let mut incidents = if fixtures {
+                doctor::fixture_incidents(now)
+            } else {
+                Vec::new()
+            };
+            if let Some(dir) = &state.cfg.crash_dir {
+                incidents.extend(doctor::scan_crash_dir(Path::new(dir), &hints));
+            }
+            if let Some(this) = Arc::get_mut(&mut state) {
+                this.doctor = incidents;
+            }
+        }
+        Ok(state)
+    }
+
+    pub fn server(&self, id: &str) -> Option<&ServerInfo> {
+        self.servers.iter().find(|s| s.server_id == id)
+    }
+
+    pub fn node(&self, id: &str) -> Option<&NodeInfo> {
+        self.nodes.iter().find(|n| n.node_id == id)
+    }
+
+    pub fn latest_host(&self, node_id: &str) -> Option<HostSample> {
+        self.runtime.host.lock().ok()?.get(node_id)?.last().cloned()
+    }
+
+    pub fn host_samples(&self, node_id: &str) -> Vec<HostSample> {
+        self.runtime
+            .host
+            .lock()
+            .ok()
+            .and_then(|m| m.get(node_id).cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn host_forecast(&self, node_id: &str) -> DiskForecast {
+        let samples: Vec<(u64, u64, u64)> = self
+            .host_samples(node_id)
+            .iter()
+            .map(|s| (s.t_ms, s.disk_used_bytes, s.disk_total_bytes))
+            .collect();
+        forecast_disk(&samples, now_ms())
+    }
+
+    pub fn metrics_series(&self, server_id: &str) -> Vec<MetricSample> {
+        self.runtime
+            .metrics
+            .lock()
+            .ok()
+            .and_then(|m| m.get(server_id).map(|d| d.iter().copied().collect()))
+            .unwrap_or_default()
+    }
+
+    pub fn latest_metric(&self, server_id: &str) -> Option<MetricSample> {
+        self.runtime
+            .metrics
+            .lock()
+            .ok()?
+            .get(server_id)?
+            .back()
+            .copied()
+    }
+
+    /// One bounded background tick: refresh host metrics, fixture metrics/logs.
+    pub fn background_tick(&self) {
+        let now = now_ms();
+        let seq = self.tick_seq.fetch_add(1, Ordering::Relaxed);
+        let host_targets: Vec<(String, bool)> = self
+            .nodes
+            .iter()
+            .map(|n| (n.node_id.clone(), n.status == "online"))
+            .collect();
+        if let Ok(mut map) = self.runtime.host.lock() {
+            for (node_id, online) in &host_targets {
+                if !online {
+                    continue;
+                }
+                let sample = if node_id == "node-eu-1" {
+                    let mut s = map
+                        .get(node_id)
+                        .and_then(|v| v.last())
+                        .cloned()
+                        .unwrap_or_default();
+                    s.node_id = node_id.clone();
+                    s.t_ms = now;
+                    if let Some(last) = map.get(node_id).and_then(|v| v.last()) {
+                        s.cpu_pct = (last.cpu_pct + 1.7).min(98.0);
+                        s.nvme_util_pct = (last.nvme_util_pct + 0.5).min(100.0);
+                        s.disk_used_bytes = last.disk_used_bytes + 3_600_000;
+                    }
+                    s
+                } else {
+                    self.collector.collect(node_id, now)
+                };
+                let entry = map.entry(node_id.clone()).or_default();
+                if let Some(last) = entry.last_mut()
+                    && last.disk_total_bytes == 0
+                {
+                    last.disk_total_bytes = sample.disk_total_bytes;
+                }
+                entry.push(sample);
+                if entry.len() > MAX_HOST_SAMPLES {
+                    let excess = entry.len() - MAX_HOST_SAMPLES;
+                    entry.drain(0..excess);
+                }
+            }
+        }
+        if self.cfg.fixtures {
+            if let Ok(mut map) = self.runtime.metrics.lock() {
+                for s in &self.servers {
+                    if s.node_id == "node-awaiting" {
+                        continue;
+                    }
+                    let dq = map.entry(s.server_id.clone()).or_default();
+                    let last = dq.back().copied().unwrap_or(MetricSample {
+                        t_ms: now,
+                        tps: 19.4,
+                        mspt: 24.7,
+                        rss_bytes: 512 * 1024 * 1024,
+                    });
+                    let wave = ((seq + s.server_id.len() as u64) % 21) as f64 / 10.0;
+                    let tps = (last.tps + (wave - 1.0) * 0.08).clamp(16.2, 20.0);
+                    let mspt = (last.mspt + (1.0 - wave) * 0.5).clamp(18.0, 55.0);
+                    dq.push_back(MetricSample {
+                        t_ms: now,
+                        tps,
+                        mspt,
+                        rss_bytes: ((last.rss_bytes as i64 + ((seq % 3) as i64 - 1) * 512 * 1024)
+                            .max(0)) as u64,
+                    });
+                    if dq.len() > MAX_METRIC_SAMPLES {
+                        let excess = dq.len() - MAX_METRIC_SAMPLES;
+                        dq.drain(0..excess);
+                    }
+                }
+            }
+            let msg = match seq % 6 {
+                0 => format!("[Server thread/INFO]: Elyra joined the game (tick {seq})"),
+                1 => format!("[Async Chat Thread]: <Elyra> lag spike near spawn? ({seq})"),
+                2 => format!("[Server thread/INFO]: Saved chunk 3,-2 with 1412 entities ({seq})"),
+                3 => format!("[Server thread/WARN]: Can't keep up! Running 214ms behind ({seq})"),
+                4 => format!("[Server thread/INFO]: Spark sampler captured tick window ({seq})"),
+                _ => format!("[Server thread/INFO]: Keep-alive heartbeat ok ({seq})"),
+            };
+            let level = if msg.contains("WARN") { "warn" } else { "info" };
+            self.store.append_log("smp-main", level, "console", &msg);
+        }
+    }
+
+    pub fn nodes_for_server(&self, server_id: &str) -> Vec<&NodeInfo> {
+        self.servers
+            .iter()
+            .find(|s| s.server_id == server_id)
+            .and_then(|s| self.node(&s.node_id))
+            .into_iter()
+            .collect()
+    }
+}
+
+fn seed_fixtures(store: &Store, now: u64) -> Result<(), String> {
+    let now_s = now;
+    // Panels
+    for panel in world::fixture_panels("smp-main", now_s) {
+        let json = serde_json::to_string(&panel).map_err(|e| e.to_string())?;
+        store.upsert_snapshot(
+            &panel.panel_id,
+            &panel.plugin_id,
+            Some("pc-fixe"),
+            Some("smp-main"),
+            &json,
+        )?;
+    }
+    // Logs
+    let seed_lines = [
+        (
+            "info",
+            "[Server thread/INFO]: Starting minecraft server version 1.21.4",
+        ),
+        ("info", "[Server thread/INFO]: Loading properties"),
+        ("info", "[Server thread/INFO]: Preparing level \"world\""),
+        (
+            "info",
+            "[Server thread/INFO]: Done (4.281s)! For help, type \"help\"",
+        ),
+        ("info", "[Server thread/INFO]: Elyra joined the game"),
+        ("info", "[Server thread/INFO]: Kestrel left the game"),
+        (
+            "warn",
+            "[Server thread/WARN]: Can't keep up! Is the server overloaded? Running 214ms behind",
+        ),
+        (
+            "info",
+            "[Backup thread/INFO]: Backup snapshot backup-2026-12-28-1431 started",
+        ),
+        (
+            "warn",
+            "[Server thread/WARN]: Watchdog observed main thread stall 198ms",
+        ),
+        (
+            "info",
+            "[Server thread/INFO]: Backup snapshot completed (2.1 GiB, sha256 verified)",
+        ),
+    ];
+    for (level, msg) in seed_lines {
+        store.append_log("smp-main", level, "console", msg);
+    }
+    store.append_log(
+        "events",
+        "info",
+        "console",
+        "[Server thread/INFO]: Events server ready",
+    );
+    // Audit hash chain, oldest first.
+    type FixtureEvent<'a> = (u64, &'a str, &'a str, &'a str, Option<&'a str>, &'a str);
+    let events: Vec<FixtureEvent<'_>> = vec![
+        (
+            4 * 3600 * 1000,
+            "system:node-agent",
+            "backup.create",
+            "Backup snapshot completed (2.1 GiB)",
+            Some("server:smp-main"),
+            r#"{"backup_id":"b-20261228-1041","sha256":"8c2f0b7a5b8ce4b1c0e4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2"}"#,
+        ),
+        (
+            3 * 3600 * 1000,
+            "system:deploy",
+            "deploy.plugin",
+            "sunrise-spark v0.2.0 deployed to smp-main",
+            Some("server:smp-main"),
+            r#"{"plugin_id":"sunrise-spark","version":"0.2.0"}"#,
+        ),
+        (
+            2 * 3600 * 1000,
+            "system:config",
+            "config.change",
+            "server.properties view-distance 12 -> 16",
+            Some("server:smp-main"),
+            r#"{"path":"server.properties","before":"view-distance=12","after":"view-distance=16"}"#,
+        ),
+        (
+            45 * 60 * 1000,
+            "system:node-agent",
+            "backup.create",
+            "Backup snapshot started (incremental)",
+            Some("server:smp-main"),
+            r#"{"backup_id":"b-20261228-1345"}"#,
+        ),
+        (
+            35 * 60 * 1000,
+            "system:plugin",
+            "plugin.fault",
+            "Plugin sunrise-chunky quarantined: descriptor over widget cap",
+            Some("server:events"),
+            r#"{"plugin_id":"sunrise-chunky","code":"cap_exceeded"}"#,
+        ),
+        (
+            2 * 60 * 1000,
+            "system:watchdog",
+            "crash.watchdog",
+            "Watchdog stall 214ms correlated with disk I/O saturation",
+            Some("server:smp-main"),
+            r#"{"stall_ms":214,"artifact":"hs_err_pid1841.log"}"#,
+        ),
+    ];
+    for (ago, actor, kind, summary, target, payload) in events {
+        store.append_audit_at(
+            now.saturating_sub(ago),
+            actor,
+            kind,
+            summary,
+            target,
+            None,
+            None,
+            payload,
+        );
+    }
+    Ok(())
+}
