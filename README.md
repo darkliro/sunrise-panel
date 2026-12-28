@@ -1,6 +1,6 @@
 # sunrise-panel
 
-> **Status:** `v0.1.0-alpha.1` — **E1a: Strictly Read-Only Observability Spine** (zero mutating HTTP routes).
+> **Status:** `v0.1.1` — **E1a–E1f** observability/control-plane spine with **Track F** `.smod`, Datapacks & Resource Packs managers, fail-closed RBAC, `12.5 MiB` idle RSS, security-audited.
 
 `sunrise-panel` is the zero-tax control plane for a self-hosted Sunrise Minecraft network: one pure-Rust
 single binary serving server-rendered HTML (SSR), an installable mobile PWA shell, JSON APIs and SSE streams,
