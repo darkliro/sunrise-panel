@@ -458,6 +458,46 @@ impl Store {
         Ok((token, prefix))
     }
 
+    pub fn issue_bootstrap_token(
+        &self,
+        name: &str,
+        role: &str,
+        scope_kind: &str,
+        scope_id: &str,
+        ttl_secs: u64,
+    ) -> Result<(String, String), String> {
+        const MAX_BOOTSTRAP_TOKEN_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+        let name = name.trim();
+        if name.is_empty() || name.len() > 64 || name.chars().any(|c| c.is_control()) {
+            return Err("token name must be 1..=64 printable chars".into());
+        }
+        let random = random_bytes(36)?;
+        let prefix = hex::encode(&random[..4]);
+        let secret = hex::encode(&random[4..36]);
+        let token = format!("sr_live_{prefix}_{secret}");
+        let hash = sha256_hex(token.as_bytes());
+        let now = now_ms();
+        let bounded_ttl = ttl_secs.clamp(1, MAX_BOOTSTRAP_TOKEN_TTL_SECS);
+        let expires = now.saturating_add(bounded_ttl.saturating_mul(1000));
+        self.lock()
+            .execute(
+                "INSERT INTO scoped_tokens(prefix, hash, name, role, scope_kind, scope_id, created_at_ms, expires_at_ms, revoked)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+                params![
+                    prefix,
+                    hash,
+                    name,
+                    role,
+                    scope_kind,
+                    scope_id,
+                    now as i64,
+                    expires as i64
+                ],
+            )
+            .map_err(|e| format!("store bootstrap token: {e}"))?;
+        Ok((token, prefix))
+    }
+
     pub fn verify_scoped_token(&self, token: &str) -> Option<ScopedTokenInfo> {
         let mut parts = token.split('_');
         if parts.next()? != "sr" || parts.next()? != "live" {

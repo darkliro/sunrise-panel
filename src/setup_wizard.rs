@@ -3073,7 +3073,7 @@ fn provision(
         let db_path = target.join("data").join("panel.sqlite");
         let issued = (|| -> Result<String, String> {
             let store = Store::open(&db_path)?;
-            let (token, _prefix) = store.issue_scoped_token(
+            let (token, _prefix) = store.issue_bootstrap_token(
                 "sunrise-setup-admin",
                 Role::Admin.as_str(),
                 "network",

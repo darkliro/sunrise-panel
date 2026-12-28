@@ -1045,7 +1045,7 @@ async fn g1_offline_smod_verified_and_atomic_provision_with_scoped_admin_token()
     assert_eq!(info.role, "admin");
     assert_eq!(info.scope_kind, "network");
     assert_eq!(info.scope_id, "");
-    assert!(info.expires_at_ms > info.created_at_ms);
+    assert_eq!(info.expires_at_ms - info.created_at_ms, 24 * 60 * 60 * 1000);
     let mut auth_headers = HeaderMap::new();
     auth_headers.insert(
         AUTHORIZATION,
