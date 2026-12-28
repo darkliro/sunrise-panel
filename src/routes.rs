@@ -42,6 +42,8 @@ pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; 
 pub const ROUTE_TABLE: &[(&str, &str)] = &[
     ("GET", "/healthz"),
     ("GET", "/"),
+    ("GET", "/servers"),
+    ("GET", "/nodes"),
     ("GET", "/nodes/{node_id}"),
     ("GET", "/servers/{server_id}"),
     ("GET", "/servers/{server_id}/console"),
@@ -49,6 +51,9 @@ pub const ROUTE_TABLE: &[(&str, &str)] = &[
     ("GET", "/servers/{server_id}/chunks/{cx}/{cz}"),
     ("GET", "/servers/{server_id}/players/{player_id}"),
     ("GET", "/servers/{server_id}/config"),
+    ("GET", "/servers/{server_id}/permissions"),
+    ("GET", "/servers/{server_id}/files"),
+    ("GET", "/servers/{server_id}/backups"),
     ("GET", "/permissions"),
     ("GET", "/files"),
     ("GET", "/servers/{server_id}/mods"),
@@ -93,6 +98,8 @@ pub fn app(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/", get(flight_board))
+        .route("/servers", get(servers_index))
+        .route("/nodes", get(nodes_index))
         .route("/nodes/{node_id}", get(node_detail))
         .route("/servers/{server_id}", get(server_detail))
         .route("/servers/{server_id}/console", get(console_page))
@@ -103,6 +110,12 @@ pub fn app(state: Arc<AppState>) -> Router {
         )
         .route("/servers/{server_id}/players/{player_id}", get(player_page))
         .route("/servers/{server_id}/config", get(config_page))
+        .route(
+            "/servers/{server_id}/permissions",
+            get(server_permissions_page),
+        )
+        .route("/servers/{server_id}/files", get(server_files_page))
+        .route("/servers/{server_id}/backups", get(backups_page))
         .route("/servers/{server_id}/mods", get(mods_page))
         .route("/servers/{server_id}/datapacks", get(datapacks_page))
         .route(
@@ -442,7 +455,7 @@ fn unauthorized(path: &str, reason: &str) -> Response {
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Sign in required · sunrise-panel</title>\
 <link rel=\"stylesheet\" href=\"/static/app.css\"></head><body><main class=\"content stand-alone\">\
 <h1>401 · Read-only identity required</h1>\
-<p>sunrise-panel E1a accepts a read-only bearer token issued by the local CLI, or a Tailscale identity resolved through the local tailscaled LocalAPI WhoIs endpoint. Client-supplied identity headers are never trusted.</p>\
+<p>sunrise-panel accepts a scoped bearer token or session issued by the local CLI, or a Tailscale identity resolved through the local tailscaled LocalAPI WhoIs endpoint. Client-supplied identity headers are never trusted.</p>\
 <p class=\"muted\">reason: {}</p></main></body></html>",
         html::clean(reason, 128)
     );
@@ -457,15 +470,204 @@ fn unauthorized(path: &str, reason: &str) -> Response {
         .into_response()
 }
 
-fn render(
+fn role_scope_labels(principal: &Principal) -> (String, String) {
+    let Some(grant) = principal.grants.iter().max_by_key(|g| g.role.rank()) else {
+        return ("viewer".into(), "none".into());
+    };
+    let role = match grant.role {
+        crate::rbac::Role::Viewer => "Viewer",
+        crate::rbac::Role::Helper => "Helper",
+        crate::rbac::Role::Moderator => "Moderator",
+        crate::rbac::Role::Admin => "Admin",
+        crate::rbac::Role::Owner => "Owner",
+    };
+    let scope = match &grant.scope {
+        crate::rbac::Scope::Network => "network".to_string(),
+        crate::rbac::Scope::Node { node_id } => format!("node:{node_id}"),
+        crate::rbac::Scope::Server { server_id } => format!("server:{server_id}"),
+        crate::rbac::Scope::Proxy { proxy_id } => format!("proxy:{proxy_id}"),
+    };
+    (role.to_string(), scope)
+}
+
+fn build_chrome(
+    state: &AppState,
+    principal: &Principal,
+    current_server: Option<&str>,
+    active_tab: &'static str,
+) -> html::PageChrome {
+    let (role_label, scope_label) = role_scope_labels(principal);
+    let mut groups: Vec<html::NavGroup> = Vec::new();
+    let item = |key: &'static str, href: &str, label: &str| html::NavItem {
+        key,
+        href: href.to_string(),
+        label: label.to_string(),
+    };
+
+    let mut overview = Vec::new();
+    if has_any_permission(state, principal, Permission::PanelRead) {
+        overview.push(item("flight", "/", "Flight Board"));
+    }
+    groups.push(html::NavGroup {
+        label: "Overview",
+        items: overview,
+    });
+
+    let mut servers = Vec::new();
+    if has_any_permission(state, principal, Permission::PanelRead) {
+        servers.push(item("servers", "/servers", "All Servers"));
+    }
+    if can_at_network(principal, Permission::PanelRead) {
+        servers.push(item("panels", "/panels", "Plugin Panels"));
+    }
+    if can_at_network(principal, Permission::PanelModsRead) {
+        servers.push(item("plugins", "/plugins", "Plugin Catalog"));
+    }
+    groups.push(html::NavGroup {
+        label: "Servers",
+        items: servers,
+    });
+
+    let mut nodes = Vec::new();
+    if can_at_network(principal, Permission::PanelHostRead)
+        || state
+            .nodes
+            .iter()
+            .any(|n| can_read_node(principal, &n.node_id))
+    {
+        nodes.push(item("nodes", "/nodes", "All Nodes"));
+    }
+    groups.push(html::NavGroup {
+        label: "Nodes",
+        items: nodes,
+    });
+
+    let mut moderation = Vec::new();
+    if has_any_permission(state, principal, Permission::PanelReportsRead) {
+        moderation.push(item("reports", "/reports", "Reports"));
+    }
+    if has_any_permission(state, principal, Permission::PanelAnticheatRead) {
+        moderation.push(item("anticheat", "/anticheat", "Anti-Cheat"));
+    }
+    if can_at_network(principal, Permission::PanelEconomyRead) {
+        moderation.push(item("economy", "/economy", "Economy"));
+    }
+    if can_at_network(principal, Permission::PanelReportsRead) {
+        moderation.push(item("staff", "/staff", "Staff"));
+    }
+    if can_at_network(principal, Permission::PanelAppealsHandle) {
+        moderation.push(item("appeals", "/appeals", "Appeals"));
+    }
+    if can_at_network(principal, Permission::PanelLiveopsManage) {
+        moderation.push(item("liveops", "/liveops", "Live-Ops"));
+    }
+    groups.push(html::NavGroup {
+        label: "Moderation",
+        items: moderation,
+    });
+
+    let mut operations = Vec::new();
+    let proxies = state.proxy_views();
+    if can_at_network(principal, Permission::PanelProxyRead)
+        || proxies
+            .iter()
+            .any(|p| can_read_proxy(principal, &p.state.proxy_id))
+    {
+        operations.push(item("proxy", "/proxy", "Proxy"));
+    }
+    if can_at_network(principal, Permission::PanelRead) {
+        operations.push(item("restarts", "/restarts", "Restarts"));
+    }
+    if can_at_network(principal, Permission::PanelAuditRead) {
+        operations.push(item("audit", "/audit", "Audit"));
+    }
+    groups.push(html::NavGroup {
+        label: "Operations",
+        items: operations,
+    });
+
+    let servers_list: Vec<(String, String)> = state
+        .servers
+        .iter()
+        .filter(|s| can_read_server(principal, s))
+        .map(|s| {
+            (
+                s.server_id.clone(),
+                format!("{} · {}", s.label, s.server_id),
+            )
+        })
+        .collect();
+    let mut subnav = Vec::new();
+    if let Some(server_id) = current_server {
+        if state
+            .server(server_id)
+            .is_some_and(|s| can_read_server(principal, s))
+        {
+            subnav.push(html::NavItem {
+                key: "overview",
+                href: format!("/servers/{server_id}"),
+                label: "Overview".into(),
+            });
+        }
+        let mut push = |key: &'static str, suffix: &str, label: &str, perm: Permission| {
+            if can_at_server(state, principal, perm, server_id) {
+                subnav.push(html::NavItem {
+                    key,
+                    href: format!("/servers/{server_id}{suffix}"),
+                    label: label.to_string(),
+                });
+            }
+        };
+        push("console", "/console", "Console", Permission::PanelLogsRead);
+        push("mods", "/mods", "Mods", Permission::PanelModsRead);
+        push(
+            "datapacks",
+            "/datapacks",
+            "Datapacks",
+            Permission::PanelDatapacksRead,
+        );
+        push(
+            "resource-packs",
+            "/resource-packs",
+            "Resource Packs",
+            Permission::PanelResourcepacksRead,
+        );
+        push("config", "/config", "Config", Permission::PanelConfigRead);
+        push(
+            "permissions",
+            "/permissions",
+            "Permissions",
+            Permission::PanelPermsRead,
+        );
+        push("files", "/files", "Files", Permission::PanelFilesRead);
+        push(
+            "backups",
+            "/backups",
+            "Backups",
+            Permission::PanelBackupRead,
+        );
+    }
+
+    html::PageChrome {
+        role_label,
+        scope_label,
+        nav_groups: groups,
+        servers: servers_list,
+        current_server: current_server.map(str::to_string),
+        active_tab,
+        subnav,
+    }
+}
+
+fn render_with_chrome(
     state: &AppState,
     identity: &Identity,
+    chrome: &html::PageChrome,
     title: &str,
     active: &str,
     content: &str,
 ) -> Html<String> {
     let now = now_ms();
-    let (nav_server, nav_node) = html::nav_defaults(state);
     let tls = if state.cfg.tls_terminated || state.cfg.public_origin.starts_with("https://") {
         "TLS 1.2+"
     } else {
@@ -475,14 +677,50 @@ fn render(
         title,
         active,
         identity,
+        chrome,
         &state.build_hash,
         host::current_rss_kib(),
         now,
         tls,
-        nav_server.as_deref(),
-        nav_node.as_deref(),
         content,
     ))
+}
+
+fn render(
+    state: &AppState,
+    identity: &Identity,
+    principal: &Principal,
+    title: &str,
+    active: &str,
+    content: &str,
+) -> Html<String> {
+    let chrome = build_chrome(state, principal, None, "");
+    render_with_chrome(state, identity, &chrome, title, active, content)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_server(
+    state: &AppState,
+    identity: &Identity,
+    principal: &Principal,
+    title: &str,
+    active: &str,
+    server_id: &str,
+    active_tab: &'static str,
+    content: &str,
+) -> Html<String> {
+    let chrome = build_chrome(state, principal, Some(server_id), active_tab);
+    render_with_chrome(state, identity, &chrome, title, active, content)
+}
+
+fn render_restricted(
+    state: &AppState,
+    identity: &Identity,
+    title: &str,
+    content: &str,
+) -> Html<String> {
+    let chrome = html::PageChrome::default();
+    render_with_chrome(state, identity, &chrome, title, "", content)
 }
 
 fn not_found_page(state: &AppState, identity: &Identity, message: &str) -> Response {
@@ -492,7 +730,7 @@ fn not_found_page(state: &AppState, identity: &Identity, message: &str) -> Respo
     );
     (
         StatusCode::NOT_FOUND,
-        render(state, identity, "Not found", "", &content),
+        render_restricted(state, identity, "Not found", &content),
     )
         .into_response()
 }
@@ -526,7 +764,7 @@ async fn healthz() -> Json<serde_json::Value> {
         "status": "ok",
         "service": "sunrise-panel",
         "read_only": true,
-        "mode": "E1a",
+        "mode": "rbac",
     }))
 }
 
@@ -930,6 +1168,12 @@ async fn config_page(
                     )
                 })
                 .collect();
+            let rows = if rows.is_empty() {
+                "<tr><td colspan=\"4\" class=\"muted\">No config fields available.</td></tr>"
+                    .to_string()
+            } else {
+                rows
+            };
             format!(
                 "<header class=\"page-head\"><h1>ConfigForm · {}</h1><p class=\"muted\">Schema-validated config editor · revision {} · base SHA-256 <code>{}</code></p></header>\
 <section class=\"card\"><div class=\"card-head\"><h2>server.toml</h2></div>\
@@ -948,18 +1192,21 @@ async fn config_page(
             html::clean(&err.message, 400),
         ),
     };
-    render(&state, &identity, "ConfigForm", "servers", &content).into_response()
+    render_server(
+        &state,
+        &identity,
+        &principal,
+        "ConfigForm",
+        "servers",
+        &server_id,
+        "config",
+        &content,
+    )
+    .into_response()
 }
 
-async fn permissions_page(
-    State(state): State<Arc<AppState>>,
-    Extension(identity): Extension<Identity>,
-    Extension(principal): Extension<Principal>,
-) -> Response {
-    if !can_at_server(&state, &principal, Permission::PanelPermsRead, "smp-main") {
-        return forbidden_page(&state, &identity, "panel.perms.read is required");
-    }
-    let view = state.permission_tree_view("smp-main");
+fn permissions_content(state: &AppState, server_id: &str) -> String {
+    let view = state.permission_tree_view(server_id);
     let groups: String = view
         .tree
         .groups
@@ -978,6 +1225,11 @@ async fn permissions_page(
             )
         })
         .collect();
+    let groups = if groups.is_empty() {
+        "<tr><td colspan=\"5\" class=\"muted\">No permission groups configured for this server.</td></tr>".to_string()
+    } else {
+        groups
+    };
     let users: String = view
         .tree
         .users
@@ -995,26 +1247,70 @@ async fn permissions_page(
             )
         })
         .collect();
-    let content = format!(
-        "<header class=\"page-head\"><h1>PermissionTree · smp-main</h1><p class=\"muted\">sunrise-perms versioned editor · revision {} · base SHA-256 <code>{}</code></p></header>\
+    let users = if users.is_empty() {
+        "<tr><td colspan=\"4\" class=\"muted\">No permission users configured for this server.</td></tr>".to_string()
+    } else {
+        users
+    };
+    format!(
+        "<header class=\"page-head\"><h1>PermissionTree · {sid}</h1><p class=\"muted\">sunrise-perms versioned editor · revision {rev} · base SHA-256 <code>{base}</code></p></header>\
 <section class=\"card\"><div class=\"card-head\"><h2>Groups</h2></div><p class=\"muted\">Use <code>permission_tree_apply</code> or the permissions preview API with base_sha256, expected_revision, step-up and reason. Cycles, unknown groups/nodes and self-escalation are rejected server-side.</p>\
-<table class=\"data-table\"><thead><tr><th scope=\"col\">Parents</th><th scope=\"col\">Weight</th><th scope=\"col\">Permissions</th><th scope=\"col\">Contexts</th><th scope=\"col\">Role</th></tr></thead><tbody>{groups}</tbody></table></section>\
+<div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Parents</th><th scope=\"col\">Weight</th><th scope=\"col\">Permissions</th><th scope=\"col\">Contexts</th><th scope=\"col\">Role</th></tr></thead><tbody>{groups}</tbody></table></div></section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Users</h2></div>\
-<table class=\"data-table\"><thead><tr><th scope=\"col\">User</th><th scope=\"col\">Groups</th><th scope=\"col\">Permissions</th><th scope=\"col\">Contexts</th></tr></thead><tbody>{users}</tbody></table></section>",
-        view.revision,
-        html::esc(&view.base_sha256),
-    );
-    render(&state, &identity, "PermissionTree", "servers", &content).into_response()
+<div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">User</th><th scope=\"col\">Groups</th><th scope=\"col\">Permissions</th><th scope=\"col\">Contexts</th></tr></thead><tbody>{users}</tbody></table></div></section>",
+        sid = html::esc(server_id),
+        rev = view.revision,
+        base = html::esc(&view.base_sha256),
+    )
 }
 
-async fn files_page(
+async fn permissions_page(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    if !can_at_server(&state, &principal, Permission::PanelFilesRead, "smp-main") {
-        return forbidden_page(&state, &identity, "panel.files.read is required");
+    if !can_at_server(&state, &principal, Permission::PanelPermsRead, "smp-main") {
+        return forbidden_page(&state, &identity, "panel.perms.read is required");
     }
+    let content = permissions_content(&state, "smp-main");
+    render(
+        &state,
+        &identity,
+        &principal,
+        "PermissionTree",
+        "servers",
+        &content,
+    )
+    .into_response()
+}
+
+async fn server_permissions_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return not_found_page(&state, &identity, "unknown server");
+    }
+    if !can_at_server(&state, &principal, Permission::PanelPermsRead, &server_id) {
+        return forbidden_page(&state, &identity, "panel.perms.read is required");
+    }
+    let content = permissions_content(&state, &server_id);
+    render_server(
+        &state,
+        &identity,
+        &principal,
+        "PermissionTree",
+        "servers",
+        &server_id,
+        "permissions",
+        &content,
+    )
+    .into_response()
+}
+
+fn files_content(state: &AppState) -> String {
     let listing = FileJail::open(state.server_data_root())
         .and_then(|jail| jail.list(""))
         .map(|l| l.entries)
@@ -1035,19 +1331,127 @@ async fn files_page(
             )
         })
         .collect();
-    let content = format!(
+    let rows = if rows.is_empty() {
+        "<tr><td colspan=\"4\" class=\"muted\">No files in the server data root yet.</td></tr>"
+            .to_string()
+    } else {
+        rows
+    };
+    format!(
         "<header class=\"page-head\"><h1>File Browser</h1><p class=\"muted\">Sandboxed to the server data root; traversal, symlink escapes, NUL bytes and disallowed extensions are rejected.</p></header>\
 <section class=\"card\"><div class=\"card-head\"><h2>Root listing</h2></div>\
-<table class=\"data-table\"><thead><tr><th scope=\"col\">Name</th><th scope=\"col\">Kind</th><th scope=\"col\">Size</th><th scope=\"col\">Extensions</th></tr></thead><tbody>{rows}</tbody></table></section>"
+<div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Name</th><th scope=\"col\">Kind</th><th scope=\"col\">Size</th><th scope=\"col\">Extensions</th></tr></thead><tbody>{rows}</tbody></table></div></section>"
+    )
+}
+
+async fn files_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if !can_at_server(&state, &principal, Permission::PanelFilesRead, "smp-main") {
+        return forbidden_page(&state, &identity, "panel.files.read is required");
+    }
+    let content = files_content(&state);
+    render(
+        &state,
+        &identity,
+        &principal,
+        "File Browser",
+        "servers",
+        &content,
+    )
+    .into_response()
+}
+
+async fn server_files_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return not_found_page(&state, &identity, "unknown server");
+    }
+    if !can_at_server(&state, &principal, Permission::PanelFilesRead, &server_id) {
+        return forbidden_page(&state, &identity, "panel.files.read is required");
+    }
+    let content = files_content(&state);
+    render_server(
+        &state,
+        &identity,
+        &principal,
+        "File Browser",
+        "servers",
+        &server_id,
+        "files",
+        &content,
+    )
+    .into_response()
+}
+
+async fn backups_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return not_found_page(&state, &identity, "unknown server");
+    }
+    if !can_at_server(&state, &principal, Permission::PanelBackupRead, &server_id) {
+        return forbidden_page(&state, &identity, "panel.backup.read is required");
+    }
+    let mut rows = String::new();
+    for backup in state
+        .backups()
+        .into_iter()
+        .filter(|b| b.server_id == server_id)
+    {
+        rows.push_str(&format!(
+            "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>",
+            html::esc(&backup.backup_id),
+            html::clean(backup.label.as_deref().unwrap_or("—"), 100),
+            html::esc(&html::fmt_ts(backup.created_at_ms)),
+            html::badge(
+                if backup.status == "ready" || backup.status == "completed" {
+                    "ok"
+                } else if backup.status == "failed" {
+                    "crit"
+                } else {
+                    "warn"
+                },
+                &backup.status
+            ),
+            html::bytes_human(backup.size_bytes),
+            html::esc(&backup.manifest_sha256),
+        ));
+    }
+    if rows.is_empty() {
+        rows.push_str(
+            "<tr><td colspan=\"6\" class=\"muted\">No backups recorded for this server yet.</td></tr>",
+        );
+    }
+    let content = format!(
+        "<header class=\"page-head\"><h1>Backups · {sid}</h1><p class=\"muted\">Immutable backup records and manifest hashes; restore runs through typed audited actions.</p></header>\
+<section class=\"card\"><div class=\"card-head\"><h2>Backup records</h2></div>\
+<div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Backup</th><th scope=\"col\">Label</th><th scope=\"col\">Created</th><th scope=\"col\">Status</th><th scope=\"col\">Size</th><th scope=\"col\">Manifest SHA-256</th></tr></thead><tbody>{rows}</tbody></table></div></section>",
+        sid = html::esc(&server_id)
     );
-    render(&state, &identity, "File Browser", "servers", &content).into_response()
+    render_server(
+        &state, &identity, &principal, "Backups", "servers", &server_id, "backups", &content,
+    )
+    .into_response()
 }
 
 async fn flight_board(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
     Extension(principal): Extension<Principal>,
-) -> Html<String> {
+) -> Response {
+    if !has_any_permission(&state, &principal, Permission::PanelRead) {
+        return forbidden_page(&state, &identity, "panel.read is required");
+    }
     let now = now_ms();
     let nodes: Vec<crate::state::NodeInfo> = state
         .nodes
@@ -1256,7 +1660,7 @@ async fn flight_board(
     ));
 
     let content = format!(
-        "<header class=\"page-head\"><h1>Flight Board</h1><p class=\"muted\">Is the network healthy, what changed, and what needs me now? Updates arrive over SSE; nothing here mutates state in E1a.</p></header>\
+        "<header class=\"page-head\"><h1>Flight Board</h1><p class=\"muted\">Is the network healthy, what changed, and what needs me now? Updates arrive over SSE; every view is RBAC- and scope-filtered.</p></header>\
 {strip}{kpi}\
 <section class=\"card\"><div class=\"card-head\"><h2>TimeSeries · TPS / MSPT / RSS</h2><span class=\"muted\">15m–24h window · live via SSE</span></div>{charts}</section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Servers</h2></div><div class=\"server-grid\">{server_cards}</div></section>\
@@ -1264,9 +1668,159 @@ async fn flight_board(
 <section class=\"card\"><div class=\"card-head\"><h2>Host &amp; Disk Guardian</h2></div>{host_blocks}</section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Server Doctor</h2><span class=\"muted\">offline crash parsing · read-only</span></div>{doctor}</section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Plugin panels</h2><span class=\"muted\">validated AdminConsoleHost snapshots</span></div><ul class=\"panel-list\">{panel_list}</ul></section>",
-        doctor = html::render_server_doctor(&state.doctor, now),
+        doctor = html::render_server_doctor(&visible_doctor(&state, &principal, None), now),
     );
-    render(&state, &identity, "Flight Board", "flight", &content)
+    render(
+        &state,
+        &identity,
+        &principal,
+        "Flight Board",
+        "flight",
+        &content,
+    )
+    .into_response()
+}
+
+async fn servers_index(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if !has_any_permission(&state, &principal, Permission::PanelRead) {
+        return forbidden_page(&state, &identity, "panel.read is required");
+    }
+    let now = now_ms();
+    let mut rows = String::new();
+    for s in state
+        .servers
+        .iter()
+        .filter(|s| can_read_server(&principal, s))
+    {
+        let latest = state.latest_metric(&s.server_id);
+        let node = match state.node(&s.node_id) {
+            Some(node) if can_read_node(&principal, &s.node_id) => format!(
+                "<a href=\"/nodes/{}\">{}</a>",
+                html::esc(&node.node_id),
+                html::clean(&node.label, 80)
+            ),
+            _ => html::clean(&s.node_id, 64),
+        };
+        let metrics = latest
+            .map(|m| {
+                format!(
+                    "TPS {:.1} · MSPT {:.1} ms · RSS {}",
+                    m.tps,
+                    m.mspt,
+                    html::bytes_human(m.rss_bytes)
+                )
+            })
+            .unwrap_or_else(|| "collecting".into());
+        rows.push_str(&format!(
+            "<tr><td><a href=\"/servers/{id}\">{label}</a><br><span class=\"muted\">{id}</span></td>\
+<td>{status}</td><td>{node}</td><td>{version}</td><td>{players}</td><td>{metrics}</td>\
+<td><a class=\"btn-link\" href=\"/servers/{id}\">Open</a></td></tr>",
+            id = html::esc(&s.server_id),
+            label = html::clean(&s.label, 100),
+            status = html::badge(&s.status, &s.status),
+            version = html::clean(&s.version, 64),
+            players = format_args!("{}/{}", s.online_players, s.max_players),
+        ));
+    }
+    if rows.is_empty() {
+        rows.push_str(
+            "<tr><td colspan=\"6\" class=\"muted\">No servers are visible in your scope.</td></tr>",
+        );
+    }
+    let updated = html::fmt_ago(now, now);
+    let content = format!(
+        "<header class=\"page-head\"><h1>Servers</h1><p class=\"muted\">Fleet server index · scoped to your grants · updated {updated}</p></header>\
+<section class=\"card\"><div class=\"card-head\"><h2>Fleet</h2><span class=\"muted\">{} visible server(s)</span></div>\
+<div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Server</th><th scope=\"col\">Status</th><th scope=\"col\">Node</th><th scope=\"col\">Version</th><th scope=\"col\">Players</th><th scope=\"col\">Live metrics</th><th scope=\"col\">Actions</th></tr></thead><tbody>{rows}</tbody></table></div></section>",
+        state
+            .servers
+            .iter()
+            .filter(|s| can_read_server(&principal, s))
+            .count()
+    );
+    render(
+        &state, &identity, &principal, "Servers", "servers", &content,
+    )
+    .into_response()
+}
+
+async fn nodes_index(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if !can_at_network(&principal, Permission::PanelHostRead)
+        && !state
+            .nodes
+            .iter()
+            .any(|n| can_read_node(&principal, &n.node_id))
+    {
+        return forbidden_page(&state, &identity, "panel.host.read is required");
+    }
+    let now = now_ms();
+    let mut rows = String::new();
+    let mut visible = 0usize;
+    for n in state
+        .nodes
+        .iter()
+        .filter(|n| can_read_node(&principal, &n.node_id))
+    {
+        visible += 1;
+        let latest = state.latest_host(&n.node_id);
+        let host_line = latest
+            .map(|s| {
+                format!(
+                    "CPU {:.1}% · RAM {} / {} · {}",
+                    s.cpu_pct,
+                    html::bytes_human(s.ram_used_bytes),
+                    html::bytes_human(s.ram_total_bytes),
+                    html::fmt_ago(now, s.t_ms)
+                )
+            })
+            .unwrap_or_else(|| "no host snapshot yet".into());
+        let server_links: String = state
+            .servers
+            .iter()
+            .filter(|s| s.node_id == n.node_id && can_read_server(&principal, s))
+            .map(|s| {
+                format!(
+                    "<a href=\"/servers/{id}\">{label}</a>",
+                    id = html::esc(&s.server_id),
+                    label = html::clean(&s.label, 80)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let servers_cell = if server_links.is_empty() {
+            "<span class=\"muted\">no visible servers</span>".to_string()
+        } else {
+            server_links
+        };
+        rows.push_str(&format!(
+            "<tr><td><a href=\"/nodes/{id}\">{label}</a><br><span class=\"muted\">{id} · {ip}</span></td>\
+<td>{status}</td><td>{note}</td><td>{host_line}</td><td>{servers_cell}</td></tr>",
+            id = html::esc(&n.node_id),
+            label = html::clean(&n.label, 100),
+            ip = html::clean(&n.tailnet_ip, 40),
+            status = html::badge(&n.status, &n.status),
+            note = html::clean(&n.note, 160),
+        ));
+    }
+    if rows.is_empty() {
+        rows.push_str(
+            "<tr><td colspan=\"5\" class=\"muted\">No nodes are visible in your scope.</td></tr>",
+        );
+    }
+    let content = format!(
+        "<header class=\"page-head\"><h1>Nodes</h1><p class=\"muted\">Fleet node index · scoped to your grants</p></header>\
+<section class=\"card\"><div class=\"card-head\"><h2>Fleet nodes</h2><span class=\"muted\">{visible} visible node(s)</span></div>\
+<div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Node</th><th scope=\"col\">Status</th><th scope=\"col\">Note</th><th scope=\"col\">Latest host</th><th scope=\"col\">Servers on node</th></tr></thead><tbody>{rows}</tbody></table></div></section>"
+    );
+    render(&state, &identity, &principal, "Nodes", "nodes", &content).into_response()
 }
 
 async fn node_detail(
@@ -1292,7 +1846,7 @@ async fn node_detail(
     let servers: String = state
         .servers
         .iter()
-        .filter(|s| s.node_id == node_id)
+        .filter(|s| s.node_id == node_id && can_read_server(&principal, s))
         .map(|s| {
             format!(
                 "<li><a href=\"/servers/{id}\">{label}</a> {st} <span class=\"muted\">{id} · {ver}</span></li>",
@@ -1313,11 +1867,13 @@ async fn node_detail(
         html::badge(&node.status, &node.status),
         html::clean(&node.tailnet_ip, 40),
         html::render_host_guardian(node, latest.as_ref(), &forecast, &dirs, now),
-        doctor = html::render_server_doctor(&state.doctor, now),
+        doctor =
+            html::render_server_doctor(&visible_doctor_for_node(&state, &principal, &node_id), now),
     );
     render(
         &state,
         &identity,
+        &principal,
         &format!("Node {}", node.node_id),
         "nodes",
         &content,
@@ -1359,15 +1915,43 @@ async fn server_detail(
                 .collect()
         })
         .unwrap_or_default();
+    let players = if players.is_empty() {
+        "<li class=\"muted\">No players captured for this server yet.</li>".to_string()
+    } else {
+        players
+    };
+    let mut quick_links = String::new();
+    if can_at_server(&state, &principal, Permission::PanelLogsRead, &server_id) {
+        quick_links.push_str(&format!(
+            "<a class=\"btn-link\" href=\"/servers/{sid}/console\">Live Console (SSE)</a> ",
+            sid = html::esc(&server_id)
+        ));
+    }
+    if can_at_server(&state, &principal, Permission::PanelChunksRead, &server_id) {
+        quick_links.push_str(&format!(
+            "<a class=\"btn-link\" href=\"/servers/{sid}/chunks\">ChunkHeatmap</a> ",
+            sid = html::esc(&server_id)
+        ));
+    }
+    if can_at_server(&state, &principal, Permission::PanelRead, &server_id) {
+        quick_links.push_str(&format!(
+            "<a class=\"btn-link\" href=\"/servers/{sid}/panels\">Plugin Panels</a> ",
+            sid = html::esc(&server_id)
+        ));
+    }
+    if can_at_network(&principal, Permission::PanelAuditRead) {
+        quick_links.push_str("<a class=\"btn-link\" href=\"/audit\">AuditSink Timeline</a>");
+    }
+    if quick_links.is_empty() {
+        quick_links
+            .push_str("<span class=\"muted\">No additional views available in your scope.</span>");
+    }
     let content = format!(
         "<header class=\"page-head\"><h1>{label}</h1><p>{} · {}</p></header>\
 <div class=\"kpi-row\">{}</div>\
 <section class=\"card\"><div class=\"card-head\"><h2>TPS / MSPT / RSS TimeSeries</h2></div>{charts}</section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Quick links</h2></div>\
-<p><a class=\"btn-link\" href=\"/servers/{sid}/console\">Live Console (SSE)</a> \
-<a class=\"btn-link\" href=\"/servers/{sid}/chunks\">ChunkHeatmap</a> \
-<a class=\"btn-link\" href=\"/servers/{sid}/panels\">Plugin Panels</a> \
-<a class=\"btn-link\" href=\"/audit\">AuditSink Timeline</a></p></section>\
+<p>{quick_links}</p></section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Server Doctor</h2></div>{doctor}</section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Players</h2></div><ul>{players}</ul></section>",
         html::badge(&server.status, &server.status),
@@ -1379,14 +1963,17 @@ async fn server_detail(
             "read-only presence"
         ),
         label = html::clean(&server.label, 120),
-        sid = html::esc(&server_id),
-        doctor = html::render_server_doctor(&state.doctor, now),
+        doctor =
+            html::render_server_doctor(&visible_doctor(&state, &principal, Some(&server_id)), now),
     );
-    render(
+    render_server(
         &state,
         &identity,
+        &principal,
         &format!("Server {}", server.label),
         "servers",
+        &server_id,
+        "overview",
         &content,
     )
     .into_response()
@@ -1418,17 +2005,20 @@ async fn console_page(
         ));
     }
     let content = format!(
-        "<header class=\"page-head\"><h1>Live Console · {label}</h1><p class=\"muted\">Read-only log tail over SSE (<code>/api/v1/servers/{sid}/logs/stream</code>). No command input exists in E1a.</p></header>\
+        "<header class=\"page-head\"><h1>Live Console · {label}</h1><p class=\"muted\">Read-only log tail over SSE (<code>/api/v1/servers/{sid}/logs/stream</code>). Console input is not available in this view.</p></header>\
 <section class=\"card\"><div class=\"card-head\"><h2>Console output</h2>{}<span class=\"muted\" data-live=\"stream-state\">SSE connecting…</span></div>\
 <pre id=\"console-log\" class=\"logfeed\" tabindex=\"0\" data-stream=\"/api/v1/servers/{sid}/logs/stream?after_seq={last_seq}\">{lines}</pre></section>",
         html::badge("unknown", "read-only"),
         label = html::clean(&server.label, 120),
         sid = html::esc(&server_id),
     );
-    render(
+    render_server(
         &state,
         &identity,
+        &principal,
         &format!("Console {}", server.label),
+        "servers",
+        &server_id,
         "console",
         &content,
     )
@@ -1463,7 +2053,17 @@ async fn chunks_page(
 <section class=\"card\">{body}</section>",
         html::esc(&server_id)
     );
-    render(&state, &identity, "ChunkHeatmap", "chunks", &content).into_response()
+    render_server(
+        &state,
+        &identity,
+        &principal,
+        "ChunkHeatmap",
+        "servers",
+        &server_id,
+        "overview",
+        &content,
+    )
+    .into_response()
 }
 
 async fn chunk_report_page(
@@ -1489,6 +2089,11 @@ async fn chunk_report_page(
             .iter()
             .map(|(k, v)| format!("<tr><td>{}</td><td>{}</td></tr>", html::clean(k, 80), v))
             .collect();
+        let body = if body.is_empty() {
+            "<tr><td colspan=\"2\" class=\"muted\">No entries recorded.</td></tr>".to_string()
+        } else {
+            body
+        };
         format!(
             "<h3>{}</h3><table class=\"data-table\"><thead><tr><th scope=\"col\">Type</th><th scope=\"col\">Count</th></tr></thead><tbody>{body}</tbody></table>",
             html::clean(title, 80)
@@ -1519,7 +2124,17 @@ async fn chunk_report_page(
         table("Ticket breakdown", &report.ticket_breakdown),
         sid = html::esc(&server_id),
     );
-    render(&state, &identity, "ChunkReport", "chunks", &content).into_response()
+    render_server(
+        &state,
+        &identity,
+        &principal,
+        "ChunkReport",
+        "servers",
+        &server_id,
+        "overview",
+        &content,
+    )
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1711,13 +2326,16 @@ async fn player_page(
         player.ping_ms,
         ip_display,
         if player.operator { "yes" } else { "no" },
-        html::badge("unknown", "read-only · E1a"),
+        html::badge("unknown", "read-only snapshot"),
     );
-    render(
+    render_server(
         &state,
         &identity,
+        &principal,
         &format!("Player {}", player.name),
         "servers",
+        &server_id,
+        "overview",
         &content,
     )
     .into_response()
@@ -1775,7 +2393,15 @@ async fn panels_page(
         "<header class=\"page-head\"><h1>Plugin Panels</h1><p class=\"muted\">Validated AdminConsoleHost descriptors rendered read-only. Invalid/over-cap snapshots are quarantined, never partially rendered.</p></header>\
 <section class=\"card\"><ul class=\"panel-list\">{items}</ul></section>"
     );
-    render(&state, &identity, "Plugin Panels", "panels", &content).into_response()
+    render(
+        &state,
+        &identity,
+        &principal,
+        "Plugin Panels",
+        "panels",
+        &content,
+    )
+    .into_response()
 }
 
 async fn server_panels_page(
@@ -1816,7 +2442,17 @@ async fn server_panels_page(
 <section class=\"card\"><ul class=\"panel-list\">{items}</ul></section>",
         html::esc(&server_id)
     );
-    render(&state, &identity, "Plugin Panels", "panels", &content).into_response()
+    render_server(
+        &state,
+        &identity,
+        &principal,
+        "Plugin Panels",
+        "servers",
+        &server_id,
+        "overview",
+        &content,
+    )
+    .into_response()
 }
 
 async fn panel_detail_page(
@@ -1855,6 +2491,7 @@ async fn panel_detail_page(
     render(
         &state,
         &identity,
+        &principal,
         &format!("Panel {panel_id}"),
         "panels",
         &content,
@@ -1895,14 +2532,27 @@ async fn audit_page(
             hash = html::esc(&format!("{}…", &ev.hash[..16.min(ev.hash.len())])),
         ));
     }
+    if rows.is_empty() {
+        rows.push_str(
+            "<tr><td colspan=\"5\" class=\"muted\">No audit events recorded yet.</td></tr>",
+        );
+    }
     let content = format!(
-        "<header class=\"page-head\"><h1>Audit Log</h1><p class=\"muted\">AuditSink JSONL mirror · hash-chained · read-only timeline (rollback arrives in E1c)</p></header>\
+        "<header class=\"page-head\"><h1>Audit Log</h1><p class=\"muted\">AuditSink JSONL mirror · hash-chained · read-only timeline</p></header>\
 <section class=\"card\"><div class=\"card-head\"><h2>Timeline</h2>{chain}</div>\
 <div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Time</th><th scope=\"col\">Kind</th><th scope=\"col\">Summary</th><th scope=\"col\">Actor</th><th scope=\"col\">Hash</th></tr></thead><tbody>{rows}</tbody></table></div>\
 <p class=\"muted\">Showing up to {limit} newest events · server time {}</p></section>",
         html::esc(&html::fmt_ts(now))
     );
-    render(&state, &identity, "Audit Log", "audit", &content).into_response()
+    render(
+        &state,
+        &identity,
+        &principal,
+        "Audit Log",
+        "audit",
+        &content,
+    )
+    .into_response()
 }
 
 async fn audit_detail_page(
@@ -1944,7 +2594,15 @@ async fn audit_detail_page(
         html::clean(&ev.summary, 256),
         html::clean(&payload, 4096)
     );
-    render(&state, &identity, "Audit event", "audit", &content).into_response()
+    render(
+        &state,
+        &identity,
+        &principal,
+        "Audit event",
+        "audit",
+        &content,
+    )
+    .into_response()
 }
 
 async fn plugins_page(
@@ -1993,6 +2651,11 @@ async fn plugins_page(
             state_badge
         ));
     }
+    if rows.is_empty() {
+        rows.push_str(
+            "<tr><td colspan=\"4\" class=\"muted\">No catalog entries available.</td></tr>",
+        );
+    }
     let installed = state.global_installed_mods();
     let installed_rows: String = if installed.is_empty() {
         "<p class=\"muted\">No server mods installed yet.</p>".into()
@@ -2032,7 +2695,15 @@ async fn plugins_page(
 <section class=\"card\"><div class=\"card-head\"><h2>Pinned catalog</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Plugin ID</th><th scope=\"col\">Description</th><th scope=\"col\">Pinned release</th><th scope=\"col\">Availability</th></tr></thead><tbody>{rows}</tbody></table></div></section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Installed .smods</h2></div>{installed_rows}</section>"
     );
-    render(&state, &identity, "Plugin catalog", "plugins", &content).into_response()
+    render(
+        &state,
+        &identity,
+        &principal,
+        "Plugin catalog",
+        "plugins",
+        &content,
+    )
+    .into_response()
 }
 
 async fn mods_page(
@@ -2076,6 +2747,11 @@ async fn mods_page(
             )
         })
         .collect();
+    let desired_rows = if desired_rows.is_empty() {
+        "<tr><td colspan=\"7\" class=\"muted\">No desired mods configured for this server.</td></tr>".to_string()
+    } else {
+        desired_rows
+    };
     let applied_rows: String = view
         .applied
         .iter()
@@ -2089,6 +2765,11 @@ async fn mods_page(
             )
         })
         .collect();
+    let applied_rows = if applied_rows.is_empty() {
+        "<tr><td colspan=\"4\" class=\"muted\">No applied mods reported yet.</td></tr>".to_string()
+    } else {
+        applied_rows
+    };
     let snap_rows: String = view
         .snapshots
         .iter()
@@ -2103,6 +2784,12 @@ async fn mods_page(
             )
         })
         .collect();
+    let snap_rows = if snap_rows.is_empty() {
+        "<tr><td colspan=\"5\" class=\"muted\">No pre-change mod snapshots yet.</td></tr>"
+            .to_string()
+    } else {
+        snap_rows
+    };
     let rollout_html = view
         .last_rollout
         .as_ref()
@@ -2135,11 +2822,14 @@ async fn mods_page(
         label = html::clean(&server.label, 100),
         pending = pending_badge,
     );
-    render(
+    render_server(
         &state,
         &identity,
+        &principal,
         &format!(".smod Manager · {server_id}"),
         "servers",
+        &server_id,
+        "mods",
         &content,
     )
     .into_response()
@@ -2319,7 +3009,16 @@ async fn datapacks_page(
             );
             return (
                 status,
-                render(&state, &identity, "Datapacks Manager", "servers", &content),
+                render_server(
+                    &state,
+                    &identity,
+                    &principal,
+                    "Datapacks Manager",
+                    "servers",
+                    &server_id,
+                    "datapacks",
+                    &content,
+                ),
             )
                 .into_response();
         }
@@ -2368,6 +3067,12 @@ async fn datapacks_page(
             )
         })
         .collect();
+    let pack_rows = if pack_rows.is_empty() {
+        "<tr><td colspan=\"9\" class=\"muted\">No datapacks found in this world.</td></tr>"
+            .to_string()
+    } else {
+        pack_rows
+    };
     let warning_rows: String = if view.warnings.is_empty() {
         "<tr><td colspan=\"4\" class=\"muted\">No conflicts or worldgen warnings.</td></tr>".into()
     } else {
@@ -2405,6 +3110,12 @@ async fn datapacks_page(
             )
         })
         .collect();
+    let snapshot_rows = if snapshot_rows.is_empty() {
+        "<tr><td colspan=\"5\" class=\"muted\">No pre-change datapack snapshots yet.</td></tr>"
+            .to_string()
+    } else {
+        snapshot_rows
+    };
     let content = format!(
         "<header class=\"page-head\"><h1>Datapacks Manager · {sid}</h1><p>{label} · world <code>{world}</code> · revision {rev} · apply mode <strong>{mode}</strong> {badge}</p></header>\
 <section class=\"card\"><div class=\"card-head\"><h2>World selector</h2></div><p>{selector}</p><p class=\"muted\">Per-world staged semantics under <code>&lt;world&gt;/datapacks/</code> with <code>.zip</code>/<code>.zip.disabled</code> and atomic <code>datapack_order.json</code>. Live <code>level.dat</code> is never written.</p></section>\
@@ -2420,11 +3131,14 @@ async fn datapacks_page(
         badge = mode_badge,
         selector = selector,
     );
-    render(
+    render_server(
         &state,
         &identity,
+        &principal,
         &format!("Datapacks Manager · {server_id}"),
         "servers",
+        &server_id,
+        "datapacks",
         &content,
     )
     .into_response()
@@ -2652,11 +3366,14 @@ async fn resourcepacks_page(
             );
             return (
                 status,
-                render(
+                render_server(
                     &state,
                     &identity,
+                    &principal,
                     "Resource Packs Manager",
                     "servers",
+                    &server_id,
+                    "resource-packs",
                     &content,
                 ),
             )
@@ -2752,11 +3469,14 @@ async fn resourcepacks_page(
         },
         redacted = html::clean(&view.properties_redacted, 8192),
     );
-    render(
+    render_server(
         &state,
         &identity,
+        &principal,
         &format!("Resource Packs Manager · {server_id}"),
         "servers",
+        &server_id,
+        "resource-packs",
         &content,
     )
     .into_response()
@@ -3224,7 +3944,7 @@ async fn evidence_page(
         return forbidden_page(&state, &identity, "panel.read is required");
     }
     let mut body_html = format!(
-        "<p>Evidence id <code>{}</code></p><p class=\"muted\">The local mirror does not hold this artifact's bytes in E1a standalone mode. Evidence is hash-verified on read by the node-agent and never mutated.</p>",
+        "<p>Evidence id <code>{}</code></p><p class=\"muted\">The local mirror does not hold this artifact's bytes in standalone mode. Evidence is hash-verified on read by the node-agent and never mutated.</p>",
         html::clean(&id, 64)
     );
     if stored.is_some() {
@@ -3264,7 +3984,7 @@ async fn evidence_page(
         "<header class=\"page-head\"><h1>Evidence viewer</h1><p class=\"muted\">Immutable evidence reference · hash-verified on read · read-only</p></header>\
 <section class=\"card\">{body_html}</section>"
     );
-    render(&state, &identity, "Evidence", "audit", &content).into_response()
+    render(&state, &identity, &principal, "Evidence", "audit", &content).into_response()
 }
 
 fn is_dev_loopback(principal: &Principal) -> bool {
@@ -3355,21 +4075,18 @@ async fn reports_page(
     Extension(principal): Extension<Principal>,
     Query(query): Query<ReportsQuery>,
 ) -> Response {
-    if !is_dev_loopback(&principal)
-        && !has_any_permission(&state, &principal, Permission::PanelReportsRead)
-    {
+    if !has_any_permission(&state, &principal, Permission::PanelReportsRead) {
         return forbidden_page(&state, &identity, "panel.reports.read is required");
     }
     let now = now_ms();
     let mut reports = state.reports();
     reports.retain(|r| {
-        is_dev_loopback(&principal)
-            || can_at_server(
-                &state,
-                &principal,
-                Permission::PanelReportsRead,
-                &r.server_id,
-            )
+        can_at_server(
+            &state,
+            &principal,
+            Permission::PanelReportsRead,
+            &r.server_id,
+        )
     });
     if let Some(s) = &query.state {
         reports.retain(|r| r.state.as_str() == s.as_str());
@@ -3426,12 +4143,20 @@ async fn reports_page(
         ));
     }
     if sections.is_empty() {
-        sections = "<section class=\"card\"><p class=\"muted\">No reports match the current filters.</p></section>".into();
+        sections = "<section class=\"card\"><p class=\"empty-state\">No reports match the current filters.</p></section>".into();
     }
     let content = format!(
         "<header class=\"page-head\"><h1>Reports Triage</h1><p class=\"muted\">Unified /report inbox · immutable frozen context · RBAC + revision checked actions</p></header>{sections}"
     );
-    render(&state, &identity, "Reports Triage", "reports", &content).into_response()
+    render(
+        &state,
+        &identity,
+        &principal,
+        "Reports Triage",
+        "reports",
+        &content,
+    )
+    .into_response()
 }
 
 async fn report_detail_page(
@@ -3443,14 +4168,12 @@ async fn report_detail_page(
     let Some(report) = state.report(&report_id) else {
         return not_found_page(&state, &identity, "unknown report");
     };
-    if !is_dev_loopback(&principal)
-        && !can_at_server(
-            &state,
-            &principal,
-            Permission::PanelReportsRead,
-            &report.server_id,
-        )
-    {
+    if !can_at_server(
+        &state,
+        &principal,
+        Permission::PanelReportsRead,
+        &report.server_id,
+    ) {
         return forbidden_page(&state, &identity, "panel.reports.read is required");
     }
     let now = now_ms();
@@ -3565,7 +4288,7 @@ async fn report_detail_page(
         html::esc(&report.server_id),
         html::clean(&report.reason, 120)
     );
-    render(&state, &identity, "Report", "reports", &content).into_response()
+    render(&state, &identity, &principal, "Report", "reports", &content).into_response()
 }
 
 async fn anticheat_page(
@@ -3573,9 +4296,7 @@ async fn anticheat_page(
     Extension(identity): Extension<Identity>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    if !is_dev_loopback(&principal)
-        && !has_any_permission(&state, &principal, Permission::PanelAnticheatRead)
-    {
+    if !has_any_permission(&state, &principal, Permission::PanelAnticheatRead) {
         return forbidden_page(&state, &identity, "panel.anticheat.read is required");
     }
     let now = now_ms();
@@ -3583,26 +4304,25 @@ async fn anticheat_page(
         .anticheat_groups()
         .into_iter()
         .filter(|g| {
-            is_dev_loopback(&principal)
-                || can_at_server(
-                    &state,
-                    &principal,
-                    Permission::PanelAnticheatRead,
-                    &g.server_id,
-                )
+            can_at_server(
+                &state,
+                &principal,
+                Permission::PanelAnticheatRead,
+                &g.server_id,
+            )
         })
         .collect();
     let rows: String = groups
         .iter()
         .map(|g| {
             format!(
-                "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td><td>{} min → {} min</td><td>{} ms</td><td>{:.1}</td><td>{}</td><td>{}</td></tr>",
+                "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td><td>{} → {}</td><td>{} ms</td><td>{:.1}</td><td>{}</td><td>{}</td></tr>",
                 html::clean(&g.suspect_name, 64),
                 html::esc(&g.server_id),
                 html::clean(&g.check, 64),
                 g.count,
-                g.first_seen_ms / 60_000,
-                g.last_seen_ms / 60_000,
+                html::esc(&html::fmt_ts(g.first_seen_ms)),
+                html::esc(&html::fmt_ts(g.last_seen_ms)),
                 g.ping_ms,
                 g.tps,
                 html::clean(&g.latest_detail, 120),
@@ -3610,12 +4330,25 @@ async fn anticheat_page(
             )
         })
         .collect();
+    let rows = if rows.is_empty() {
+        "<tr><td colspan=\"9\" class=\"muted\">No anti-cheat evidence groups in your scope.</td></tr>".to_string()
+    } else {
+        rows
+    };
     let content = format!(
         "<header class=\"page-head\"><h1>Anti-Cheat Evidence Queue</h1><p class=\"muted\">Human-in-the-loop review grouped by (suspect, check) · no auto-ban path · now {}</p></header>\
 <section class=\"card\"><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Suspect</th><th scope=\"col\">Server</th><th scope=\"col\">Check</th><th scope=\"col\">Count</th><th scope=\"col\">First → last seen</th><th scope=\"col\">Ping</th><th scope=\"col\">TPS</th><th scope=\"col\">Latest</th><th scope=\"col\">Verdict</th></tr></thead><tbody>{rows}</tbody></table></div></section>",
         html::esc(&html::fmt_ts(now))
     );
-    render(&state, &identity, "Anti-Cheat Queue", "reports", &content).into_response()
+    render(
+        &state,
+        &identity,
+        &principal,
+        "Anti-Cheat Queue",
+        "anticheat",
+        &content,
+    )
+    .into_response()
 }
 
 async fn economy_page(
@@ -3623,9 +4356,7 @@ async fn economy_page(
     Extension(identity): Extension<Identity>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    if !is_dev_loopback(&principal)
-        && !has_any_permission(&state, &principal, Permission::PanelEconomyRead)
-    {
+    if !can_at_network(&principal, Permission::PanelEconomyRead) {
         return forbidden_page(&state, &identity, "panel.economy.read is required");
     }
     let now = now_ms();
@@ -3689,6 +4420,28 @@ async fn economy_page(
             )
         })
         .collect();
+    let top_balances = if top_balances.is_empty() {
+        "<tr><td colspan=\"3\" class=\"muted\">No economy accounts recorded yet.</td></tr>"
+            .to_string()
+    } else {
+        top_balances
+    };
+    let top_transfers = if top_transfers.is_empty() {
+        "<tr><td colspan=\"4\" class=\"muted\">No economy transfers recorded yet.</td></tr>"
+            .to_string()
+    } else {
+        top_transfers
+    };
+    let anomalies = if anomalies.is_empty() {
+        "<tr><td colspan=\"6\" class=\"muted\">No economy anomalies detected.</td></tr>".to_string()
+    } else {
+        anomalies
+    };
+    let cases = if cases.is_empty() {
+        "<tr><td colspan=\"5\" class=\"muted\">No economy cases opened yet.</td></tr>".to_string()
+    } else {
+        cases
+    };
     let checks: String = health
         .conservation_checks
         .iter()
@@ -3737,7 +4490,15 @@ async fn economy_page(
         anomalies,
         cases
     );
-    render(&state, &identity, "Economy Health", "reports", &content).into_response()
+    render(
+        &state,
+        &identity,
+        &principal,
+        "Economy Health",
+        "economy",
+        &content,
+    )
+    .into_response()
 }
 
 async fn economy_case_page(
@@ -3746,9 +4507,7 @@ async fn economy_case_page(
     Extension(principal): Extension<Principal>,
     Path(case_id): Path<String>,
 ) -> Response {
-    if !is_dev_loopback(&principal)
-        && !has_any_permission(&state, &principal, Permission::PanelEconomyRead)
-    {
+    if !can_at_network(&principal, Permission::PanelEconomyRead) {
         return forbidden_page(&state, &identity, "panel.economy.read is required");
     }
     let Some(case) = state.economy_case(&case_id) else {
@@ -3796,7 +4555,15 @@ async fn economy_case_page(
         notes,
         evidence
     );
-    render(&state, &identity, "EconomyCase", "reports", &content).into_response()
+    render(
+        &state,
+        &identity,
+        &principal,
+        "EconomyCase",
+        "economy",
+        &content,
+    )
+    .into_response()
 }
 
 async fn staff_page(
@@ -3804,9 +4571,7 @@ async fn staff_page(
     Extension(identity): Extension<Identity>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    if !is_dev_loopback(&principal)
-        && !has_any_permission(&state, &principal, Permission::PanelReportsRead)
-    {
+    if !can_at_network(&principal, Permission::PanelReportsRead) {
         return forbidden_page(&state, &identity, "panel.reports.read is required");
     }
     let now = now_ms();
@@ -3825,6 +4590,11 @@ async fn staff_page(
             )
         })
         .collect();
+    let load = if load.is_empty() {
+        "<tr><td colspan=\"5\" class=\"muted\">No assigned staff load yet.</td></tr>".to_string()
+    } else {
+        load
+    };
     let overdue: String = view
         .sla_overdue
         .iter()
@@ -3874,7 +4644,15 @@ async fn staff_page(
 <section class=\"card\"><h2>Unclaimed aging</h2><ul>{aging}</ul></section>\
 <section class=\"card\"><h2>Shift handover</h2>{handover}</section>"
     );
-    render(&state, &identity, "Staff Ops", "reports", &content).into_response()
+    render(
+        &state,
+        &identity,
+        &principal,
+        "Staff Ops",
+        "staff",
+        &content,
+    )
+    .into_response()
 }
 
 async fn appeals_page(
@@ -3882,9 +4660,7 @@ async fn appeals_page(
     Extension(identity): Extension<Identity>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    if !is_dev_loopback(&principal)
-        && !has_any_permission(&state, &principal, Permission::PanelAppealsHandle)
-    {
+    if !can_at_network(&principal, Permission::PanelAppealsHandle) {
         return forbidden_page(&state, &identity, "panel.appeals.handle is required");
     }
     let rows: String = state
@@ -3901,11 +4677,24 @@ async fn appeals_page(
             )
         })
         .collect();
+    let rows = if rows.is_empty() {
+        "<tr><td colspan=\"5\" class=\"muted\">No appeals recorded yet.</td></tr>".to_string()
+    } else {
+        rows
+    };
     let content = format!(
         "<header class=\"page-head\"><h1>Appeals Desk v2</h1><p class=\"muted\">Typed uphold/reduce/revoke decisions with mandatory reason and audit</p></header>\
 <section class=\"card\"><table class=\"data-table\"><thead><tr><th>Appeal</th><th>Player</th><th>Punishment</th><th>State</th><th>Decision</th></tr></thead><tbody>{rows}</tbody></table></section>"
     );
-    render(&state, &identity, "Appeals Desk", "reports", &content).into_response()
+    render(
+        &state,
+        &identity,
+        &principal,
+        "Appeals Desk",
+        "appeals",
+        &content,
+    )
+    .into_response()
 }
 
 async fn liveops_page(
@@ -3913,9 +4702,7 @@ async fn liveops_page(
     Extension(identity): Extension<Identity>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    if !is_dev_loopback(&principal)
-        && !has_any_permission(&state, &principal, Permission::PanelLiveopsManage)
-    {
+    if !can_at_network(&principal, Permission::PanelLiveopsManage) {
         return forbidden_page(&state, &identity, "panel.liveops.manage is required");
     }
     let rows: String = state
@@ -3933,11 +4720,20 @@ async fn liveops_page(
             )
         })
         .collect();
+    let rows = if rows.is_empty() {
+        "<tr><td colspan=\"6\" class=\"muted\">No live-ops schedules configured yet.</td></tr>"
+            .to_string()
+    } else {
+        rows
+    };
     let content = format!(
         "<header class=\"page-head\"><h1>Live-Ops Scheduler</h1><p class=\"muted\">Typed actions only · timezone validated · revisioned cancel · never arbitrary commands</p></header>\
 <section class=\"card\"><table class=\"data-table\"><thead><tr><th>Schedule</th><th>Server</th><th>At</th><th>Timezone</th><th>Action</th><th>Status</th></tr></thead><tbody>{rows}</tbody></table></section>"
     );
-    render(&state, &identity, "Live-Ops", "reports", &content).into_response()
+    render(
+        &state, &identity, &principal, "Live-Ops", "liveops", &content,
+    )
+    .into_response()
 }
 
 async fn api_reports(
@@ -3945,9 +4741,7 @@ async fn api_reports(
     Extension(principal): Extension<Principal>,
     Query(query): Query<ReportsQuery>,
 ) -> Response {
-    if !is_dev_loopback(&principal)
-        && !has_any_permission(&state, &principal, Permission::PanelReportsRead)
-    {
+    if !has_any_permission(&state, &principal, Permission::PanelReportsRead) {
         return api_error(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -3957,13 +4751,12 @@ async fn api_reports(
     let now = now_ms();
     let mut reports = state.reports();
     reports.retain(|r| {
-        is_dev_loopback(&principal)
-            || can_at_server(
-                &state,
-                &principal,
-                Permission::PanelReportsRead,
-                &r.server_id,
-            )
+        can_at_server(
+            &state,
+            &principal,
+            Permission::PanelReportsRead,
+            &r.server_id,
+        )
     });
     if let Some(s) = &query.state {
         reports.retain(|r| r.state.as_str() == s.as_str());
@@ -4000,14 +4793,12 @@ async fn api_report_detail(
     let Some(report) = state.report(&report_id) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "unknown report");
     };
-    if !is_dev_loopback(&principal)
-        && !can_at_server(
-            &state,
-            &principal,
-            Permission::PanelReportsRead,
-            &report.server_id,
-        )
-    {
+    if !can_at_server(
+        &state,
+        &principal,
+        Permission::PanelReportsRead,
+        &report.server_id,
+    ) {
         return api_error(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -4026,9 +4817,7 @@ async fn api_anticheat(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    if !is_dev_loopback(&principal)
-        && !has_any_permission(&state, &principal, Permission::PanelAnticheatRead)
-    {
+    if !has_any_permission(&state, &principal, Permission::PanelAnticheatRead) {
         return api_error(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -4039,13 +4828,12 @@ async fn api_anticheat(
         .anticheat_groups()
         .into_iter()
         .filter(|g| {
-            is_dev_loopback(&principal)
-                || can_at_server(
-                    &state,
-                    &principal,
-                    Permission::PanelAnticheatRead,
-                    &g.server_id,
-                )
+            can_at_server(
+                &state,
+                &principal,
+                Permission::PanelAnticheatRead,
+                &g.server_id,
+            )
         })
         .collect();
     (
@@ -4059,14 +4847,8 @@ async fn api_economy(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    if !is_dev_loopback(&principal)
-        && !has_any_permission(&state, &principal, Permission::PanelEconomyRead)
-    {
-        return api_error(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "panel.economy.read is required",
-        );
+    if let Err(res) = require_network_permission(&principal, Permission::PanelEconomyRead) {
+        return res;
     }
     let health = state.economy_health(now_ms());
     (
@@ -4081,14 +4863,8 @@ async fn api_economy_case(
     Extension(principal): Extension<Principal>,
     Path(case_id): Path<String>,
 ) -> Response {
-    if !is_dev_loopback(&principal)
-        && !has_any_permission(&state, &principal, Permission::PanelEconomyRead)
-    {
-        return api_error(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "panel.economy.read is required",
-        );
+    if let Err(res) = require_network_permission(&principal, Permission::PanelEconomyRead) {
+        return res;
     }
     match state.economy_case(&case_id) {
         Some(case) => (
@@ -4104,14 +4880,8 @@ async fn api_staff(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    if !is_dev_loopback(&principal)
-        && !has_any_permission(&state, &principal, Permission::PanelReportsRead)
-    {
-        return api_error(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "panel.reports.read is required",
-        );
+    if let Err(res) = require_network_permission(&principal, Permission::PanelReportsRead) {
+        return res;
     }
     let view = state.staff_ops(now_ms());
     (
@@ -4125,14 +4895,8 @@ async fn api_appeals(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    if !is_dev_loopback(&principal)
-        && !has_any_permission(&state, &principal, Permission::PanelAppealsHandle)
-    {
-        return api_error(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "panel.appeals.handle is required",
-        );
+    if let Err(res) = require_network_permission(&principal, Permission::PanelAppealsHandle) {
+        return res;
     }
     (
         StatusCode::OK,
@@ -4145,14 +4909,8 @@ async fn api_liveops(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    if !is_dev_loopback(&principal)
-        && !has_any_permission(&state, &principal, Permission::PanelLiveopsManage)
-    {
-        return api_error(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "panel.liveops.manage is required",
-        );
+    if let Err(res) = require_network_permission(&principal, Permission::PanelLiveopsManage) {
+        return res;
     }
     (
         StatusCode::OK,
@@ -4322,6 +5080,46 @@ fn can_read_server(principal: &Principal, server: &crate::state::ServerInfo) -> 
     .is_ok()
 }
 
+fn visible_doctor(
+    state: &AppState,
+    principal: &Principal,
+    server_id: Option<&str>,
+) -> Vec<crate::doctor::Incident> {
+    state
+        .doctor
+        .iter()
+        .filter(|inc| match server_id {
+            Some(sid) => inc.server_id.as_deref() == Some(sid),
+            None => match inc.server_id.as_deref() {
+                Some(sid) => state
+                    .server(sid)
+                    .is_some_and(|s| can_read_server(principal, s)),
+                None => true,
+            },
+        })
+        .cloned()
+        .collect()
+}
+
+fn visible_doctor_for_node(
+    state: &AppState,
+    principal: &Principal,
+    node_id: &str,
+) -> Vec<crate::doctor::Incident> {
+    state
+        .doctor
+        .iter()
+        .filter(|inc| {
+            inc.server_id.as_deref().is_some_and(|sid| {
+                state
+                    .server(sid)
+                    .is_some_and(|s| s.node_id == node_id && can_read_server(principal, s))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 fn can_read_proxy(principal: &Principal, proxy_id: &str) -> bool {
     crate::rbac::authorize(
         &principal.grants,
@@ -4340,7 +5138,7 @@ fn forbidden_page(state: &AppState, identity: &Identity, message: &str) -> Respo
     );
     (
         StatusCode::FORBIDDEN,
-        render(state, identity, "Forbidden", "", &content),
+        render_restricted(state, identity, "Forbidden", &content),
     )
         .into_response()
 }
@@ -4387,12 +5185,23 @@ async fn proxy_page(
         .into_iter()
         .filter(|p| can_read_proxy(&principal, &p.state.proxy_id))
         .collect();
+    if !can_at_network(&principal, Permission::PanelProxyRead) && proxies.is_empty() {
+        return forbidden_page(&state, &identity, "panel.proxy.read is required");
+    }
     let content = format!(
         "<header class=\"page-head\"><h1>Proxy Control Room</h1><p class=\"muted\">Typed Velocity/Waterfall adapter state through the node agent. No YAML/config files are rewritten; every mutation is revisioned, reason-gated and audited.</p></header>\
 {}",
         html::render_proxy_control_room(&proxies, now)
     );
-    render(&state, &identity, "Proxy Control Room", "proxy", &content).into_response()
+    render(
+        &state,
+        &identity,
+        &principal,
+        "Proxy Control Room",
+        "proxy",
+        &content,
+    )
+    .into_response()
 }
 
 async fn restarts_page(
@@ -4415,7 +5224,15 @@ async fn restarts_page(
 {}",
         html::render_rolling_restarts(&runs, now_ms())
     );
-    render(&state, &identity, "Rolling Restarts", "restarts", &content).into_response()
+    render(
+        &state,
+        &identity,
+        &principal,
+        "Rolling Restarts",
+        "restarts",
+        &content,
+    )
+    .into_response()
 }
 
 // ─── JSON API ──────────────────────────────────────────────────────────────
@@ -4505,7 +5322,7 @@ async fn api_health(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
         "version": env!("CARGO_PKG_VERSION"),
         "build_hash": state.build_hash,
         "read_only": true,
-        "mode": "E1a",
+        "mode": "rbac",
         "rss_kib": host::current_rss_kib(),
         "uptime_secs": (now_ms().saturating_sub(state.started_at_ms)) / 1000,
     }))

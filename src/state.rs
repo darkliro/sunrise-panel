@@ -704,6 +704,17 @@ impl AppState {
             .economy_case(case_id)
     }
 
+    pub fn backups(&self) -> Vec<crate::mutations::BackupRecord> {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        let mut rows: Vec<_> = guard.backups().cloned().collect();
+        rows.sort_by(|a, b| {
+            b.created_at_ms
+                .cmp(&a.created_at_ms)
+                .then(a.backup_id.cmp(&b.backup_id))
+        });
+        rows
+    }
+
     pub fn staff_ops(&self, now: u64) -> crate::e1e::StaffOpsView {
         self.mutations
             .lock()

@@ -125,53 +125,136 @@ fn health_badge(h: HealthStatus, text: &str) -> String {
     badge(h.label(), text)
 }
 
+#[derive(Debug, Clone)]
+pub struct NavItem {
+    pub key: &'static str,
+    pub href: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NavGroup {
+    pub label: &'static str,
+    pub items: Vec<NavItem>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PageChrome {
+    pub role_label: String,
+    pub scope_label: String,
+    pub nav_groups: Vec<NavGroup>,
+    pub servers: Vec<(String, String)>,
+    pub current_server: Option<String>,
+    pub active_tab: &'static str,
+    pub subnav: Vec<NavItem>,
+}
+
+fn render_nav_groups(groups: &[NavGroup], active: &str) -> String {
+    let mut out = String::new();
+    for group in groups {
+        out.push_str(&format!(
+            "<div class=\"nav-group\"><h2 class=\"nav-group-label\">{}</h2>",
+            esc(group.label)
+        ));
+        for item in &group.items {
+            let is_active = item.key == active;
+            let cls = if is_active {
+                "nav-link is-active"
+            } else {
+                "nav-link"
+            };
+            let cur = if is_active {
+                " aria-current=\"page\""
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "<a class=\"{cls}\" href=\"{}\"{cur}>{}</a>",
+                esc(&item.href),
+                esc(&item.label)
+            ));
+        }
+        out.push_str("</div>");
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn page(
     title: &str,
     active: &str,
     identity: &Identity,
+    chrome: &PageChrome,
     build_hash: &str,
     rss_kib: u64,
     now_ms: u64,
     tls_mode: &str,
-    nav_server: Option<&str>,
-    nav_node: Option<&str>,
     content: &str,
 ) -> String {
-    let server = nav_server.unwrap_or("smp-main");
-    let node = nav_node.unwrap_or("pc-fixe");
-    let nav = [
-        ("flight", "/", "Flight"),
-        ("nodes", &format!("/nodes/{node}"), "Nodes"),
-        ("servers", &format!("/servers/{server}"), "Servers"),
-        ("console", &format!("/servers/{server}/console"), "Console"),
-        ("chunks", &format!("/servers/{server}/chunks"), "Chunks"),
-        ("panels", "/panels", "Panels"),
-        ("proxy", "/proxy", "Proxy"),
-        ("restarts", "/restarts", "Restarts"),
-        ("audit", "/audit", "Audit"),
-        ("reports", "/reports", "Reports"),
-        ("economy", "/economy", "Economy"),
-        ("staff", "/staff", "Staff"),
-        ("plugins", "/plugins", "Plugins"),
-    ];
-    let mut nav_html = String::new();
-    for (key, href, label) in nav {
-        let cls = if key == active {
-            "nav-link is-active"
-        } else {
-            "nav-link"
-        };
-        let cur = if key == active {
-            " aria-current=\"page\""
-        } else {
-            ""
-        };
-        nav_html.push_str(&format!(
-            "<a class=\"{cls}\" href=\"{}\"{cur}>{label}</a>",
-            esc(href)
-        ));
+    let nav_html = render_nav_groups(&chrome.nav_groups, active);
+    let mut server_bar = String::new();
+    if let Some(current) = &chrome.current_server {
+        let mut options = String::new();
+        let mut found = false;
+        for (id, label) in &chrome.servers {
+            let selected = id == current;
+            found |= selected;
+            options.push_str(&format!(
+                "<option value=\"{}\"{}>{}</option>",
+                esc(id),
+                if selected { " selected" } else { "" },
+                esc(label)
+            ));
+        }
+        if !found {
+            options.push_str(&format!(
+                "<option value=\"{}\" selected>{}</option>",
+                esc(current),
+                esc(current)
+            ));
+        }
+        let mut subnav = String::new();
+        for tab in &chrome.subnav {
+            let is_active = tab.key == chrome.active_tab;
+            let cls = if is_active {
+                "nav-link is-active"
+            } else {
+                "nav-link"
+            };
+            let cur = if is_active {
+                " aria-current=\"page\""
+            } else {
+                ""
+            };
+            subnav.push_str(&format!(
+                "<a class=\"{cls}\" href=\"{}\"{cur}>{}</a>",
+                esc(&tab.href),
+                esc(&tab.label)
+            ));
+        }
+        server_bar = format!(
+            "<div class=\"server-bar\"><label class=\"server-switcher\"><span>Server</span>\
+<select data-server-switcher aria-label=\"Switch server\">{options}</select></label>\
+<nav class=\"server-subnav\" aria-label=\"Server sections\">{subnav}</nav></div>"
+        );
     }
+    let mobile_nav = if nav_html.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<details class=\"mobile-nav\"><summary>Navigation</summary><nav class=\"mobile-nav-groups\" aria-label=\"Mobile primary\">{nav_html}</nav></details>"
+        )
+    };
+    let role_label = if chrome.role_label.is_empty() {
+        "viewer"
+    } else {
+        chrome.role_label.as_str()
+    };
+    let scope_label = if chrome.scope_label.is_empty() {
+        "none"
+    } else {
+        chrome.scope_label.as_str()
+    };
     format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
@@ -185,7 +268,8 @@ pub fn page(
 <header class=\"topbar\">\n\
   <div class=\"brand\"><span class=\"brand-mark\" aria-hidden=\"true\">☀</span> sunrise-panel</div>\n\
   <div class=\"topbar-meta\">\n\
-    <span class=\"pill pill-readonly\">Read-only mode (E1a)</span>\n\
+    <span class=\"pill pill-role\">Role: {role}</span>\n\
+    <span class=\"pill pill-scope\">Scope: {scope}</span>\n\
     <span class=\"pill\" data-live=\"rss\">{rss} MiB RSS</span>\n\
     <span class=\"pill\">{tls}</span>\n\
     <span class=\"pill\">{who} · {src}</span>\n\
@@ -193,12 +277,11 @@ pub fn page(
 </header>\n\
 <div class=\"shell\">\n\
 <nav class=\"rail\" aria-label=\"Primary\">{nav}</nav>\n\
-<main id=\"main\" class=\"content\">{content}</main>\n\
+<main id=\"main\" class=\"content\">{mobile_nav}{server_bar}{content}</main>\n\
 </div>\n\
-<nav class=\"tabbar\" aria-label=\"Mobile primary\">{nav_tab}</nav>\n\
 <footer class=\"footer\">\n\
   <span>sunrise-panel {ver} · build <code>{build}</code></span>\n\
-  <span>Read-only mode (E1a) · zero mutating routes · server time {ts}</span>\n\
+  <span>Read-only observability · role {role} · scope {scope} · server time {ts}</span>\n\
   <span>Served from local state · <a href=\"/api/v1/health\">health</a></span>\n\
 </footer>\n\
 </body>\n</html>\n",
@@ -207,8 +290,11 @@ pub fn page(
         tls = esc(tls_mode),
         who = clean(&identity.display_name, 64),
         src = esc(identity.source_label()),
+        role = esc(role_label),
+        scope = esc(scope_label),
         nav = nav_html,
-        nav_tab = nav_html,
+        mobile_nav = mobile_nav,
+        server_bar = server_bar,
         ver = env!("CARGO_PKG_VERSION"),
         build = esc(build_hash),
         ts = esc(&fmt_ts(now_ms)),
@@ -482,7 +568,7 @@ pub fn inventory_grid_html(grid: &InventoryGrid) -> String {
     format!(
         "<div class=\"inv-wrap\">\
 <div class=\"inv-meta\"><span>{container}</span>{source_badge}<span class=\"muted\">{source_detail}</span>\
-<span class=\"muted\">capacity {}/{} · host-enforced read-only (no edit controls in E1a)</span></div>\
+<span class=\"muted\">capacity {}/{} · host-enforced read-only (no edit controls)</span></div>\
 <ol class=\"inv-grid\" aria-label=\"{} inventory slots ({} slots)\">{slots}</ol></div>",
         grid.capacity,
         wire::MAX_INVENTORY_SLOTS,
@@ -618,6 +704,12 @@ pub fn render_widget(w: &wire::PanelWidget, server_id: &str, now_ms: u64) -> Str
                 ));
             }
             let mut rows = String::new();
+            if t.rows.is_empty() {
+                rows.push_str(&format!(
+                    "<tr><td colspan=\"{}\" class=\"muted\">No rows in this panel page.</td></tr>",
+                    t.columns.len().max(1)
+                ));
+            }
             for row in &t.rows {
                 rows.push_str("<tr>");
                 for cell in &row.cells {
@@ -646,6 +738,11 @@ pub fn render_widget(w: &wire::PanelWidget, server_id: &str, now_ms: u64) -> Str
         }
         wire::PanelWidget::TimelineDiff(t) => {
             let mut rows = String::new();
+            if t.entries.is_empty() {
+                rows.push_str(
+                    "<tr><td colspan=\"5\" class=\"muted\">No timeline entries.</td></tr>",
+                );
+            }
             for e in &t.entries {
                 let diff = e
                     .diff
@@ -864,6 +961,9 @@ pub fn render_host_guardian(
         ),
     };
     let mut dir_rows = String::new();
+    if dirs.is_empty() {
+        dir_rows.push_str("<tr><td colspan=\"4\" class=\"muted\">No directory paths configured for this node.</td></tr>");
+    }
     for d in dirs {
         match (&d.bytes, &d.error) {
             (Some(b), _) => dir_rows.push_str(&format!(
@@ -1202,12 +1302,17 @@ pub fn render_fleet(nodes: &[FleetNodeView], now_ms: u64) -> String {
 
 pub fn render_proxy_control_room(proxies: &[ProxyView], now_ms: u64) -> String {
     if proxies.is_empty() {
-        return "<section class=\"card\"><p class=\"muted\">No proxy registered in your scope.</p></section>".into();
+        return "<section class=\"card\"><p class=\"empty-state\">No proxy registered in your scope.</p></section>".into();
     }
     let mut out = String::new();
     for p in proxies {
         let state = &p.state;
         let mut rows = String::new();
+        if state.backends.is_empty() {
+            rows.push_str(
+                "<tr><td colspan=\"7\" class=\"muted\">No backends configured.</td></tr>",
+            );
+        }
         for b in &state.backends {
             let remaining = b
                 .drain_remaining_secs(now_ms)

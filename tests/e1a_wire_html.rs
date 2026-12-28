@@ -437,7 +437,9 @@ async fn e1a_no_raw_html_js_xss() {
     assert!(body.contains("Flight Board"));
     assert!(body.contains("Host &amp; Disk Guardian"));
     assert!(body.contains("Server Doctor"));
-    assert!(body.contains("Read-only mode (E1a)"));
+    assert!(body.contains("Role: Viewer"));
+    assert!(body.contains("Scope: network"));
+    assert!(!body.contains("E1a"));
     assert!(body.contains("/static/app.css"));
     assert!(!body.contains("<script>"));
     assert!(!body.contains("style=\""));

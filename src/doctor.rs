@@ -36,6 +36,8 @@ pub struct Incident {
     pub title: String,
     pub summary: String,
     pub artifact: String,
+    #[serde(default)]
+    pub server_id: Option<String>,
     pub available: bool,
     pub reason: Option<String>,
     pub evidence_href: Option<String>,
@@ -158,6 +160,7 @@ pub fn scan_crash_dir(dir: &Path, hints: &[TimelineHint]) -> Vec<Incident> {
             title: "Crash artifact directory unavailable".into(),
             summary: format!("cannot read {}", dir.display()),
             artifact: dir.display().to_string(),
+            server_id: None,
             available: false,
             reason: Some("directory unreadable".into()),
             evidence_href: None,
@@ -188,6 +191,7 @@ pub fn scan_crash_dir(dir: &Path, hints: &[TimelineHint]) -> Vec<Incident> {
                 title: kind.label().to_string(),
                 summary,
                 artifact: name,
+                server_id: None,
                 available: true,
                 reason: None,
                 evidence_href: Some(format!("/evidence/{id}")),
@@ -201,6 +205,7 @@ pub fn scan_crash_dir(dir: &Path, hints: &[TimelineHint]) -> Vec<Incident> {
                 title: "Corrupt crash artifact".into(),
                 summary: reason.clone(),
                 artifact: name,
+                server_id: None,
                 available: false,
                 reason: Some(reason),
                 evidence_href: None,
@@ -213,28 +218,35 @@ pub fn scan_crash_dir(dir: &Path, hints: &[TimelineHint]) -> Vec<Incident> {
 }
 
 pub fn fixture_incidents(now_ms: u64) -> Vec<Incident> {
-    let mk =
-        |id: &str, kind: IncidentKind, sev: &str, ago_ms: u64, summary: &str, corr: Vec<&str>| {
-            Incident {
-                id: id.into(),
-                kind,
-                severity: sev.into(),
-                ts_ms: now_ms.saturating_sub(ago_ms),
-                title: kind.label().to_string(),
-                summary: summary.into(),
-                artifact: format!("fixture-{id}.log"),
-                available: true,
-                reason: None,
-                evidence_href: Some(format!("/evidence/{id}")),
-                correlations: corr.into_iter().map(str::to_string).collect(),
-            }
-        };
+    let mk = |id: &str,
+              kind: IncidentKind,
+              sev: &str,
+              ago_ms: u64,
+              server_id: &str,
+              summary: &str,
+              corr: Vec<&str>| {
+        Incident {
+            id: id.into(),
+            kind,
+            severity: sev.into(),
+            ts_ms: now_ms.saturating_sub(ago_ms),
+            title: kind.label().to_string(),
+            summary: summary.into(),
+            artifact: format!("fixture-{id}.log"),
+            server_id: Some(server_id.to_string()),
+            available: true,
+            reason: None,
+            evidence_href: Some(format!("/evidence/{id}")),
+            correlations: corr.into_iter().map(str::to_string).collect(),
+        }
+    };
     vec![
         mk(
             "0195f1f2-0000-7000-8000-00000000a001",
             IncidentKind::PanicWatchdog,
             "warn",
             3 * 60 * 1000,
+            "smp-main",
             "Server thread watchdog stall 214ms; backup started 14:31 correlated with disk I/O saturation",
             vec!["backup started (14:31)", "disk I/O saturation"],
         ),
@@ -243,6 +255,7 @@ pub fn fixture_incidents(now_ms: u64) -> Vec<Incident> {
             IncidentKind::JvmCrash,
             "crit",
             26 * 60 * 60 * 1000,
+            "smp-main",
             "hs_err_pid1841.log: SIGSEGV in C2 compiler thread during chunk unload",
             vec!["config edit: view-distance 12 -> 16"],
         ),
@@ -251,6 +264,7 @@ pub fn fixture_incidents(now_ms: u64) -> Vec<Incident> {
             IncidentKind::OomKill,
             "crit",
             3 * 24 * 60 * 60 * 1000,
+            "events",
             "oom-kill: Killed process 2210 (java) total-vm:9.4G anon-rss:7.8G",
             vec!["backup archive started"],
         ),

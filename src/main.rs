@@ -15,7 +15,7 @@ use sunrise_panel::wire;
 use sunrise_panel::{VERSION, build_hash};
 
 fn usage() -> &'static str {
-    "sunrise-panel — read-only control plane for Sunrise Minecraft networks (E1a)
+    "sunrise-panel — control plane for Sunrise Minecraft networks
 
 USAGE:
   sunrise-panel serve [--bind ADDR] [--data-dir DIR] [--dev] [--fixtures]
@@ -105,10 +105,7 @@ fn run(raw: Vec<String>) -> Result<(), String> {
     }
     let mut args = raw;
     if args[0] == "version" || args[0] == "--version" || args[0] == "-V" {
-        println!(
-            "sunrise-panel {VERSION} (read-only E1a, build {})",
-            build_hash()
-        );
+        println!("sunrise-panel {VERSION} (build {})", build_hash());
         return Ok(());
     }
     // Allow --config to appear before or after the command.
@@ -150,7 +147,9 @@ fn run(raw: Vec<String>) -> Result<(), String> {
             match sub.as_str() {
                 "issue" => {
                     if !take_flag(&mut args, "--read-only") {
-                        return Err("E1a only permits read-only tokens: pass --read-only".into());
+                        return Err(
+                            "read-only mode requires a read-only token: pass --read-only".into(),
+                        );
                     }
                     let name = take_opt(&mut args, "--name").ok_or("--name NAME is required")?;
                     ensure_no_extra(&args)?;
@@ -199,9 +198,8 @@ fn run(raw: Vec<String>) -> Result<(), String> {
             ensure_no_extra(&args)?;
             let payload = AlertPayload {
                 title: "Sunrise panel alert test".into(),
-                body:
-                    "Test notification from sunrise-panel (read-only E1a). No secrets are included."
-                        .into(),
+                body: "Test notification from sunrise-panel (read-only). No secrets are included."
+                    .into(),
                 severity: "warn".into(),
                 source: "sunrise-panel alert test".into(),
                 ts_ms: now_ms(),
@@ -313,7 +311,7 @@ fn serve(state: Arc<AppState>, bind_addr: SocketAddr) -> Result<(), String> {
         });
         let router = routes::app(state.clone());
         println!(
-            "sunrise-panel {VERSION} listening on http://{local} (strictly read-only E1a, dev_mode={}, fixtures={})",
+            "sunrise-panel {VERSION} listening on http://{local} (strictly read-only, dev_mode={}, fixtures={})",
             state.cfg.dev_mode, state.cfg.fixtures
         );
         let _ = std::io::stdout().flush();

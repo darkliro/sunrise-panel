@@ -1,4 +1,4 @@
-// Read-only progressive enhancement: SSE live values and console log tail.
+// Read-only progressive enhancement: SSE live values, console tail, server switcher.
 // DOM is built exclusively with createElement/textContent; no third-party code.
 (function () {
   "use strict";
@@ -62,13 +62,27 @@
     };
   }
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", function () {
-      connectRss();
-      connectConsole();
-    });
-  } else {
+  function connectServerSwitcher() {
+    var selects = document.querySelectorAll("[data-server-switcher]");
+    for (var i = 0; i < selects.length; i++) {
+      (function (sel) {
+        sel.addEventListener("change", function () {
+          if (!sel.value) return;
+          window.location.href = "/servers/" + encodeURIComponent(sel.value);
+        });
+      })(selects[i]);
+    }
+  }
+
+  function init() {
     connectRss();
     connectConsole();
+    connectServerSwitcher();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
   }
 })();

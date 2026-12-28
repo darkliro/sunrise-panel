@@ -116,7 +116,9 @@ async fn e1a_bearer_readonly_token_authenticates() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("token:viewer"));
     assert!(body.contains("bearer-token"));
-    assert!(body.contains("Read-only mode (E1a)"));
+    assert!(body.contains("Role: Viewer"));
+    assert!(body.contains("Scope: network"));
+    assert!(!body.contains("E1a"));
 
     let mut req = request("GET", "/api/v1/flight");
     req.headers_mut().insert(

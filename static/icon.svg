@@ -1,6 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="sunrise-panel">
-  <rect width="128" height="128" rx="22" fill="#0b1016"/>
-  <circle cx="64" cy="70" r="26" fill="#f5b942"/>
-  <path d="M18 86h92" stroke="#7cc4ff" stroke-width="6" stroke-linecap="round"/>
-  <path d="M64 18v14M36 28l8 12M92 28l-8 12M20 52l13 6M108 52l-13 6" stroke="#f5b942" stroke-width="6" stroke-linecap="round"/>
+  <defs>
+    <linearGradient id="dawn-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#232945"/>
+      <stop offset="1" stop-color="#0f1221"/>
+    </linearGradient>
+    <linearGradient id="dawn-sun" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f97316"/>
+      <stop offset="1" stop-color="#fbbf24"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="24" fill="url(#dawn-bg)"/>
+  <circle cx="64" cy="64" r="42" fill="#f97316" opacity="0.12"/>
+  <circle cx="64" cy="64" r="27" fill="url(#dawn-sun)"/>
+  <path d="M18 86h92" stroke="#fbbf24" stroke-width="6" stroke-linecap="round"/>
+  <path d="M64 16v14M34 27l8 12M94 27l-8 12M18 52l13 6M110 52l-13 6" stroke="#f97316" stroke-width="6" stroke-linecap="round"/>
 </svg>
