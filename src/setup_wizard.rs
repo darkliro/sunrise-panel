@@ -1451,7 +1451,38 @@ async fn not_found() -> Response {
 async fn setup_css() -> Response {
     (
         [("content-type", "text/css; charset=utf-8")],
-        ":root{font-family:system-ui,sans-serif;color:#17202a;background:#f7f9fb}body{margin:0}main{max-width:960px;margin:0 auto;padding:1.5rem}h1,h2{color:#0b3d2e}.card{background:#fff;border:1px solid #d7e0e8;border-radius:8px;padding:1rem;margin:1rem 0}.steps{display:flex;gap:.5rem;flex-wrap:wrap;padding:0;list-style:none}.steps li{padding:.25rem .5rem;border-radius:4px;background:#e8eef3}.steps li.current{background:#0b6b4f;color:#fff}label{display:block;margin:.5rem 0}input[type=text],input[type=number],select,textarea{width:100%;padding:.4rem;box-sizing:border-box}button{background:#0b6b4f;color:#fff;border:0;border-radius:4px;padding:.5rem 1rem;cursor:pointer}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:.5rem}code{background:#eef2f6;padding:.1rem .25rem;border-radius:3px}",
+        ":root{--bg:#0f1221;--surface:#171b2e;--surface-2:#1f253d;--border:#29304d;--text:#f8fafc;--muted:#94a3b8;--accent:#f97316;--accent-2:#fbbf24;--accent-soft:rgba(249,115,22,.12);font-family:'Inter',system-ui,-apple-system,sans-serif;color:var(--text);background:var(--bg)}\
+*{box-sizing:border-box}\
+body{margin:0;min-height:100vh;background:radial-gradient(ellipse 85% 42% at 50% -8%,rgba(249,115,22,.22),rgba(251,191,36,.08) 42%,transparent 72%),var(--bg);color:var(--text);line-height:1.5}\
+main{max-width:1040px;margin:0 auto;padding:2rem 1.25rem 3rem}\
+h1{margin:0 0 1rem;font-size:1.9rem;font-weight:800;letter-spacing:-.02em;background:linear-gradient(90deg,#fff7ed 0%,#fdba74 55%,#f97316 100%);-webkit-background-clip:text;background-clip:text;color:transparent}\
+h2{margin:0 0 1rem;font-size:1.25rem;font-weight:700;color:#fff7ed}\
+h3{margin:1.25rem 0 .5rem;font-size:1rem;color:#fdba74}\
+a{color:#fb923c;text-decoration:none}a:hover{text-decoration:underline}\
+p{color:var(--muted);margin:.4rem 0}strong{color:var(--text)}\
+.card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:1.25rem 1.4rem;margin:1rem 0;box-shadow:0 10px 30px rgba(0,0,0,.25)}\
+.steps{display:flex;gap:.5rem;flex-wrap:wrap;padding:0;margin:0 0 1.25rem;list-style:none}\
+.steps li{padding:.38rem .75rem;border-radius:999px;font-size:.85rem;font-weight:600;background:var(--surface);border:1px solid var(--border);color:var(--muted)}\
+.steps li.current{background:linear-gradient(135deg,var(--accent),var(--accent-2));border-color:transparent;color:#0f1221}\
+label{display:block;margin:.65rem 0;font-size:.92rem;color:var(--text)}\
+input[type=text],input[type=number],input[type=file],select,textarea{width:100%;margin-top:.3rem;padding:.55rem .7rem;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font:inherit}\
+input[type=text]:focus,input[type=number]:focus,select:focus,textarea:focus{outline:2px solid var(--accent);outline-offset:1px}\
+input[type=checkbox]{accent-color:var(--accent);width:1rem;height:1rem;flex-shrink:0}\
+button{margin-top:.75rem;background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#0f1221;font-weight:700;border:0;border-radius:8px;padding:.6rem 1.2rem;cursor:pointer;font-size:.92rem;transition:filter .15s ease}\
+button:hover{filter:brightness(1.08)}\
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(235px,1fr));gap:.65rem;margin:.75rem 0 1rem}\
+.plugin-card{display:flex;align-items:flex-start;gap:.6rem;margin:0;padding:.65rem .75rem;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);cursor:pointer;min-width:0;overflow:hidden;transition:border-color .15s ease,background .15s ease}\
+.plugin-card:hover{border-color:#fb923c}\
+.plugin-card:has(input:checked){border-color:var(--accent);background:var(--accent-soft)}\
+.plugin-meta{display:flex;flex-direction:column;gap:.15rem;min-width:0;overflow:hidden}\
+.plugin-name{font-weight:600;font-size:.9rem;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
+.plugin-ver{font-size:.76rem;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
+.muted{color:var(--muted);font-size:.82rem}\
+.toggle-row{display:flex;gap:1.25rem;flex-wrap:wrap;margin:.75rem 0 .25rem}\
+.toggle-row label{display:inline-flex;align-items:center;gap:.45rem;margin:0;cursor:pointer}\
+code,pre{background:#0b0e1a;border:1px solid var(--border);border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}\
+code{padding:.12rem .35rem;font-size:.85em;color:#fdba74}\
+pre{padding:.85rem;overflow-x:auto;font-size:.82rem;color:#e2e8f0}",
     )
         .into_response()
 }
@@ -1529,13 +1560,15 @@ fn wizard_page_inner(w: &SetupWizard, headers: &HeaderMap) -> Result<Response, W
                     } else {
                         ""
                     };
+                    let short_sha: String = p.sha256.chars().take(8).collect();
                     format!(
-                        "<label><input type=\"checkbox\" name=\"plugins\" value=\"{}\"{}> {} <span class=\"muted\">v{} — {}</span></label>",
+                        "<label class=\"plugin-card\" title=\"SHA-256: {}\"><input type=\"checkbox\" name=\"plugins\" value=\"{}\"{}><span class=\"plugin-meta\"><span class=\"plugin-name\">{}</span><span class=\"plugin-ver\">v{} · {}…</span></span></label>",
+                        esc(&p.sha256),
                         esc(&p.id),
                         checked,
                         esc(&p.name),
                         esc(&p.version),
-                        esc(&p.sha256)
+                        esc(&short_sha)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1545,8 +1578,10 @@ fn wizard_page_inner(w: &SetupWizard, headers: &HeaderMap) -> Result<Response, W
                  <form method=\"post\" action=\"/wizard/step/2\">\
                  <input type=\"hidden\" name=\"_csrf\" value=\"{csrf_esc}\">\
                  <div class=\"grid\">{plugin_rows}</div>\
+                 <div class=\"toggle-row\">\
                  <label><input type=\"checkbox\" name=\"enable_datapacks\" value=\"true\"{dp}> Enable Datapacks</label>\
                  <label><input type=\"checkbox\" name=\"enable_resource_packs\" value=\"true\"{rp}> Enable Resource Packs</label>\
+                 </div>\
                  <button type=\"submit\">Continue</button></form></section>",
                 dp = if state.enable_datapacks {
                     " checked"
