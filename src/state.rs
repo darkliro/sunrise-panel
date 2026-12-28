@@ -9,8 +9,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::doctor::{self, Incident, TimelineHint};
+use crate::fleet::{
+    self, FleetError, FleetNodeView, GameInstance, HeartbeatAck, NodeHeartbeat, SystemdUnitStatus,
+    fleet_views,
+};
 use crate::host::{DiskForecast, HostCollector, HostSample, forecast_disk};
-use crate::mutations::MutationEngine;
+use crate::mutations::{MutationEngine, MutationError};
+use crate::proxy::ProxyView;
+use crate::rolling::RollingRestartRun;
 use crate::store::{Store, now_ms};
 use crate::wire::InventoryGrid;
 use crate::world::{self, PlayerInfo, WorldCensus};
@@ -323,6 +329,10 @@ impl AppState {
             let _ = std::fs::create_dir_all(&server_root);
             let _ = std::fs::create_dir_all(&config_root);
             engine.configure_roots(server_root, config_root);
+            engine.load_persisted_e1d(&state.store);
+            if fixtures {
+                engine.seed_e1d_fixtures(&state.store, now);
+            }
             for ((server_id, _player), list) in &state.inventories {
                 for (_, grid) in list {
                     let slots = grid.slots.iter().map(|s| s.item.clone()).collect();
@@ -336,7 +346,157 @@ impl AppState {
                 }
             }
         }
+        if fixtures && state.store.mark_seeded("fixtures_e1d_nodes_v1") {
+            seed_node_fixtures(&state, now);
+        }
         Ok(state)
+    }
+
+    pub fn enroll_node(&self, node_id: &str, label: &str) -> Result<(String, String), String> {
+        let (record, secret) = self.store.enroll_node_agent(node_id, label)?;
+        let _ = self.store.append_audit(
+            "system:node-agent",
+            "node.enroll",
+            &format!("node agent {} enrolled", record.node_id),
+            Some(&format!("node:{}", record.node_id)),
+            None,
+            None,
+            &serde_json::json!({ "node_id": record.node_id, "label": record.label }).to_string(),
+        );
+        Ok((record.node_id, secret))
+    }
+
+    pub fn revoke_node(&self, node_id: &str) -> bool {
+        let revoked = self.store.revoke_node_agent(node_id);
+        if revoked {
+            let _ = self.store.append_audit(
+                "system:node-agent",
+                "node.revoke",
+                &format!("node agent {node_id} revoked"),
+                Some(&format!("node:{node_id}")),
+                None,
+                None,
+                &serde_json::json!({ "node_id": node_id, "status": "revoked" }).to_string(),
+            );
+        }
+        revoked
+    }
+
+    pub fn ingest_heartbeat(
+        &self,
+        node_id: &str,
+        signature: Option<&str>,
+        mtls_cn: Option<&str>,
+        body: &[u8],
+    ) -> Result<HeartbeatAck, FleetError> {
+        let ack = fleet::ingest_heartbeat(&self.store, node_id, signature, mtls_cn, body)?;
+        if let Some(stored) = self.store.get_node_heartbeat(&ack.node_id)
+            && let Ok(hb) = serde_json::from_str::<NodeHeartbeat>(&stored.payload)
+        {
+            self.apply_heartbeat_runtime(&hb, ack.last_seen_ms);
+        }
+        Ok(ack)
+    }
+
+    pub fn apply_heartbeat_runtime(&self, hb: &NodeHeartbeat, t_ms: u64) {
+        if let Ok(mut map) = self.runtime.host.lock() {
+            let entry = map.entry(hb.node_id.clone()).or_default();
+            entry.push(HostSample {
+                node_id: hb.node_id.clone(),
+                t_ms,
+                cpu_pct: hb.cpu_pct,
+                steal_pct: hb.steal_pct,
+                ram_used_bytes: hb.ram_used_bytes,
+                ram_total_bytes: hb.ram_total_bytes,
+                swap_used_bytes: hb.swap_used_bytes,
+                swap_total_bytes: hb.swap_total_bytes,
+                disk_used_bytes: hb.disk_used_bytes,
+                disk_total_bytes: hb.disk_total_bytes,
+                disk_used_inodes: hb.disk_used_inodes,
+                disk_total_inodes: hb.disk_total_inodes,
+                nvme_util_pct: hb.nvme_util_pct,
+                load_1: hb.load_1,
+            });
+            if entry.len() > MAX_HOST_SAMPLES {
+                let excess = entry.len() - MAX_HOST_SAMPLES;
+                entry.drain(0..excess);
+            }
+        }
+    }
+
+    pub fn fleet_nodes(&self) -> Vec<FleetNodeView> {
+        fleet_views(self, now_ms())
+    }
+
+    pub fn fleet_node(&self, node_id: &str) -> Option<FleetNodeView> {
+        fleet_views(self, now_ms())
+            .into_iter()
+            .find(|n| n.node_id == node_id)
+    }
+
+    pub fn proxy_views(&self) -> Vec<ProxyView> {
+        let now = now_ms();
+        let fleet = fleet_views(self, now);
+        let mut views = {
+            let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+            guard.proxy_views(now)
+        };
+        for view in &mut views {
+            if let Some(node_id) = &view.state.node_id
+                && let Some(node) = fleet.iter().find(|n| n.node_id == *node_id)
+                && (node.stale || node.revoked)
+            {
+                view.stale = true;
+                view.actions_disabled = true;
+                view.stale_reason = node.stale_reason.clone();
+            }
+        }
+        views
+    }
+
+    pub fn proxy_view(&self, proxy_id: &str) -> Option<ProxyView> {
+        self.proxy_views()
+            .into_iter()
+            .find(|p| p.state.proxy_id == proxy_id)
+    }
+
+    pub fn rolling_runs(&self) -> Vec<RollingRestartRun> {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.rolling_runs()
+    }
+
+    pub fn rolling_run(&self, run_id: &str) -> Option<RollingRestartRun> {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.rolling_run(run_id)
+    }
+
+    pub fn set_rolling_probe(&self, server_id: &str, reason: Option<&str>) {
+        let mut guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.set_rolling_probe(server_id, reason);
+    }
+
+    pub fn advance_rolling_run(&self, run_id: &str) -> Result<RollingRestartRun, MutationError> {
+        let mut guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        let mut engine = std::mem::take(&mut *guard);
+        let res = engine.advance_rolling_run(&self.store, run_id, now_ms());
+        *guard = engine;
+        res
+    }
+
+    pub fn advance_rolling_runs(&self) -> Vec<RollingRestartRun> {
+        let run_ids: Vec<String> = self
+            .rolling_runs()
+            .into_iter()
+            .filter(|r| r.status == "running")
+            .map(|r| r.run_id)
+            .collect();
+        let mut out = Vec::new();
+        for id in run_ids {
+            if let Ok(run) = self.advance_rolling_run(&id) {
+                out.push(run);
+            }
+        }
+        out
     }
 
     pub fn server(&self, id: &str) -> Option<&ServerInfo> {
@@ -392,6 +552,7 @@ impl AppState {
     pub fn background_tick(&self) {
         let now = now_ms();
         let seq = self.tick_seq.fetch_add(1, Ordering::Relaxed);
+        let _ = self.advance_rolling_runs();
         let host_targets: Vec<(String, bool)> = self
             .nodes
             .iter()
@@ -481,6 +642,95 @@ impl AppState {
             .and_then(|s| self.node(&s.node_id))
             .into_iter()
             .collect()
+    }
+}
+
+fn seed_node_fixtures(state: &AppState, now: u64) {
+    for (node_id, label, unit, server_id, players, tps) in [
+        (
+            "pc-fixe",
+            "pc-fixe (this host)",
+            "sunrise-smp.service",
+            "smp-main",
+            2u32,
+            19.4f64,
+        ),
+        (
+            "node-eu-1",
+            "node-eu-1",
+            "sunrise-events.service",
+            "events",
+            0u32,
+            18.2f64,
+        ),
+    ] {
+        let secret = state
+            .store
+            .enroll_node_agent(node_id, label)
+            .map(|(_, s)| s)
+            .unwrap_or_else(|_| "fixture-secret".into());
+        let _ = secret;
+        let Some(sample) = state.latest_host(node_id) else {
+            continue;
+        };
+        let hb = NodeHeartbeat {
+            node_id: node_id.to_string(),
+            sent_at_ms: now,
+            cpu_pct: sample.cpu_pct,
+            steal_pct: sample.steal_pct,
+            ram_used_bytes: sample.ram_used_bytes,
+            ram_total_bytes: sample.ram_total_bytes,
+            swap_used_bytes: sample.swap_used_bytes,
+            swap_total_bytes: sample.swap_total_bytes,
+            disk_used_bytes: sample.disk_used_bytes,
+            disk_total_bytes: sample.disk_total_bytes,
+            disk_used_inodes: sample.disk_used_inodes,
+            disk_total_inodes: sample.disk_total_inodes,
+            nvme_util_pct: sample.nvme_util_pct,
+            load_1: sample.load_1,
+            net_rx_bytes_per_sec: if node_id == "pc-fixe" {
+                2_400_000
+            } else {
+                1_100_000
+            },
+            net_tx_bytes_per_sec: if node_id == "pc-fixe" {
+                1_800_000
+            } else {
+                900_000
+            },
+            systemd_units: vec![
+                SystemdUnitStatus {
+                    unit: "sunrise-node-agent.service".into(),
+                    active: true,
+                    state: "active".into(),
+                },
+                SystemdUnitStatus {
+                    unit: unit.into(),
+                    active: node_id != "node-eu-1",
+                    state: if node_id != "node-eu-1" {
+                        "active".into()
+                    } else {
+                        "degraded".into()
+                    },
+                },
+            ],
+            game_instances: vec![GameInstance {
+                server_id: server_id.into(),
+                pid: Some(if node_id == "pc-fixe" { 1841 } else { 2204 }),
+                cpu_pct: if node_id == "pc-fixe" { 38.5 } else { 71.2 },
+                rss_bytes: if node_id == "pc-fixe" {
+                    512 * 1024 * 1024
+                } else {
+                    768 * 1024 * 1024
+                },
+                online_players: Some(players),
+                tps: Some(tps),
+            }],
+            agent_version: Some(crate::VERSION.into()),
+        };
+        if let Ok(payload) = serde_json::to_string(&hb) {
+            let _ = state.store.put_node_heartbeat(node_id, &payload, now, now);
+        }
     }
 }
 

@@ -9,10 +9,11 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, Extension, Path, Query, Request, State};
 use axum::http::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
-use axum::http::{HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -56,8 +57,13 @@ pub const ROUTE_TABLE: &[(&str, &str)] = &[
     ("GET", "/audit/{event_id}"),
     ("GET", "/plugins"),
     ("GET", "/evidence/{id}"),
+    ("GET", "/proxy"),
+    ("GET", "/restarts"),
     ("GET", "/api/v1/health"),
     ("GET", "/api/v1/flight"),
+    ("GET", "/api/v1/fleet"),
+    ("GET", "/api/v1/proxy"),
+    ("GET", "/api/v1/restarts"),
     ("GET", "/api/v1/panels"),
     ("GET", "/api/v1/audit"),
     ("GET", "/api/v1/servers/{server_id}/metrics"),
@@ -99,8 +105,15 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/audit/{event_id}", get(audit_detail_page))
         .route("/plugins", get(plugins_page))
         .route("/evidence/{id}", get(evidence_page))
+        .route("/proxy", get(proxy_page))
+        .route("/restarts", get(restarts_page))
         .route("/api/v1/health", get(api_health))
         .route("/api/v1/flight", get(api_flight))
+        .route("/api/v1/fleet", get(api_fleet))
+        .route("/api/v1/proxy", get(api_proxy))
+        .route("/api/v1/proxies", get(api_proxy))
+        .route("/api/v1/restarts", get(api_restarts))
+        .route("/api/v1/node-agent/heartbeat", post(node_agent_heartbeat))
         .route("/api/v1/panels", get(api_panels))
         .route("/api/v1/audit", get(api_audit))
         .route("/api/v1/previews", post(preview_handler))
@@ -147,6 +160,7 @@ pub fn app(state: Arc<AppState>) -> Router {
 
 fn is_public_path(path: &str) -> bool {
     path == "/healthz"
+        || path == "/api/v1/node-agent/heartbeat"
         || path == "/manifest.webmanifest"
         || path == "/sw.js"
         || path.starts_with("/static/")
@@ -199,11 +213,17 @@ fn is_e1c_mutation_path(path: &str) -> bool {
             && (path.ends_with("/config/preview") || path.ends_with("/permissions/preview")))
 }
 
-/// E1b/E1c POST actions are the only mutating routes; everything else stays closed.
+fn is_e1d_ingest_path(path: &str) -> bool {
+    path == "/api/v1/node-agent/heartbeat"
+}
+
+/// Typed POST action/ingest routes are the only mutating routes; everything else stays closed.
 async fn method_guard(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    if method == Method::POST && (is_e1b_mutation_path(&path) || is_e1c_mutation_path(&path)) {
+    if method == Method::POST
+        && (is_e1b_mutation_path(&path) || is_e1c_mutation_path(&path) || is_e1d_ingest_path(&path))
+    {
         return next.run(request).await;
     }
     if method != Method::GET && method != Method::HEAD {
@@ -881,10 +901,23 @@ async fn files_page(
 async fn flight_board(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
 ) -> Html<String> {
     let now = now_ms();
+    let nodes: Vec<crate::state::NodeInfo> = state
+        .nodes
+        .iter()
+        .filter(|n| can_read_node(&principal, &n.node_id))
+        .cloned()
+        .collect();
+    let servers: Vec<crate::state::ServerInfo> = state
+        .servers
+        .iter()
+        .filter(|s| can_read_server(&principal, s))
+        .cloned()
+        .collect();
     let mut strip = String::from("<div class=\"status-strip\">");
-    for node in &state.nodes {
+    for node in &nodes {
         let latest = state.latest_host(&node.node_id);
         strip.push_str(&format!(
             "<a class=\"status-chip\" href=\"/nodes/{}\">{} <strong>{}</strong><span class=\"muted\">{}</span></a>",
@@ -898,15 +931,13 @@ async fn flight_board(
     }
     strip.push_str("</div>");
 
-    let min_tps = state
-        .servers
+    let min_tps = servers
         .iter()
         .filter_map(|s| state.latest_metric(&s.server_id))
         .map(|m| m.tps)
         .fold(f64::INFINITY, f64::min);
     let p95_mspt = {
-        let mut vals: Vec<f64> = state
-            .servers
+        let mut vals: Vec<f64> = servers
             .iter()
             .filter_map(|s| state.latest_metric(&s.server_id))
             .map(|m| m.mspt)
@@ -914,13 +945,12 @@ async fn flight_board(
         vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         vals.last().copied()
     };
-    let worst_rss = state
-        .servers
+    let worst_rss = servers
         .iter()
         .filter_map(|s| state.latest_metric(&s.server_id))
         .map(|m| m.rss_bytes)
         .max();
-    let primary_node = state.nodes.first().map(|n| n.node_id.clone());
+    let primary_node = nodes.first().map(|n| n.node_id.clone());
     let forecast = primary_node.as_deref().map(|n| state.host_forecast(n));
     let crashes_24h = state
         .doctor
@@ -1002,22 +1032,21 @@ async fn flight_board(
     );
 
     let mut server_cards = String::new();
-    for s in &state.servers {
+    for s in &servers {
         server_cards.push_str(&html::server_card(
             s,
             state.latest_metric(&s.server_id),
             now,
         ));
     }
-    let charts = state
-        .servers
+    let charts = servers
         .first()
         .map(|s| html::metrics_chart_html(&state.metrics_series(&s.server_id), now))
         .unwrap_or_else(|| "<p class=\"muted\">No servers registered yet. Panels light up after node-agent enrollment and bridge discovery.</p>".into());
 
     let dirs = host::dir_usage(&["/srv", "/srv/backups", "/srv/worlds", "/var/log"]);
     let mut host_blocks = String::new();
-    for node in &state.nodes {
+    for node in &nodes {
         let latest = state.latest_host(&node.node_id);
         let f = state.host_forecast(&node.node_id);
         let node_dirs: &[host::DirUsage] = if node.node_id == "pc-fixe" || node.node_id == "local" {
@@ -1033,6 +1062,12 @@ async fn flight_board(
             guardian = html::render_host_guardian(node, latest.as_ref(), &f, node_dirs, now),
         ));
     }
+    let fleet: Vec<crate::fleet::FleetNodeView> = state
+        .fleet_nodes()
+        .into_iter()
+        .filter(|n| can_read_node(&principal, &n.node_id))
+        .collect();
+    let fleet_html = html::render_fleet(&fleet, now);
 
     let mut panel_list = String::new();
     let snapshots = state.store.list_snapshots();
@@ -1075,6 +1110,7 @@ async fn flight_board(
 {strip}{kpi}\
 <section class=\"card\"><div class=\"card-head\"><h2>TimeSeries · TPS / MSPT / RSS</h2><span class=\"muted\">15m–24h window · live via SSE</span></div>{charts}</section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Servers</h2></div><div class=\"server-grid\">{server_cards}</div></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Fleet Health</h2><span class=\"muted\">multi-VPS node agent heartbeats · stale snapshots stay read-only</span></div>{fleet_html}</section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Host &amp; Disk Guardian</h2></div>{host_blocks}</section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Server Doctor</h2><span class=\"muted\">offline crash parsing · read-only</span></div>{doctor}</section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Plugin panels</h2><span class=\"muted\">validated AdminConsoleHost snapshots</span></div><ul class=\"panel-list\">{panel_list}</ul></section>",
@@ -1086,11 +1122,15 @@ async fn flight_board(
 async fn node_detail(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
     Path(node_id): Path<String>,
 ) -> Response {
     let Some(node) = state.node(&node_id) else {
         return not_found_page(&state, &identity, &format!("unknown node {node_id}"));
     };
+    if !can_read_node(&principal, &node_id) {
+        return forbidden_page(&state, &identity, "forbidden: node scope denied");
+    }
     let now = now_ms();
     let latest = state.latest_host(&node_id);
     let forecast = state.host_forecast(&node_id);
@@ -1138,11 +1178,15 @@ async fn node_detail(
 async fn server_detail(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
     Path(server_id): Path<String>,
 ) -> Response {
     let Some(server) = state.server(&server_id) else {
         return not_found_page(&state, &identity, &format!("unknown server {server_id}"));
     };
+    if !can_read_server(&principal, server) {
+        return forbidden_page(&state, &identity, "forbidden: server scope denied");
+    }
     let now = now_ms();
     let series = state.metrics_series(&server_id);
     let charts = html::metrics_chart_html(&series, now);
@@ -1642,7 +1686,212 @@ async fn evidence_page(
     render(&state, &identity, "Evidence", "audit", &content)
 }
 
+fn can_read_node(principal: &Principal, node_id: &str) -> bool {
+    crate::rbac::authorize(
+        &principal.grants,
+        Permission::PanelHostRead,
+        &TargetScope::Node {
+            node_id: node_id.to_string(),
+        },
+    )
+    .is_ok()
+}
+
+fn can_read_server(principal: &Principal, server: &crate::state::ServerInfo) -> bool {
+    crate::rbac::authorize(
+        &principal.grants,
+        Permission::PanelMetricsRead,
+        &TargetScope::Server {
+            server_id: server.server_id.clone(),
+            node_id: Some(server.node_id.clone()),
+        },
+    )
+    .is_ok()
+}
+
+fn can_read_proxy(principal: &Principal, proxy_id: &str) -> bool {
+    crate::rbac::authorize(
+        &principal.grants,
+        Permission::PanelProxyRead,
+        &TargetScope::Proxy {
+            proxy_id: proxy_id.to_string(),
+        },
+    )
+    .is_ok()
+}
+
+fn forbidden_page(state: &AppState, identity: &Identity, message: &str) -> Response {
+    let content = format!(
+        "<section class=\"card\"><h1>403 · Forbidden</h1><p>{}</p><p><a href=\"/\">Back to Flight Board</a></p></section>",
+        html::clean(message, 200)
+    );
+    (
+        StatusCode::FORBIDDEN,
+        render(state, identity, "Forbidden", "", &content),
+    )
+        .into_response()
+}
+
+async fn node_agent_heartbeat(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let node_id = header("x-sunrise-node-id")
+        .or_else(|| header("x-sunrise-client-cert-cn"))
+        .unwrap_or_default();
+    let signature = header("x-sunrise-signature");
+    let mtls_cn = header("x-sunrise-client-cert-cn").or_else(|| header("x-sunrise-mtls-node-id"));
+    match state.ingest_heartbeat(
+        node_id.trim(),
+        signature.as_deref(),
+        mtls_cn.as_deref(),
+        &body,
+    ) {
+        Ok(ack) => (
+            StatusCode::OK,
+            Json(json!({ "schema_version": 1, "ack": ack })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_REQUEST),
+            Json(json!({
+                "schema_version": 1,
+                "code": err.code,
+                "message": err.message,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn proxy_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    let now = now_ms();
+    let proxies: Vec<crate::proxy::ProxyView> = state
+        .proxy_views()
+        .into_iter()
+        .filter(|p| can_read_proxy(&principal, &p.state.proxy_id))
+        .collect();
+    let content = format!(
+        "<header class=\"page-head\"><h1>Proxy Control Room</h1><p class=\"muted\">Typed Velocity/Waterfall adapter state through the node agent. No YAML/config files are rewritten; every mutation is revisioned, reason-gated and audited.</p></header>\
+{}",
+        html::render_proxy_control_room(&proxies, now)
+    );
+    render(&state, &identity, "Proxy Control Room", "proxy", &content).into_response()
+}
+
+async fn restarts_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if crate::rbac::authorize(
+        &principal.grants,
+        Permission::PanelRead,
+        &TargetScope::Network,
+    )
+    .is_err()
+    {
+        return forbidden_page(&state, &identity, "forbidden: panel.read required");
+    }
+    let runs = state.rolling_runs();
+    let content = format!(
+        "<header class=\"page-head\"><h1>Rolling Restarts</h1><p class=\"muted\">Persisted rolling restart state machine · maxUnavailable=1 · drain → save → stop → start → health probe</p></header>\
+{}",
+        html::render_rolling_restarts(&runs, now_ms())
+    );
+    render(&state, &identity, "Rolling Restarts", "restarts", &content).into_response()
+}
+
 // ─── JSON API ──────────────────────────────────────────────────────────────
+
+async fn api_fleet(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Json<serde_json::Value> {
+    let now = now_ms();
+    let nodes: Vec<crate::fleet::FleetNodeView> = state
+        .fleet_nodes()
+        .into_iter()
+        .filter(|n| can_read_node(&principal, &n.node_id))
+        .collect();
+    let servers: Vec<serde_json::Value> = state
+        .servers
+        .iter()
+        .filter(|s| can_read_server(&principal, s))
+        .map(|s| {
+            json!({
+                "server_id": s.server_id,
+                "node_id": s.node_id,
+                "label": s.label,
+                "status": s.status,
+                "online_players": s.online_players,
+                "max_players": s.max_players,
+            })
+        })
+        .collect();
+    Json(json!({
+        "schema_version": 1,
+        "served_at_ms": now,
+        "stale_after_ms": crate::fleet::STALE_AFTER_MS,
+        "nodes": nodes,
+        "servers": servers,
+    }))
+}
+
+async fn api_proxy(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Json<serde_json::Value> {
+    let now = now_ms();
+    let proxies: Vec<crate::proxy::ProxyView> = state
+        .proxy_views()
+        .into_iter()
+        .filter(|p| can_read_proxy(&principal, &p.state.proxy_id))
+        .collect();
+    Json(json!({
+        "schema_version": 1,
+        "served_at_ms": now,
+        "proxies": proxies,
+    }))
+}
+
+async fn api_restarts(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if let Err(reason) = crate::rbac::authorize(
+        &principal.grants,
+        Permission::PanelRead,
+        &TargetScope::Network,
+    ) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            &format!("forbidden: {}", reason.as_str()),
+        );
+    }
+    let runs = state.rolling_runs();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "schema_version": 1,
+            "served_at_ms": now_ms(),
+            "runs": runs,
+        })),
+    )
+        .into_response()
+}
 
 async fn api_health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     Json(json!({
@@ -1657,11 +1906,15 @@ async fn api_health(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
     }))
 }
 
-async fn api_flight(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+async fn api_flight(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Json<serde_json::Value> {
     let now = now_ms();
     let servers: Vec<serde_json::Value> = state
         .servers
         .iter()
+        .filter(|s| can_read_server(&principal, s))
         .map(|s| {
             json!({
                 "server_id": s.server_id,
@@ -1678,6 +1931,7 @@ async fn api_flight(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
     let nodes: Vec<serde_json::Value> = state
         .nodes
         .iter()
+        .filter(|n| can_read_node(&principal, &n.node_id))
         .map(|n| {
             json!({
                 "node_id": n.node_id,

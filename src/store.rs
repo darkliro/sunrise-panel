@@ -107,6 +107,25 @@ pub struct AuditRecord {
     pub payload: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeAgentRecord {
+    pub node_id: String,
+    pub label: String,
+    pub secret: String,
+    pub status: String,
+    pub created_at_ms: u64,
+    pub revoked_at_ms: Option<u64>,
+    pub last_seen_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredHeartbeat {
+    pub node_id: String,
+    pub payload: String,
+    pub received_at_ms: u64,
+    pub last_seen_ms: u64,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
     path: String,
@@ -212,7 +231,20 @@ impl Store {
              CREATE TABLE IF NOT EXISTS evidence(
                 id TEXT PRIMARY KEY, kind TEXT NOT NULL, server_id TEXT, sha256 TEXT NOT NULL,
                 size_bytes INTEGER NOT NULL, media_type TEXT NOT NULL, body BLOB NOT NULL,
-                created_at_ms INTEGER NOT NULL);",
+                created_at_ms INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS node_agents(
+                node_id TEXT PRIMARY KEY, label TEXT NOT NULL, secret TEXT NOT NULL,
+                status TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+                revoked_at_ms INTEGER, last_seen_ms INTEGER);
+             CREATE TABLE IF NOT EXISTS node_heartbeats(
+                node_id TEXT PRIMARY KEY, payload TEXT NOT NULL,
+                received_at_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS proxies(
+                proxy_id TEXT PRIMARY KEY, state TEXT NOT NULL, revision INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS rolling_restarts(
+                run_id TEXT PRIMARY KEY, state TEXT NOT NULL, revision INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL);",
         )
         .map_err(|e| format!("migrate sqlite: {e}"))?;
         Ok(Self {
@@ -1099,6 +1131,263 @@ impl Store {
     pub fn audit_record_count(&self) -> usize {
         self.audit_count()
     }
+
+    pub fn enroll_node_agent(
+        &self,
+        node_id: &str,
+        label: &str,
+    ) -> Result<(NodeAgentRecord, String), String> {
+        let node_id = node_id.trim();
+        if node_id.is_empty()
+            || node_id.len() > 64
+            || !node_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        {
+            return Err("invalid node_id".into());
+        }
+        if label.len() > 128 || label.chars().any(|c| c.is_control()) {
+            return Err("invalid node label".into());
+        }
+        let secret = format!("nsec_{}", hex::encode(random_bytes(32)?));
+        let now = now_ms();
+        let addr = node_id.to_string();
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM node_agents WHERE node_id=?1 AND status='revoked'",
+            params![addr],
+        )
+        .map_err(|e| e.to_string())?;
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT status FROM node_agents WHERE node_id=?1",
+                params![addr],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if exists.is_some() {
+            return Err("node agent already enrolled".into());
+        }
+        tx.execute(
+            "INSERT INTO node_agents(node_id, label, secret, status, created_at_ms, revoked_at_ms, last_seen_ms)
+             VALUES (?1, ?2, ?3, 'active', ?4, NULL, NULL)",
+            params![addr, label, secret, now as i64],
+        )
+        .map_err(|e| format!("enroll node: {e}"))?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok((
+            NodeAgentRecord {
+                node_id: node_id.to_string(),
+                label: label.to_string(),
+                secret: secret.clone(),
+                status: "active".into(),
+                created_at_ms: now,
+                revoked_at_ms: None,
+                last_seen_ms: None,
+            },
+            secret,
+        ))
+    }
+
+    pub fn revoke_node_agent(&self, node_id: &str) -> bool {
+        let now = now_ms() as i64;
+        self.lock()
+            .execute(
+                "UPDATE node_agents SET status='revoked', revoked_at_ms=?2 WHERE node_id=?1 AND status!='revoked'",
+                params![node_id, now],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    pub fn get_node_agent(&self, node_id: &str) -> Option<NodeAgentRecord> {
+        self.lock()
+            .query_row(
+                "SELECT node_id, label, secret, status, created_at_ms, revoked_at_ms, last_seen_ms
+                 FROM node_agents WHERE node_id=?1",
+                params![node_id],
+                map_node_agent_row,
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn list_node_agents(&self) -> Vec<NodeAgentRecord> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT node_id, label, secret, status, created_at_ms, revoked_at_ms, last_seen_ms
+                 FROM node_agents ORDER BY node_id",
+            )
+            .ok();
+        let Some(stmt) = stmt.as_mut() else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], map_node_agent_row);
+        match rows {
+            Ok(iter) => iter.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn put_node_heartbeat(
+        &self,
+        node_id: &str,
+        payload: &str,
+        received_at_ms: u64,
+        last_seen_ms: u64,
+    ) -> Result<(), String> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO node_heartbeats(node_id, payload, received_at_ms, last_seen_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(node_id) DO UPDATE SET payload=excluded.payload,
+                received_at_ms=excluded.received_at_ms, last_seen_ms=excluded.last_seen_ms",
+            params![node_id, payload, received_at_ms as i64, last_seen_ms as i64],
+        )
+        .map_err(|e| format!("store heartbeat: {e}"))?;
+        tx.execute(
+            "UPDATE node_agents SET last_seen_ms=?2 WHERE node_id=?1",
+            params![node_id, last_seen_ms as i64],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_node_heartbeat(&self, node_id: &str) -> Option<StoredHeartbeat> {
+        self.lock()
+            .query_row(
+                "SELECT node_id, payload, received_at_ms, last_seen_ms
+                 FROM node_heartbeats WHERE node_id=?1",
+                params![node_id],
+                |r| {
+                    Ok(StoredHeartbeat {
+                        node_id: r.get(0)?,
+                        payload: r.get(1)?,
+                        received_at_ms: r.get::<_, i64>(2)? as u64,
+                        last_seen_ms: r.get::<_, i64>(3)? as u64,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn list_node_heartbeats(&self) -> Vec<StoredHeartbeat> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT node_id, payload, received_at_ms, last_seen_ms
+                 FROM node_heartbeats ORDER BY node_id",
+            )
+            .ok();
+        let Some(stmt) = stmt.as_mut() else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |r| {
+            Ok(StoredHeartbeat {
+                node_id: r.get(0)?,
+                payload: r.get(1)?,
+                received_at_ms: r.get::<_, i64>(2)? as u64,
+                last_seen_ms: r.get::<_, i64>(3)? as u64,
+            })
+        });
+        match rows {
+            Ok(iter) => iter.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn put_proxy(&self, proxy_id: &str, state: &str, revision: u64) -> Result<(), String> {
+        self.lock()
+            .execute(
+                "INSERT INTO proxies(proxy_id, state, revision, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(proxy_id) DO UPDATE SET state=excluded.state,
+                    revision=excluded.revision, updated_at_ms=excluded.updated_at_ms",
+                params![proxy_id, state, revision as i64, now_ms() as i64],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("store proxy: {e}"))
+    }
+
+    pub fn get_proxy(&self, proxy_id: &str) -> Option<(String, u64)> {
+        self.lock()
+            .query_row(
+                "SELECT state, revision FROM proxies WHERE proxy_id=?1",
+                params![proxy_id],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn list_proxies(&self) -> Vec<(String, u64)> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT state, revision FROM proxies ORDER BY proxy_id")
+            .ok();
+        let Some(stmt) = stmt.as_mut() else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)));
+        match rows {
+            Ok(iter) => iter.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn put_rolling_restart(
+        &self,
+        run_id: &str,
+        state: &str,
+        revision: u64,
+    ) -> Result<(), String> {
+        self.lock()
+            .execute(
+                "INSERT INTO rolling_restarts(run_id, state, revision, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(run_id) DO UPDATE SET state=excluded.state,
+                    revision=excluded.revision, updated_at_ms=excluded.updated_at_ms",
+                params![run_id, state, revision as i64, now_ms() as i64],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("store rolling restart: {e}"))
+    }
+
+    pub fn list_rolling_restarts(&self) -> Vec<(String, u64)> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT state, revision FROM rolling_restarts ORDER BY updated_at_ms DESC")
+            .ok();
+        let Some(stmt) = stmt.as_mut() else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)));
+        match rows {
+            Ok(iter) => iter.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+fn map_node_agent_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<NodeAgentRecord> {
+    Ok(NodeAgentRecord {
+        node_id: r.get(0)?,
+        label: r.get(1)?,
+        secret: r.get(2)?,
+        status: r.get(3)?,
+        created_at_ms: r.get::<_, i64>(4)? as u64,
+        revoked_at_ms: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+        last_seen_ms: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+    })
 }
 
 fn map_audit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AuditRecord> {

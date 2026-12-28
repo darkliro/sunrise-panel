@@ -1399,6 +1399,79 @@ pub enum ActionInput {
         server_id: String,
         snapshot_id: String,
     },
+    ProxyBackendAdd {
+        proxy_id: String,
+        backend_id: String,
+        address: String,
+        #[serde(default)]
+        server_id: Option<String>,
+        #[serde(default)]
+        weight: Option<u32>,
+    },
+    ProxyBackendDrain {
+        proxy_id: String,
+        backend_id: String,
+        #[serde(default, alias = "transfer_countdown_secs")]
+        countdown_secs: u16,
+    },
+    ProxyBackendUndrain {
+        proxy_id: String,
+        backend_id: String,
+    },
+    ProxyBackendRemove {
+        proxy_id: String,
+        backend_id: String,
+    },
+    ProxyTransferPlayer {
+        proxy_id: String,
+        player_id: PlayerId,
+        to_backend: String,
+        #[serde(default)]
+        from_backend: Option<String>,
+    },
+    ProxyMaintenanceSet {
+        proxy_id: String,
+        enabled: bool,
+        #[serde(default)]
+        message: String,
+    },
+    ProxyMotdSet {
+        proxy_id: String,
+        motd: String,
+    },
+    ProxyForcedHostsSet {
+        proxy_id: String,
+        forced_hosts: Vec<ForcedHostSpec>,
+    },
+    ProxyCapSet {
+        proxy_id: String,
+        max_players: u16,
+    },
+    RollingRestartStart {
+        group_id: String,
+        #[serde(default, alias = "backends")]
+        server_ids: Vec<String>,
+        #[serde(default)]
+        drain_countdown_secs: u16,
+        #[serde(default)]
+        health_timeout_secs: Option<u16>,
+    },
+    RollingRestartPause {
+        run_id: String,
+    },
+    RollingRestartAbort {
+        run_id: String,
+    },
+    RollingRestartResume {
+        run_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForcedHostSpec {
+    pub host: String,
+    pub backend_id: String,
 }
 
 impl ActionInput {
@@ -1430,6 +1503,19 @@ impl ActionInput {
             Self::ConfigUndo { .. } => ActionKind::ConfigUndo,
             Self::PermissionTreeApply { .. } => ActionKind::PermissionTreeApply,
             Self::PermissionTreeUndo { .. } => ActionKind::PermissionTreeUndo,
+            Self::ProxyBackendAdd { .. } => ActionKind::ProxyBackendAdd,
+            Self::ProxyBackendDrain { .. } => ActionKind::ProxyBackendDrain,
+            Self::ProxyBackendUndrain { .. } => ActionKind::ProxyBackendUndrain,
+            Self::ProxyBackendRemove { .. } => ActionKind::ProxyBackendRemove,
+            Self::ProxyTransferPlayer { .. } => ActionKind::ProxyTransferPlayer,
+            Self::ProxyMaintenanceSet { .. } => ActionKind::ProxyMaintenanceSet,
+            Self::ProxyMotdSet { .. } => ActionKind::ProxyMotdSet,
+            Self::ProxyForcedHostsSet { .. } => ActionKind::ProxyForcedHostsSet,
+            Self::ProxyCapSet { .. } => ActionKind::ProxyCapSet,
+            Self::RollingRestartStart { .. } => ActionKind::RollingRestartStart,
+            Self::RollingRestartPause { .. } => ActionKind::RollingRestartPause,
+            Self::RollingRestartAbort { .. } => ActionKind::RollingRestartAbort,
+            Self::RollingRestartResume { .. } => ActionKind::RollingRestartResume,
         }
     }
 }

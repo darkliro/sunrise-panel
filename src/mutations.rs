@@ -14,6 +14,7 @@ use crate::permissions::{
     self, PermissionError, PermissionPreview, PermissionSnapshotRecord, PermissionSnapshotSummary,
     PermissionTreePatch, PermissionTreeState, PermissionTreeView,
 };
+use crate::proxy::{self, ForcedHost, ProxyBackend, ProxyState, ProxyView};
 use crate::rbac::{
     self, ActorAssertion, AssertionExpectation, Authorization, Permission, PluginActionClaim,
     ReplayCache, TargetScope,
@@ -22,6 +23,7 @@ use crate::rollback::{
     self, PreviewKind, PreviewRequest, PreviewResponse, PreviewToken, RollbackPlanEntry,
     RollbackState,
 };
+use crate::rolling::{ROLLING_STEPS, RollingRestartRun, RollingTransition};
 use crate::state::AppState;
 use crate::store::{
     AuditRecord, StepUpFailure, Store, make_uuidv7, now_ms, random_bytes, sha256_hex,
@@ -213,6 +215,12 @@ enum StateMutation {
         evidence: EvidenceRef,
         body: Vec<u8>,
     },
+    PersistProxy {
+        proxy: ProxyState,
+    },
+    PersistRolling {
+        run: RollingRestartRun,
+    },
 }
 
 struct PreparedAction {
@@ -240,6 +248,9 @@ pub struct MutationEngine {
     permission_trees: HashMap<String, PermissionTreeState>,
     permission_snapshots: HashMap<String, PermissionSnapshotRecord>,
     config_snapshots: HashMap<String, ConfigSnapshotRecord>,
+    proxies: HashMap<String, ProxyState>,
+    rolling_runs: HashMap<String, RollingRestartRun>,
+    rolling_probe_reasons: HashMap<String, String>,
     files_root: PathBuf,
     config_root: PathBuf,
     assertion_secret: Vec<u8>,
@@ -265,6 +276,9 @@ impl Default for MutationEngine {
             permission_trees: HashMap::new(),
             permission_snapshots: HashMap::new(),
             config_snapshots: HashMap::new(),
+            proxies: HashMap::new(),
+            rolling_runs: HashMap::new(),
+            rolling_probe_reasons: HashMap::new(),
             files_root: PathBuf::from("data/server"),
             config_root: PathBuf::from("data/server/config"),
             assertion_secret: secret,
@@ -1264,6 +1278,32 @@ impl MutationEngine {
                         );
                     }
                 }
+                StateMutation::PersistProxy { proxy } => {
+                    let json_state = serde_json::to_string(&proxy).unwrap_or_else(|_| "{}".into());
+                    if let Err(e) = store.put_proxy(&proxy.proxy_id, &json_state, proxy.revision) {
+                        return self.audit_append_failed(
+                            store,
+                            &audit,
+                            &format!("proxy persist failed: {e}"),
+                            &request.action_id,
+                        );
+                    }
+                    self.proxies.insert(proxy.proxy_id.clone(), proxy);
+                }
+                StateMutation::PersistRolling { run } => {
+                    let json_state = serde_json::to_string(&run).unwrap_or_else(|_| "{}".into());
+                    if let Err(e) =
+                        store.put_rolling_restart(&run.run_id, &json_state, run.revision)
+                    {
+                        return self.audit_append_failed(
+                            store,
+                            &audit,
+                            &format!("rolling restart persist failed: {e}"),
+                            &request.action_id,
+                        );
+                    }
+                    self.rolling_runs.insert(run.run_id.clone(), run);
+                }
             }
         }
         self.consume_preview_for_request(request);
@@ -1441,6 +1481,23 @@ impl MutationEngine {
                 target_scope,
                 now,
             ),
+            ActionInput::ProxyBackendAdd { .. }
+            | ActionInput::ProxyBackendDrain { .. }
+            | ActionInput::ProxyBackendUndrain { .. }
+            | ActionInput::ProxyBackendRemove { .. }
+            | ActionInput::ProxyTransferPlayer { .. }
+            | ActionInput::ProxyMaintenanceSet { .. }
+            | ActionInput::ProxyMotdSet { .. }
+            | ActionInput::ProxyForcedHostsSet { .. }
+            | ActionInput::ProxyCapSet { .. } => {
+                self.prepare_proxy_action(request, target_scope, now)
+            }
+            ActionInput::RollingRestartStart { .. }
+            | ActionInput::RollingRestartPause { .. }
+            | ActionInput::RollingRestartAbort { .. }
+            | ActionInput::RollingRestartResume { .. } => {
+                self.prepare_rolling_action(request, target_scope, now)
+            }
             ActionInput::ConsoleCommand { .. }
             | ActionInput::FileWrite { .. }
             | ActionInput::FileDelete { .. }
@@ -2246,6 +2303,715 @@ impl MutationEngine {
         self.config_root = config_root;
     }
 
+    pub fn load_persisted_e1d(&mut self, store: &Store) {
+        for (payload, revision) in store.list_proxies() {
+            if let Ok(mut proxy) = serde_json::from_str::<ProxyState>(&payload) {
+                proxy.revision = revision;
+                self.revisions
+                    .insert(format!("proxy:{}", proxy.proxy_id), revision);
+                self.proxies.insert(proxy.proxy_id.clone(), proxy);
+            }
+        }
+        for (payload, revision) in store.list_rolling_restarts() {
+            if let Ok(mut run) = serde_json::from_str::<RollingRestartRun>(&payload) {
+                run.revision = revision;
+                self.revisions
+                    .insert(format!("rolling-group:{}", run.group_id), revision);
+                self.rolling_runs.insert(run.run_id.clone(), run);
+            }
+        }
+    }
+
+    pub fn seed_e1d_fixtures(&mut self, store: &Store, now: u64) {
+        if !self.proxies.is_empty() || !store.list_proxies().is_empty() {
+            return;
+        }
+        let proxy = crate::proxy::fixture_proxy(now);
+        let json_state = serde_json::to_string(&proxy).unwrap_or_default();
+        let _ = store.put_proxy(&proxy.proxy_id, &json_state, proxy.revision);
+        self.revisions
+            .insert(format!("proxy:{}", proxy.proxy_id), proxy.revision);
+        self.proxies.insert(proxy.proxy_id.clone(), proxy);
+    }
+
+    pub fn proxy_views(&self, now: u64) -> Vec<ProxyView> {
+        let mut out: Vec<ProxyView> = self
+            .proxies
+            .values()
+            .map(|state| {
+                let mut normalized = state.clone();
+                for backend in &mut normalized.backends {
+                    backend.refresh_status(now);
+                }
+                ProxyView {
+                    state: normalized,
+                    stale: false,
+                    actions_disabled: false,
+                    stale_reason: None,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.state.proxy_id.cmp(&b.state.proxy_id));
+        out
+    }
+
+    pub fn rolling_runs(&self) -> Vec<RollingRestartRun> {
+        let mut out: Vec<RollingRestartRun> = self.rolling_runs.values().cloned().collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
+        out
+    }
+
+    pub fn rolling_run(&self, run_id: &str) -> Option<RollingRestartRun> {
+        self.rolling_runs.get(run_id).cloned()
+    }
+
+    pub fn set_rolling_probe(&mut self, server_id: &str, reason: Option<&str>) {
+        match reason {
+            Some(r) => {
+                self.rolling_probe_reasons
+                    .insert(server_id.to_string(), r.to_string());
+            }
+            None => {
+                self.rolling_probe_reasons.remove(server_id);
+            }
+        }
+    }
+
+    fn proxy_not_found(proxy_id: &str) -> MutationError {
+        MutationError::new(
+            404,
+            ErrorCode::NotFound,
+            format!("unknown proxy {proxy_id}"),
+        )
+    }
+
+    fn prepare_proxy_action(
+        &self,
+        request: &ActionRequest,
+        target_scope: &TargetScope,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        let proxy_id = match &request.input {
+            ActionInput::ProxyBackendAdd { proxy_id, .. }
+            | ActionInput::ProxyBackendDrain { proxy_id, .. }
+            | ActionInput::ProxyBackendUndrain { proxy_id, .. }
+            | ActionInput::ProxyBackendRemove { proxy_id, .. }
+            | ActionInput::ProxyTransferPlayer { proxy_id, .. }
+            | ActionInput::ProxyMaintenanceSet { proxy_id, .. }
+            | ActionInput::ProxyMotdSet { proxy_id, .. }
+            | ActionInput::ProxyForcedHostsSet { proxy_id, .. }
+            | ActionInput::ProxyCapSet { proxy_id, .. } => proxy_id.as_str(),
+            _ => return Err(MutationError::invalid("not a proxy action")),
+        };
+        if let TargetScope::Proxy { proxy_id: scoped } = target_scope
+            && scoped != proxy_id
+        {
+            return Err(MutationError::invalid("proxy target scope mismatch"));
+        }
+        let original = self
+            .proxies
+            .get(proxy_id)
+            .cloned()
+            .ok_or_else(|| Self::proxy_not_found(proxy_id))?;
+        let key = format!("proxy:{proxy_id}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let mut updated = original.clone();
+        updated.revision = new_revision;
+        updated.updated_at_ms = now;
+        let mut action_result = json!({});
+
+        match &request.input {
+            ActionInput::ProxyBackendAdd {
+                backend_id,
+                address,
+                server_id,
+                weight,
+                ..
+            } => {
+                if !proxy::valid_backend_id(backend_id) {
+                    return Err(MutationError::invalid("invalid backend_id"));
+                }
+                if !proxy::valid_address(address) {
+                    return Err(MutationError::invalid(
+                        "backend address must be host:port without spaces",
+                    ));
+                }
+                if updated.backends.iter().any(|b| b.backend_id == *backend_id) {
+                    return Err(MutationError::new(
+                        409,
+                        ErrorCode::Conflict,
+                        "backend already exists",
+                    ));
+                }
+                if updated.backends.len() >= proxy::MAX_PROXY_BACKENDS {
+                    return Err(MutationError::new(
+                        400,
+                        ErrorCode::CapExceeded,
+                        "proxy backend cap exceeded",
+                    ));
+                }
+                if let Some(sid) = server_id
+                    && (sid.is_empty() || sid.len() > 64 || sid.chars().any(|c| c.is_control()))
+                {
+                    return Err(MutationError::invalid("invalid server_id"));
+                }
+                let node_id = match server_id.as_deref() {
+                    Some("smp-main") => Some("pc-fixe".to_string()),
+                    Some("events") => Some("node-eu-1".to_string()),
+                    Some("creative") => Some("node-awaiting".to_string()),
+                    Some(_) => updated.node_id.clone(),
+                    None => updated.node_id.clone(),
+                };
+                let mut backend = ProxyBackend {
+                    backend_id: backend_id.clone(),
+                    server_id: server_id.clone(),
+                    address: address.trim().to_string(),
+                    node_id,
+                    weight: weight.unwrap_or(1),
+                    draining: false,
+                    drain_countdown_secs: 0,
+                    drain_started_ms: None,
+                    online_players: 0,
+                    healthy: true,
+                    status: "online".into(),
+                };
+                if backend.weight > 1000 {
+                    return Err(MutationError::invalid("backend weight must be <= 1000"));
+                }
+                backend.refresh_status(now);
+                updated.backends.push(backend.clone());
+                action_result = json!({
+                    "backend": backend,
+                    "backend_id": backend_id,
+                });
+            }
+            ActionInput::ProxyBackendDrain {
+                backend_id,
+                countdown_secs,
+                ..
+            } => {
+                if *countdown_secs > proxy::MAX_DRAIN_COUNTDOWN_SECS {
+                    return Err(MutationError::invalid("drain countdown exceeds maximum"));
+                }
+                let backend = updated
+                    .backends
+                    .iter_mut()
+                    .find(|b| b.backend_id == *backend_id)
+                    .ok_or_else(|| {
+                        MutationError::new(404, ErrorCode::NotFound, "unknown backend")
+                    })?;
+                if backend.draining {
+                    return Err(MutationError::new(
+                        409,
+                        ErrorCode::Conflict,
+                        "backend is already draining",
+                    ));
+                }
+                backend.draining = true;
+                backend.drain_countdown_secs = *countdown_secs;
+                backend.drain_started_ms = Some(now);
+                backend.refresh_status(now);
+                action_result = json!({
+                    "backend": backend.clone(),
+                    "backend_id": backend_id,
+                    "draining": true,
+                    "countdown_secs": countdown_secs,
+                    "transfer_countdown_secs": countdown_secs,
+                    "players_to_transfer": backend.online_players,
+                    "remaining_secs": backend.drain_remaining_secs(now).unwrap_or(0),
+                });
+            }
+            ActionInput::ProxyBackendUndrain { backend_id, .. } => {
+                let backend = updated
+                    .backends
+                    .iter_mut()
+                    .find(|b| b.backend_id == *backend_id)
+                    .ok_or_else(|| {
+                        MutationError::new(404, ErrorCode::NotFound, "unknown backend")
+                    })?;
+                if !backend.draining {
+                    return Err(MutationError::new(
+                        409,
+                        ErrorCode::Conflict,
+                        "backend is not draining",
+                    ));
+                }
+                backend.draining = false;
+                backend.drain_countdown_secs = 0;
+                backend.drain_started_ms = None;
+                backend.refresh_status(now);
+                action_result = json!({
+                    "backend": backend.clone(),
+                    "backend_id": backend_id,
+                    "draining": false,
+                });
+            }
+            ActionInput::ProxyBackendRemove { backend_id, .. } => {
+                let pos = updated
+                    .backends
+                    .iter()
+                    .position(|b| b.backend_id == *backend_id)
+                    .ok_or_else(|| {
+                        MutationError::new(404, ErrorCode::NotFound, "unknown backend")
+                    })?;
+                let removed = updated.backends.remove(pos);
+                updated.forced_hosts.retain(|f| f.backend_id != *backend_id);
+                action_result = json!({
+                    "removed_backend": removed,
+                    "backend_id": backend_id,
+                });
+            }
+            ActionInput::ProxyTransferPlayer {
+                player_id,
+                to_backend,
+                from_backend,
+                ..
+            } => {
+                if player_id.trim().is_empty()
+                    || player_id.len() > 64
+                    || player_id
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return Err(MutationError::invalid("invalid player_id"));
+                }
+                let target_index = updated
+                    .backends
+                    .iter()
+                    .position(|b| b.backend_id == *to_backend)
+                    .ok_or_else(|| {
+                        MutationError::new(404, ErrorCode::NotFound, "unknown target backend")
+                    })?;
+                if updated.backends[target_index].draining
+                    || !updated.backends[target_index].healthy
+                {
+                    return Err(MutationError::new(
+                        409,
+                        ErrorCode::Conflict,
+                        "target backend is draining or unhealthy",
+                    ));
+                }
+                if updated.player_cap > 0
+                    && updated.backends[target_index].online_players >= updated.player_cap
+                {
+                    return Err(MutationError::new(
+                        409,
+                        ErrorCode::Conflict,
+                        "target backend is at player cap",
+                    ));
+                }
+                let from = if let Some(from) = from_backend {
+                    if from == to_backend {
+                        return Err(MutationError::invalid(
+                            "transfer target must differ from source backend",
+                        ));
+                    }
+                    let source = updated
+                        .backends
+                        .iter_mut()
+                        .find(|b| b.backend_id == *from)
+                        .ok_or_else(|| {
+                            MutationError::new(404, ErrorCode::NotFound, "unknown source backend")
+                        })?;
+                    source.online_players = source.online_players.saturating_sub(1);
+                    Some(from.clone())
+                } else {
+                    None
+                };
+                updated.backends[target_index].online_players += 1;
+                action_result = json!({
+                    "transfer": {
+                        "player_id": player_id,
+                        "from_backend": from,
+                        "to_backend": to_backend,
+                        "status": "transferred",
+                    },
+                    "player_id": player_id,
+                    "to_backend": to_backend,
+                });
+            }
+            ActionInput::ProxyForcedHostsSet { forced_hosts, .. } => {
+                if forced_hosts.len() > proxy::MAX_FORCED_HOSTS {
+                    return Err(MutationError::new(
+                        400,
+                        ErrorCode::CapExceeded,
+                        "forced hosts cap exceeded",
+                    ));
+                }
+                let mut seen = std::collections::HashSet::new();
+                let mut normalized = Vec::with_capacity(forced_hosts.len());
+                for fh in forced_hosts {
+                    if !proxy::valid_forced_host(&fh.host) {
+                        return Err(MutationError::invalid("invalid forced host"));
+                    }
+                    let host = fh.host.trim().to_ascii_lowercase();
+                    if !seen.insert(host.clone()) {
+                        return Err(MutationError::invalid("duplicate forced host"));
+                    }
+                    if !updated
+                        .backends
+                        .iter()
+                        .any(|b| b.backend_id == fh.backend_id)
+                    {
+                        return Err(MutationError::new(
+                            404,
+                            ErrorCode::NotFound,
+                            "forced host references unknown backend",
+                        ));
+                    }
+                    normalized.push(ForcedHost {
+                        host,
+                        backend_id: fh.backend_id.clone(),
+                    });
+                }
+                updated.forced_hosts = normalized.clone();
+                action_result = json!({ "forced_hosts": normalized });
+            }
+            ActionInput::ProxyMotdSet { motd, .. } => {
+                let cleaned = proxy::validate_text(motd, proxy::MAX_MOTD_BYTES)
+                    .map_err(MutationError::invalid)?;
+                updated.motd = cleaned.clone();
+                action_result = json!({ "motd": cleaned });
+            }
+            ActionInput::ProxyMaintenanceSet {
+                enabled, message, ..
+            } => {
+                let default_message = "Server is under maintenance";
+                let raw = if message.trim().is_empty() && *enabled {
+                    default_message
+                } else {
+                    message.as_str()
+                };
+                let cleaned = proxy::validate_text(raw, proxy::MAX_MAINTENANCE_BYTES)
+                    .map_err(MutationError::invalid)?;
+                updated.maintenance = *enabled;
+                if !cleaned.is_empty() {
+                    updated.maintenance_message = cleaned.clone();
+                }
+                action_result = json!({
+                    "maintenance": enabled,
+                    "maintenance_message": updated.maintenance_message,
+                });
+            }
+            ActionInput::ProxyCapSet { max_players, .. } => {
+                if *max_players == 0 {
+                    return Err(MutationError::invalid("player cap must be >= 1"));
+                }
+                updated.player_cap = *max_players as u32;
+                action_result = json!({ "player_cap": updated.player_cap });
+            }
+            _ => unreachable!(),
+        }
+        updated.revision = new_revision;
+        let before_json = serde_json::to_string(&original).unwrap_or_default();
+        let after_json = serde_json::to_string(&updated).unwrap_or_default();
+        action_result["revision"] = json!(new_revision);
+        action_result["proxy"] = serde_json::to_value(&updated).unwrap_or(Value::Null);
+        Ok(PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result: action_result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::PersistProxy { proxy: updated },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        })
+    }
+
+    fn prepare_rolling_action(
+        &self,
+        request: &ActionRequest,
+        target_scope: &TargetScope,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        if let TargetScope::Server { server_id, .. } = target_scope
+            && matches!(
+                &request.input,
+                ActionInput::RollingRestartStart { server_ids, .. }
+                    if server_ids.first().is_some_and(|s| s != server_id)
+            )
+        {
+            return Err(MutationError::invalid("rolling target scope mismatch"));
+        }
+        match &request.input {
+            ActionInput::RollingRestartStart {
+                group_id,
+                server_ids,
+                drain_countdown_secs,
+                health_timeout_secs,
+            } => {
+                if !proxy::valid_backend_id(group_id) {
+                    return Err(MutationError::invalid("invalid group_id"));
+                }
+                if server_ids.is_empty() {
+                    return Err(MutationError::invalid(
+                        "rolling restart requires server_ids",
+                    ));
+                }
+                if server_ids.len() > crate::rolling::MAX_ROLLING_SERVERS {
+                    return Err(MutationError::new(
+                        400,
+                        ErrorCode::CapExceeded,
+                        "rolling restart server cap exceeded",
+                    ));
+                }
+                let mut seen = std::collections::HashSet::new();
+                for sid in server_ids {
+                    if sid.is_empty()
+                        || sid.len() > 64
+                        || sid.chars().any(|c| c.is_control())
+                        || !seen.insert(sid.clone())
+                    {
+                        return Err(MutationError::invalid(
+                            "invalid or duplicate server_id in rolling restart",
+                        ));
+                    }
+                }
+                if *drain_countdown_secs > proxy::MAX_DRAIN_COUNTDOWN_SECS {
+                    return Err(MutationError::invalid("drain countdown exceeds maximum"));
+                }
+                let timeout =
+                    health_timeout_secs.unwrap_or(crate::rolling::DEFAULT_HEALTH_TIMEOUT_SECS);
+                if !(1..=600).contains(&timeout) {
+                    return Err(MutationError::invalid(
+                        "health_timeout_secs must be 1..=600",
+                    ));
+                }
+                if self
+                    .rolling_runs
+                    .values()
+                    .any(|r| r.group_id == *group_id && r.active())
+                {
+                    return Err(MutationError::new(
+                        409,
+                        ErrorCode::Conflict,
+                        "an active rolling restart already exists for this group",
+                    ));
+                }
+                let key = format!("rolling-group:{group_id}");
+                let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+                let run = RollingRestartRun {
+                    run_id: format!("rr-{}", make_uuidv7(now)),
+                    group_id: group_id.clone(),
+                    server_ids: server_ids.clone(),
+                    current_index: 0,
+                    current_step: ROLLING_STEPS[0].to_string(),
+                    status: "running".into(),
+                    revision: new_revision,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    step_started_ms: now,
+                    drain_countdown_secs: *drain_countdown_secs,
+                    health_timeout_secs: timeout,
+                    down_server: None,
+                    failed_server: None,
+                    last_error: None,
+                    transitions: Vec::new(),
+                };
+                let before_json =
+                    serde_json::json!({ "group_id": group_id, "active": false }).to_string();
+                let after_json = serde_json::to_string(&run).unwrap_or_default();
+                Ok(PreparedAction {
+                    before_sha: sha256_hex(before_json.as_bytes()),
+                    after_sha: sha256_hex(after_json.as_bytes()),
+                    new_revision,
+                    result: json!({ "run": run, "run_id": run.run_id, "revision": new_revision }),
+                    mutations: vec![
+                        StateMutation::SetRevision {
+                            key,
+                            revision: new_revision,
+                        },
+                        StateMutation::PersistRolling { run },
+                    ],
+                    diff_before: before_json,
+                    diff_after: after_json,
+                })
+            }
+            ActionInput::RollingRestartPause { run_id }
+            | ActionInput::RollingRestartResume { run_id }
+            | ActionInput::RollingRestartAbort { run_id } => {
+                let original = self.rolling_runs.get(run_id).cloned().ok_or_else(|| {
+                    MutationError::new(404, ErrorCode::NotFound, format!("unknown run {run_id}"))
+                })?;
+                let key = format!("rolling-group:{}", original.group_id);
+                let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+                let mut updated = original.clone();
+                match &request.input {
+                    ActionInput::RollingRestartPause { .. } => {
+                        if original.status != "running" {
+                            return Err(MutationError::new(
+                                409,
+                                ErrorCode::Conflict,
+                                "only a running rolling restart can be paused",
+                            ));
+                        }
+                        updated.status = "paused".into();
+                    }
+                    ActionInput::RollingRestartResume { .. } => {
+                        if original.status != "paused" {
+                            return Err(MutationError::new(
+                                409,
+                                ErrorCode::Conflict,
+                                "only a paused rolling restart can be resumed",
+                            ));
+                        }
+                        updated.status = "running".into();
+                    }
+                    ActionInput::RollingRestartAbort { .. } => {
+                        if !original.active() {
+                            return Err(MutationError::new(
+                                409,
+                                ErrorCode::Conflict,
+                                "only an active rolling restart can be aborted",
+                            ));
+                        }
+                        updated.status = "aborted".into();
+                        updated.down_server = None;
+                        updated.last_error = Some("aborted by operator".into());
+                    }
+                    _ => unreachable!(),
+                }
+                updated.revision = new_revision;
+                updated.updated_at_ms = now;
+                let before_json = serde_json::to_string(&original).unwrap_or_default();
+                let after_json = serde_json::to_string(&updated).unwrap_or_default();
+                Ok(PreparedAction {
+                    before_sha: sha256_hex(before_json.as_bytes()),
+                    after_sha: sha256_hex(after_json.as_bytes()),
+                    new_revision,
+                    result: json!({
+                        "run": updated,
+                        "run_id": updated.run_id,
+                        "status": updated.status,
+                        "revision": new_revision,
+                    }),
+                    mutations: vec![
+                        StateMutation::SetRevision {
+                            key,
+                            revision: new_revision,
+                        },
+                        StateMutation::PersistRolling { run: updated },
+                    ],
+                    diff_before: before_json,
+                    diff_after: after_json,
+                })
+            }
+            _ => Err(MutationError::invalid("not a rolling restart action")),
+        }
+    }
+
+    pub fn advance_rolling_run(
+        &mut self,
+        store: &Store,
+        run_id: &str,
+        now: u64,
+    ) -> Result<RollingRestartRun, MutationError> {
+        let original = self.rolling_runs.get(run_id).cloned().ok_or_else(|| {
+            MutationError::new(404, ErrorCode::NotFound, format!("unknown run {run_id}"))
+        })?;
+        if original.status != "running" {
+            return Ok(original);
+        }
+        let Some(server) = original.current_server().map(str::to_string) else {
+            return Ok(original);
+        };
+        let step = original.current_step.clone();
+        let mut updated = original.clone();
+        let mut transition_status = "completed";
+        let mut detail: Option<String> = None;
+        match step.as_str() {
+            "drain" => {
+                updated.current_step = "save".into();
+            }
+            "save" => {
+                updated.current_step = "stop".into();
+            }
+            "stop" => {
+                updated.down_server = Some(server.clone());
+                updated.current_step = "start".into();
+            }
+            "start" => {
+                updated.down_server = None;
+                updated.current_step = "health_probe".into();
+            }
+            "health_probe" => {
+                let elapsed = now.saturating_sub(original.step_started_ms);
+                let timeout_ms = (original.health_timeout_secs as u64) * 1000;
+                let failure = self
+                    .rolling_probe_reasons
+                    .get(&server)
+                    .cloned()
+                    .or_else(|| (elapsed > timeout_ms).then(|| "timeout".to_string()));
+                if let Some(reason) = failure {
+                    transition_status = "failed";
+                    detail = Some(format!("health probe failed: {reason}"));
+                    updated.status = "aborted".into();
+                    updated.failed_server = Some(server.clone());
+                    updated.last_error = Some(format!("health probe failed: {reason}"));
+                } else if original.current_index + 1 < original.server_ids.len() {
+                    updated.current_index += 1;
+                    updated.current_step = ROLLING_STEPS[0].into();
+                } else {
+                    updated.status = "completed".into();
+                    updated.current_step = "done".into();
+                }
+            }
+            _ => return Ok(original),
+        }
+        let new_revision = original.revision + 1;
+        updated.revision = new_revision;
+        updated.updated_at_ms = now;
+        updated.step_started_ms = now;
+        updated.transitions.push(RollingTransition {
+            server_id: server.clone(),
+            step: step.clone(),
+            status: transition_status.into(),
+            ts_ms: now,
+            detail: detail.clone().or_else(|| {
+                (step == "drain" && original.drain_countdown_secs > 0)
+                    .then(|| format!("countdown {}s", original.drain_countdown_secs))
+            }),
+        });
+        let key = format!("rolling-group:{}", updated.group_id);
+        self.revisions.insert(key, new_revision);
+        let payload = serde_json::to_string(&updated).unwrap_or_default();
+        store
+            .put_rolling_restart(&updated.run_id, &payload, new_revision)
+            .map_err(|e| MutationError::new(500, ErrorCode::Internal, e))?;
+        let _ = store.append_audit(
+            "system:rolling-restart",
+            "rolling_restart_transition",
+            &format!(
+                "rolling restart {} server {} step {} {}",
+                updated.run_id, server, step, transition_status
+            ),
+            Some(&format!("rolling:{}", updated.group_id)),
+            None,
+            None,
+            &json!({
+                "run_id": updated.run_id,
+                "group_id": updated.group_id,
+                "server_id": server,
+                "step": step,
+                "status": transition_status,
+                "detail": detail,
+                "revision": new_revision,
+                "down_server": updated.down_server,
+                "max_unavailable": 1,
+            })
+            .to_string(),
+        );
+        self.rolling_runs
+            .insert(updated.run_id.clone(), updated.clone());
+        Ok(updated)
+    }
+
     pub fn expire_preview(&mut self, preview_id: &str) -> bool {
         if let Some(token) = self.previews.get_mut(preview_id) {
             token.expires_at_ms = 0;
@@ -2450,6 +3216,7 @@ impl MutationEngine {
             ActionInput::BackupRestore { preview_id, .. } => preview_id.clone(),
             _ => None,
         };
+        let _ = &preview_id;
         if let Some(id) = preview_id {
             self.previews.remove(&id);
         }
@@ -3355,6 +4122,38 @@ fn resolve_request_scope(
                 node_id: resolve_node(server_id),
             }),
             _ => Ok(TargetScope::Network),
+        },
+        ActionInput::ProxyBackendAdd { proxy_id, .. }
+        | ActionInput::ProxyBackendDrain { proxy_id, .. }
+        | ActionInput::ProxyBackendUndrain { proxy_id, .. }
+        | ActionInput::ProxyBackendRemove { proxy_id, .. }
+        | ActionInput::ProxyTransferPlayer { proxy_id, .. }
+        | ActionInput::ProxyMaintenanceSet { proxy_id, .. }
+        | ActionInput::ProxyMotdSet { proxy_id, .. }
+        | ActionInput::ProxyForcedHostsSet { proxy_id, .. }
+        | ActionInput::ProxyCapSet { proxy_id, .. } => match &request.target {
+            ActionTarget::Proxy { proxy_id: target } if target == proxy_id => {
+                Ok(TargetScope::Proxy {
+                    proxy_id: proxy_id.clone(),
+                })
+            }
+            ActionTarget::Panel => Ok(TargetScope::Network),
+            _ => Err(MutationError::invalid(
+                "proxy action requires a matching proxy target",
+            )),
+        },
+        ActionInput::RollingRestartStart { .. }
+        | ActionInput::RollingRestartPause { .. }
+        | ActionInput::RollingRestartAbort { .. }
+        | ActionInput::RollingRestartResume { .. } => match &request.target {
+            ActionTarget::Server { server_id } => Ok(TargetScope::Server {
+                server_id: server_id.clone(),
+                node_id: resolve_node(server_id),
+            }),
+            ActionTarget::Panel | ActionTarget::Proxy { .. } => Ok(TargetScope::Network),
+            _ => Err(MutationError::invalid(
+                "rolling restart requires a panel or server target",
+            )),
         },
     }
 }

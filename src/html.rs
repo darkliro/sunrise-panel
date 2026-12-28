@@ -1,8 +1,11 @@
 //! Server-rendered HTML (no inline script/style) for the read-only panel.
 
 use crate::doctor::Incident;
+use crate::fleet::FleetNodeView;
 use crate::host::{DirUsage, DiskForecast, HostSample};
 use crate::identity::Identity;
+use crate::proxy::ProxyView;
+use crate::rolling::RollingRestartRun;
 use crate::state::{AppState, MetricSample, NodeInfo, ServerInfo};
 use crate::wire::{
     self, CellValue, ChunkHeatmap, ContainerRef, DisplayValue, Gauge, HealthStatus, InventoryGrid,
@@ -144,6 +147,8 @@ pub fn page(
         ("console", &format!("/servers/{server}/console"), "Console"),
         ("chunks", &format!("/servers/{server}/chunks"), "Chunks"),
         ("panels", "/panels", "Panels"),
+        ("proxy", "/proxy", "Proxy"),
+        ("restarts", "/restarts", "Restarts"),
         ("audit", "/audit", "Audit"),
         ("plugins", "/plugins", "Plugins"),
     ];
@@ -1086,6 +1091,228 @@ pub fn diagnostic_card(panel_id: &str, error: &str) -> String {
         badge("crit", "cap / schema violation"),
         clean(panel_id, 64),
         clean(error, 256),
+    )
+}
+
+pub fn render_fleet(nodes: &[FleetNodeView], now_ms: u64) -> String {
+    if nodes.is_empty() {
+        return "<p class=\"muted\">No nodes enrolled or visible in your scope yet.</p>".into();
+    }
+    let mut rows = String::new();
+    for n in nodes {
+        let ram = match (n.ram_used_bytes, n.ram_total_bytes) {
+            (Some(u), Some(t)) if t > 0 => format!("{} / {}", bytes_human(u), bytes_human(t)),
+            _ => "—".into(),
+        };
+        let disk = match (n.disk_used_bytes, n.disk_total_bytes) {
+            (Some(u), Some(t)) if t > 0 => format!("{} / {}", bytes_human(u), bytes_human(t)),
+            _ => "—".into(),
+        };
+        let net = match (n.net_rx_bytes_per_sec, n.net_tx_bytes_per_sec) {
+            (Some(rx), Some(tx)) => {
+                format!("{}/s rx · {}/s tx", bytes_human(rx), bytes_human(tx))
+            }
+            _ => "—".into(),
+        };
+        let stale_note = if n.stale {
+            format!(
+                "{} stale snapshot · age {} · actions disabled ({})",
+                badge(&n.status, &n.status),
+                n.age_ms
+                    .map(fmt_duration)
+                    .unwrap_or_else(|| "unknown".into()),
+                clean(n.stale_reason.as_deref().unwrap_or("node_unreachable"), 64)
+            )
+        } else {
+            format!(
+                "{} last seen {}",
+                badge(&n.status, &n.status),
+                n.last_seen_ms
+                    .map(|ts| format!("{} ({})", fmt_ts(ts), fmt_ago(now_ms, ts)))
+                    .unwrap_or_else(|| "never".into())
+            )
+        };
+        let units = if n.systemd_units.is_empty() {
+            "—".to_string()
+        } else {
+            n.systemd_units
+                .iter()
+                .map(|u| {
+                    format!(
+                        "{} {}",
+                        if u.active { "●" } else { "■" },
+                        clean(&format!("{} ({})", u.unit, u.state), 120)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("<br>")
+        };
+        let instances = if n.game_instances.is_empty() {
+            "—".to_string()
+        } else {
+            n.game_instances
+                .iter()
+                .map(|g| {
+                    format!(
+                        "{} {} · CPU {:.1}% · RSS {} · {} players{}",
+                        clean(&g.server_id, 64),
+                        if g.attributed {
+                            "attributed"
+                        } else {
+                            "unattributed"
+                        },
+                        g.cpu_pct,
+                        bytes_human(g.rss_bytes),
+                        g.online_players
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "—".into()),
+                        g.tps.map(|t| format!(" · TPS {t:.1}")).unwrap_or_default()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("<br>")
+        };
+        rows.push_str(&format!(
+            "<tr><td><a href=\"/nodes/{id}\">{label}</a><br><span class=\"muted\">{id} · {ip}</span></td><td>{stale_note}</td>\
+<td>{cpu}</td><td>{steal}</td><td>{ram}</td><td>{disk}<br>NVMe {nvme}</td><td>{net}</td><td>{units}</td><td>{instances}</td></tr>",
+            id = esc(&n.node_id),
+            label = clean(&n.label, 80),
+            ip = clean(&n.tailnet_ip, 40),
+            cpu = n
+                .cpu_pct
+                .map(|v| format!("{v:.1}%"))
+                .unwrap_or_else(|| "—".into()),
+            steal = n
+                .steal_pct
+                .map(|v| format!("{v:.1}%"))
+                .unwrap_or_else(|| "—".into()),
+            nvme = n
+                .nvme_util_pct
+                .map(|v| format!("{v:.1}%"))
+                .unwrap_or_else(|| "—".into()),
+        ));
+    }
+    format!(
+        "<div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Node</th><th scope=\"col\">Health</th><th scope=\"col\">CPU</th><th scope=\"col\">Steal</th><th scope=\"col\">RAM</th><th scope=\"col\">NVMe disk</th><th scope=\"col\">Network</th><th scope=\"col\">systemd units</th><th scope=\"col\">Game instances</th></tr></thead><tbody>{rows}</tbody></table></div>"
+    )
+}
+
+pub fn render_proxy_control_room(proxies: &[ProxyView], now_ms: u64) -> String {
+    if proxies.is_empty() {
+        return "<section class=\"card\"><p class=\"muted\">No proxy registered in your scope.</p></section>".into();
+    }
+    let mut out = String::new();
+    for p in proxies {
+        let state = &p.state;
+        let mut rows = String::new();
+        for b in &state.backends {
+            let remaining = b
+                .drain_remaining_secs(now_ms)
+                .map(|s| format!("{s}s remaining"))
+                .unwrap_or_else(|| "—".into());
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                clean(&b.backend_id, 64),
+                clean(&b.address, 128),
+                clean(b.server_id.as_deref().unwrap_or("—"), 64),
+                b.weight,
+                b.online_players,
+                badge(if b.draining { "warn" } else { "ok" }, &b.status),
+                remaining,
+            ));
+        }
+        let forced = if state.forced_hosts.is_empty() {
+            "<p class=\"muted\">No forced hosts configured.</p>".to_string()
+        } else {
+            let items: String = state
+                .forced_hosts
+                .iter()
+                .map(|f| {
+                    format!(
+                        "<li>{} → {}</li>",
+                        clean(&f.host, 128),
+                        clean(&f.backend_id, 64)
+                    )
+                })
+                .collect();
+            format!("<ul>{items}</ul>")
+        };
+        let stale_note = if p.stale {
+            format!(
+                "<p>{} stale read-only · actions disabled ({})</p>",
+                badge("warn", "stale"),
+                clean(p.stale_reason.as_deref().unwrap_or("node_unreachable"), 64)
+            )
+        } else {
+            format!(
+                "<p>{} live · revision {}</p>",
+                badge("ok", "online"),
+                state.revision
+            )
+        };
+        out.push_str(&format!(
+            "<section class=\"card\"><div class=\"card-head\"><h2>Proxy {id}</h2><span class=\"muted\">{provider} · {stale_note}</span></div>\
+<section><h3>Backends</h3><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Backend</th><th scope=\"col\">Address</th><th scope=\"col\">Server</th><th scope=\"col\">Weight</th><th scope=\"col\">Players</th><th scope=\"col\">Health</th><th scope=\"col\">Drain countdown</th></tr></thead><tbody>{rows}</tbody></table></div></section>\
+<section><h3>Forced hosts</h3>{forced}</section>\
+<section><h3>MOTD / fallback</h3><p>{motd}</p><p class=\"muted\">Player cap {cap} · maintenance {maint} · \"{mmsg}\"</p></section>\
+<p class=\"muted\">Typed actions: <code>proxy_backend_add</code>, <code>proxy_backend_drain</code>, <code>proxy_backend_undrain</code>, <code>proxy_backend_remove</code>, <code>proxy_forced_hosts_set</code>, <code>proxy_motd_set</code>, <code>proxy_cap_set</code>, <code>proxy_maintenance_set</code>, <code>proxy_transfer_player</code> through the action API. Reason, step-up, revision CAS and audit enforced server-side.</p></section>",
+            id = esc(&state.proxy_id),
+            provider = clean(&state.provider, 32),
+            motd = clean(&state.motd, 512),
+            cap = state.player_cap,
+            maint = if state.maintenance { "enabled" } else { "off" },
+            mmsg = clean(&state.maintenance_message, 256),
+        ));
+    }
+    out
+}
+
+pub fn render_rolling_restarts(runs: &[RollingRestartRun], now_ms: u64) -> String {
+    if runs.is_empty() {
+        return "<section class=\"card\"><p class=\"muted\">No rolling restarts recorded yet. Start a run with <code>rolling_restart_start</code> (maxUnavailable=1 enforced).</p></section>".into();
+    }
+    let mut rows = String::new();
+    for r in runs {
+        let transitions: String = r
+            .transitions
+            .iter()
+            .map(|t| {
+                format!(
+                    "{} {}:{} {}",
+                    fmt_ts(t.ts_ms),
+                    clean(&t.server_id, 64),
+                    clean(&t.step, 32),
+                    clean(&t.status, 32)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("<br>");
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            clean(&r.group_id, 64),
+            badge(
+                match r.status.as_str() {
+                    "completed" => "ok",
+                    "aborted" => "crit",
+                    "paused" => "warn",
+                    _ => "ok",
+                },
+                &r.status
+            ),
+            clean(r.current_server().unwrap_or("—"), 64),
+            clean(&r.current_step, 32),
+            fmt_duration(now_ms.saturating_sub(r.step_started_ms) / 1000),
+            clean(r.next_server().unwrap_or("—"), 64),
+            clean(r.failed_server.as_deref().unwrap_or("—"), 64),
+            r.down_server
+                .as_deref()
+                .map(|s| format!("down: {}", clean(s, 64)))
+                .unwrap_or_else(|| "none down".into()),
+            transitions,
+        ));
+    }
+    format!(
+        "<section class=\"card\"><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Group</th><th scope=\"col\">Status</th><th scope=\"col\">Current server</th><th scope=\"col\">Step</th><th scope=\"col\">Elapsed</th><th scope=\"col\">Next server</th><th scope=\"col\">Failed server</th><th scope=\"col\">Availability</th><th scope=\"col\">Transitions</th></tr></thead><tbody>{rows}</tbody></table></div></section>"
     )
 }
 
