@@ -632,7 +632,7 @@ async fn e1b_inventory_stale_revision_slot_mismatch_and_idempotency() {
     assert_eq!(body["code"], "step_up_required");
 
     let req: ActionRequest = serde_json::from_value(req_value.clone()).unwrap();
-    let fingerprint = sunrise_panel::mutations::action_fingerprint(&req);
+    let fingerprint = sunrise_panel::mutations::request_step_up_fingerprint(&req);
     let step_token = state
         .store
         .issue_step_up_ticket(
@@ -746,7 +746,7 @@ async fn e1b_inventory_stale_revision_slot_mismatch_and_idempotency() {
         }
     });
     let big_req: ActionRequest = serde_json::from_value(big_nbt.clone()).unwrap();
-    let fp = sunrise_panel::mutations::action_fingerprint(&big_req);
+    let fp = sunrise_panel::mutations::request_step_up_fingerprint(&big_req);
     let st = state
         .store
         .issue_step_up_ticket(
@@ -807,7 +807,7 @@ async fn e1b_missing_reason_and_stepup_enforcement() {
 
     // Valid step-up ticket completes and is single-use.
     let req: ActionRequest = serde_json::from_value(kill.clone()).unwrap();
-    let fp = sunrise_panel::mutations::action_fingerprint(&req);
+    let fp = sunrise_panel::mutations::request_step_up_fingerprint(&req);
     let st = state
         .store
         .issue_step_up_ticket(
@@ -870,7 +870,7 @@ async fn e1b_csrf_origin_and_session_cookie_flow() {
         .store
         .create_session("user:owner", "moderator", "network", "", 3600)
         .unwrap();
-    let cookie = format!("__Host-sunrise_session={}", session.session_id);
+    let cookie = format!("sunrise_session={}", session.session_id);
     let body = json!({
         "schema_version": 1,
         "panel_id": "announcements.panel",
@@ -979,7 +979,7 @@ async fn e1b_csrf_origin_and_session_cookie_flow() {
             uri,
             &body,
             None,
-            Some("__Host-sunrise_session=not-a-session"),
+            Some("sunrise_session=not-a-session"),
             Some(&session.csrf_token),
             Some(ORIGIN_OK),
         ),
@@ -1057,7 +1057,7 @@ async fn e1b_lifecycle_broadcast_cron_backup_announcement_moderation_audit() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "body={body}");
     let req: ActionRequest = serde_json::from_value(graceful.clone()).unwrap();
-    let fp = sunrise_panel::mutations::action_fingerprint(&req);
+    let fp = sunrise_panel::mutations::request_step_up_fingerprint(&req);
     let st = state
         .store
         .issue_step_up_ticket(
@@ -1224,7 +1224,7 @@ async fn e1b_lifecycle_broadcast_cron_backup_announcement_moderation_audit() {
         send_action(&app, "backup.panel/actions/restore", &restore, Some(&admin)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "body={body}");
     let req: ActionRequest = serde_json::from_value(restore.clone()).unwrap();
-    let fp = sunrise_panel::mutations::action_fingerprint(&req);
+    let fp = sunrise_panel::mutations::request_step_up_fingerprint(&req);
     let st = state
         .store
         .issue_step_up_ticket(
@@ -1275,7 +1275,7 @@ async fn e1b_lifecycle_broadcast_cron_backup_announcement_moderation_audit() {
         }
         if needs_stepup {
             let req: ActionRequest = serde_json::from_value(req_value.clone()).unwrap();
-            let fp = sunrise_panel::mutations::action_fingerprint(&req);
+            let fp = sunrise_panel::mutations::request_step_up_fingerprint(&req);
             let st = state
                 .store
                 .issue_step_up_ticket(
@@ -1349,7 +1349,7 @@ async fn e1b_audit_failure_fails_closed_before_execution() {
     let container = player_inventory();
     let req_value = inventory_request(107, "idem-inventory-audit-fail", true);
     let req: ActionRequest = serde_json::from_value(req_value.clone()).unwrap();
-    let fp = sunrise_panel::mutations::action_fingerprint(&req);
+    let fp = sunrise_panel::mutations::request_step_up_fingerprint(&req);
     let st = state
         .store
         .issue_step_up_ticket(

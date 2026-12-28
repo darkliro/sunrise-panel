@@ -70,7 +70,7 @@ async fn get_json(app: &axum::Router, uri: &str, bearer: &str) -> (StatusCode, V
 
 fn issue_step_up(state: &AppState, bearer: &str, kind: &str, body: &Value, rev: u64) -> String {
     let req: ActionRequest = serde_json::from_value(body.clone()).expect("action request");
-    let fp = sunrise_panel::mutations::action_fingerprint(&req);
+    let fp = sunrise_panel::mutations::request_step_up_fingerprint(&req);
     state
         .store
         .issue_step_up_ticket(
@@ -545,4 +545,64 @@ async fn e1f_heartbeat_rejects_spoofed_mtls_headers_without_hmac() {
             "{status}: {text}"
         );
     }
+}
+
+#[tokio::test]
+async fn e1f_legacy_files_routes_never_escape_smp_main_root() {
+    let (_dir, state) = fixture_state("e1f-legacy-files-scope");
+    let app = router(state.clone());
+    let admin_smp = bearer_token(&state, "admin", "server", "smp-main");
+    let root = state.server_data_root();
+    std::fs::create_dir_all(root.join("smp-main")).unwrap();
+    std::fs::create_dir_all(root.join("events")).unwrap();
+    std::fs::create_dir_all(root.join("backups/smp-main")).unwrap();
+    std::fs::write(root.join("smp-main/allowed.txt"), "allowed").unwrap();
+    std::fs::write(root.join("events/secret.txt"), "EVENTS-SECRET").unwrap();
+    std::fs::write(root.join("backups/smp-main/manifest.txt"), "BACKUP-SECRET").unwrap();
+
+    let (status, _, listing) =
+        send(&app, get_with_bearer("/api/v1/files?path=.", &admin_smp)).await;
+    assert_eq!(status, StatusCode::OK, "{listing}");
+    assert!(listing.contains("allowed.txt"), "{listing}");
+    assert!(!listing.contains("events"), "{listing}");
+    assert!(!listing.contains("backups"), "{listing}");
+
+    for path in [
+        "events",
+        "events/secret.txt",
+        "../events/secret.txt",
+        "backups",
+        "backups/smp-main/manifest.txt",
+    ] {
+        let (status, _, body) = send(
+            &app,
+            get_with_bearer(&format!("/api/v1/files?path={path}"), &admin_smp),
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK, "list path={path} body={body}");
+        assert!(!body.contains("EVENTS-SECRET"), "{body}");
+        assert!(!body.contains("BACKUP-SECRET"), "{body}");
+
+        let (status, _, body) = send(
+            &app,
+            get_with_bearer(&format!("/api/v1/files/read?path={path}"), &admin_smp),
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK, "read path={path} body={body}");
+        assert!(!body.contains("EVENTS-SECRET"), "{body}");
+        assert!(!body.contains("BACKUP-SECRET"), "{body}");
+    }
+    let (status, _, file) = send(
+        &app,
+        get_with_bearer("/api/v1/files/read?path=allowed.txt", &admin_smp),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{file}");
+    assert!(file.contains("allowed"));
+
+    let (status, _, page) = send(&app, get_with_bearer("/files", &admin_smp)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("allowed.txt"));
+    assert!(!page.contains("secret"));
+    assert!(!page.contains("backups"));
 }

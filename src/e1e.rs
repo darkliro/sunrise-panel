@@ -321,8 +321,8 @@ pub struct AnticheatGroup {
     pub revision: u64,
 }
 
-pub fn anticheat_group_key(suspect_id: &str, check: &str) -> String {
-    format!("{suspect_id}::{check}")
+pub fn anticheat_group_key(server_id: &str, suspect_id: &str, check: &str) -> String {
+    format!("{server_id}::{suspect_id}::{check}")
 }
 
 pub fn build_anticheat_groups(
@@ -330,10 +330,44 @@ pub fn build_anticheat_groups(
     decisions: &BTreeMap<String, AnticheatDecisionRecord>,
     revisions: &HashMap<String, u64>,
 ) -> Vec<AnticheatGroup> {
+    build_anticheat_groups_filtered(violations, decisions, revisions, |_| true)
+}
+
+pub fn build_anticheat_groups_for_scope(
+    violations: &[AnticheatViolation],
+    decisions: &BTreeMap<String, AnticheatDecisionRecord>,
+    revisions: &HashMap<String, u64>,
+    server_scope: Option<&str>,
+) -> Vec<AnticheatGroup> {
+    build_anticheat_groups_filtered(violations, decisions, revisions, |server_id| {
+        server_scope.is_none_or(|scope| server_id == scope)
+    })
+}
+
+pub fn build_anticheat_groups_for_servers(
+    violations: &[AnticheatViolation],
+    decisions: &BTreeMap<String, AnticheatDecisionRecord>,
+    revisions: &HashMap<String, u64>,
+    allowed_servers: &[String],
+) -> Vec<AnticheatGroup> {
+    build_anticheat_groups_filtered(violations, decisions, revisions, |server_id| {
+        allowed_servers.iter().any(|allowed| allowed == server_id)
+    })
+}
+
+fn build_anticheat_groups_filtered<F: Fn(&str) -> bool>(
+    violations: &[AnticheatViolation],
+    decisions: &BTreeMap<String, AnticheatDecisionRecord>,
+    revisions: &HashMap<String, u64>,
+    allow_server: F,
+) -> Vec<AnticheatGroup> {
     let mut groups: BTreeMap<String, Vec<&AnticheatViolation>> = BTreeMap::new();
     for v in violations {
+        if !allow_server(&v.server_id) {
+            continue;
+        }
         groups
-            .entry(anticheat_group_key(&v.suspect_id, &v.check))
+            .entry(anticheat_group_key(&v.server_id, &v.suspect_id, &v.check))
             .or_default()
             .push(v);
     }
@@ -1589,6 +1623,25 @@ mod tests {
         assert_eq!(groups[0].last_seen_ms, 200);
         assert_eq!(groups[0].ping_ms, 20);
         assert_eq!(groups[0].revision, 1);
+        assert_eq!(groups[0].group_key, "smp-main::p::reach");
+
+        let mut other = violations[0].clone();
+        other.id = "v3".into();
+        other.server_id = "events".into();
+        other.flagged_at_ms = 300;
+        let mut mixed = violations.clone();
+        mixed.push(other);
+        let groups = build_anticheat_groups(&mixed, &BTreeMap::new(), &HashMap::new());
+        assert_eq!(groups.len(), 2);
+        let scoped = build_anticheat_groups_for_scope(
+            &mixed,
+            &BTreeMap::new(),
+            &HashMap::new(),
+            Some("events"),
+        );
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].server_id, "events");
+        assert_eq!(scoped[0].group_key, "events::p::reach");
         let full = unmask_ip_for("some-player", "203.0.113.•••");
         assert!(full.starts_with("203.0.113."));
         assert!(!full.contains('•'));

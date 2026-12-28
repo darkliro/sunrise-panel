@@ -75,7 +75,7 @@ async fn get_text_with_bearer(app: &axum::Router, uri: &str, bearer: &str) -> (S
 
 fn issue_step_up(state: &AppState, bearer: &str, kind: &str, body: &Value, rev: u64) -> String {
     let req: ActionRequest = serde_json::from_value(body.clone()).expect("action request");
-    let fp = sunrise_panel::mutations::action_fingerprint(&req);
+    let fp = sunrise_panel::mutations::request_step_up_fingerprint(&req);
     state
         .store
         .issue_step_up_ticket(
@@ -474,7 +474,13 @@ async fn e1e_anticheat_human_queue_grouping_and_verdicts() {
     assert_eq!(body["auto_ban"], false);
     let groups = body["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 3);
-    let reach_key = format!("{ELYRA}::reach");
+    let reach_key = groups
+        .iter()
+        .find(|g| g["suspect_id"] == ELYRA && g["check"] == "reach")
+        .unwrap()["group_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let reach = groups.iter().find(|g| g["group_key"] == reach_key).unwrap();
     assert_eq!(reach["count"], 3);
     assert_eq!(reach["ping_ms"], 184);
@@ -846,4 +852,120 @@ async fn e1e_staff_sla_handover_appeals_and_liveops() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(liveops["schedules"][0]["status"], "cancelled");
     assert!(state.store.verify_audit_chain().is_ok());
+}
+
+#[tokio::test]
+async fn e1e_anticheat_groups_are_isolated_per_server() {
+    let (_dir, state) = fixture_state("e1e-anticheat-isolation");
+    let app = router(state.clone());
+    let helper = bearer_token(&state, "helper", "network", "");
+    let mod_events = bearer_token(&state, "moderator", "server", "events");
+
+    let now = now_ms();
+    let ev_events = "0195f1f2-0000-7000-8000-000000000c99";
+    let body = b"{\"slice\":\"events reach flags\"}";
+    state
+        .store
+        .put_evidence_with_id(
+            ev_events,
+            "combat_log_slice",
+            Some("events"),
+            &sunrise_panel::store::sha256_hex(body),
+            "application/json",
+            body,
+            now,
+        )
+        .unwrap();
+    {
+        let mut engine = state.mutations.lock().unwrap();
+        engine.record_anticheat_violation(sunrise_panel::e1e::AnticheatViolation {
+            id: "ac-events-1".into(),
+            server_id: "events".into(),
+            suspect_id: ELYRA.into(),
+            suspect_name: "Elyra".into(),
+            check: "reach".into(),
+            detail: "distance 4.4 blocks".into(),
+            ping_ms: 30,
+            tps: 19.9,
+            flagged_at_ms: now,
+            evidence: Vec::new(),
+        });
+    }
+
+    // Network helper sees both servers as separate groups with distinct keys.
+    let (status, body) = get_json(&app, "/api/v1/anticheat", &helper).await;
+    assert_eq!(status, StatusCode::OK);
+    let groups = body["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 4);
+    let smp_key = groups
+        .iter()
+        .find(|g| g["server_id"] == "smp-main" && g["check"] == "reach")
+        .unwrap()["group_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let events_key = groups.iter().find(|g| g["server_id"] == "events").unwrap()["group_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(smp_key, events_key);
+    assert!(smp_key.starts_with("smp-main::"));
+    assert!(events_key.starts_with("events::"));
+
+    // Server(B)-scoped moderator can only read Server(B) groups.
+    let (status, body) = get_json(&app, "/api/v1/anticheat", &mod_events).await;
+    assert_eq!(status, StatusCode::OK);
+    let scoped = body["groups"].as_array().unwrap();
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped[0]["server_id"], "events");
+    assert_eq!(scoped[0]["group_key"], events_key);
+
+    // Cross-server verdict attempt targeting Server(B) with a Server(A) group is denied.
+    let cross_group = action_body(
+        "decide-cross-group",
+        "anticheat_decision",
+        json!({"kind": "player", "server_id": "events", "player_id": ELYRA}),
+        1,
+        "ac-cross-group",
+        Some("attempt cross-server verdict"),
+        json!({"kind": "anticheat_decision", "item_id": smp_key, "decision": "false_positive"}),
+    );
+    let (status, resp) = send_action(&app, &state, &mod_events, cross_group).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{resp}");
+
+    // Cross-server evidence attachment is denied even on an in-scope group.
+    let cross_evidence = action_body(
+        "decide-cross-evidence",
+        "anticheat_decision",
+        json!({"kind": "player", "server_id": "events", "player_id": ELYRA}),
+        1,
+        "ac-cross-evidence",
+        Some("attempt cross-server evidence"),
+        json!({
+            "kind": "anticheat_decision",
+            "item_id": events_key,
+            "decision": "inconclusive",
+            "evidence_ids": ["0195f1f2-0000-7000-8000-000000000c01"]
+        }),
+    );
+    let (status, resp) = send_action(&app, &state, &mod_events, cross_evidence).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{resp}");
+
+    // Matching-server verdict with Server(B) evidence succeeds.
+    let ok = action_body(
+        "decide-events",
+        "anticheat_decision",
+        json!({"kind": "player", "server_id": "events", "player_id": ELYRA}),
+        1,
+        "ac-events-ok",
+        Some("review events flags"),
+        json!({
+            "kind": "anticheat_decision",
+            "item_id": events_key,
+            "decision": "false_positive",
+            "evidence_ids": [ev_events]
+        }),
+    );
+    let (status, resp) = send_action(&app, &state, &mod_events, ok).await;
+    assert_eq!(status, StatusCode::OK, "{status} {resp}");
 }

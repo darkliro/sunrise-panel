@@ -73,8 +73,15 @@ async fn get_text(app: &axum::Router, uri: &str, bearer: &str) -> (StatusCode, S
     (status, text)
 }
 
-fn issue_stepup(state: &AppState, bearer: &str, kind: &str, server_id: &str, rev: u64) -> String {
-    let fp = step_up_fingerprint(kind, server_id, None, Some(rev));
+fn issue_stepup(
+    state: &AppState,
+    bearer: &str,
+    kind: &str,
+    server_id: &str,
+    rev: u64,
+    resource: &str,
+) -> String {
+    let fp = step_up_fingerprint(kind, server_id, Some(resource), Some(rev));
     state
         .store
         .issue_step_up_ticket(
@@ -203,7 +210,14 @@ async fn h3_console_command_rbac_scope_controls_audit_and_idempotency() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{resp}");
     assert_eq!(resp["code"], "step_up_required");
 
-    let token = issue_stepup(&state, &admin_smp, "console_command", "smp-main", 1);
+    let token = issue_stepup(
+        &state,
+        &admin_smp,
+        "console_command",
+        "smp-main",
+        1,
+        valid["input"]["command"].as_str().unwrap(),
+    );
     valid["step_up_token"] = json!(token);
     let audit_before = state.store.audit_count();
     let (status, resp) = post(
@@ -361,7 +375,8 @@ async fn h3_backups_api_create_preview_restore_checksum_snapshot_and_lock() {
         &admin_smp,
         "backup_restore",
         "smp-main",
-        2
+        2,
+        &backup_id
     ));
     let (status, resp) = post(
         &app,
@@ -535,7 +550,8 @@ async fn h3_resource_pack_json_form_and_app_js_helper_contract() {
             &admin_smp,
             "resource_pack_external_url_set",
             "smp-main",
-            1
+            1,
+            "https://github.com/Sunrise/pack.zip"
         ),
     });
     let (status, resp) = post(
@@ -599,7 +615,8 @@ async fn h3_server_scoped_files_and_lossless_properties_edit() {
         &admin_smp,
         "file_write",
         "smp-main",
-        1
+        1,
+        "h3.toml"
     ));
     let (status, resp) = post(
         &app,
@@ -621,7 +638,8 @@ async fn h3_server_scoped_files_and_lossless_properties_edit() {
         &admin_events,
         "file_write",
         "smp-main",
-        1
+        1,
+        "h3.toml"
     ));
     let (status, _) = post(
         &app,
@@ -739,7 +757,8 @@ async fn h3_server_scoped_files_and_lossless_properties_edit() {
         &admin_smp,
         "server_properties_apply",
         "smp-main",
-        1
+        1,
+        "server.properties"
     ));
     let (status, resp) = post(
         &app,
@@ -861,4 +880,80 @@ async fn h3_pages_have_clickable_controls_and_zero_inline_onclick() {
         sunrise_panel::rbac::Permission::PanelConfigEdit
     );
     assert!(policy.requires_reason && policy.requires_step_up);
+}
+
+#[tokio::test]
+async fn h3_step_up_ticket_is_bound_to_concrete_resource() {
+    let (_dir, state) = fixture_state("h3-stepup-resource");
+    let app = router(state.clone());
+    let admin_smp = bearer_token(&state, "admin", "server", "smp-main");
+    std::fs::create_dir_all(state.server_data_root().join("smp-main")).unwrap();
+
+    let action = action_body(
+        "files.panel",
+        "write",
+        "file_write",
+        json!({"kind": "file", "server_id": "smp-main", "path": "a.toml"}),
+        1,
+        "h3-stepup-resource-a",
+        Some("write concrete file"),
+        json!({"kind": "file_write", "path": "a.toml", "content_b64": "bW90ZCA9ICJhIgo="}),
+    );
+
+    // Ticket issued for resource "b.toml" must be rejected when applied to "a.toml".
+    let (status, issued) = post(
+        &app,
+        "/api/v1/step-up",
+        &json!({
+            "token": admin_smp,
+            "reason": "authorize file write",
+            "action": "file_write",
+            "server_id": "smp-main",
+            "resource": "b.toml",
+            "revision": 1
+        }),
+        &admin_smp,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{issued}");
+    let mut wrong = action.clone();
+    wrong["step_up_token"] = issued["step_up_token"].clone();
+    let (status, resp) = post(
+        &app,
+        "/api/v1/panels/files.panel/actions/write",
+        &wrong,
+        &admin_smp,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(resp["code"], "step_up_required");
+    assert!(!state.server_data_root().join("smp-main/a.toml").exists());
+
+    // Ticket issued for resource "a.toml" at the same revision succeeds.
+    let (status, issued) = post(
+        &app,
+        "/api/v1/step-up",
+        &json!({
+            "token": admin_smp,
+            "reason": "authorize file write",
+            "action": "file_write",
+            "server_id": "smp-main",
+            "resource": "a.toml",
+            "revision": 1
+        }),
+        &admin_smp,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{issued}");
+    let mut ok = action;
+    ok["step_up_token"] = issued["step_up_token"].clone();
+    let (status, resp) = post(
+        &app,
+        "/api/v1/panels/files.panel/actions/write",
+        &ok,
+        &admin_smp,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert!(state.server_data_root().join("smp-main/a.toml").exists());
 }

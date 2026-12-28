@@ -211,7 +211,7 @@ fn get_with_bearer(uri: &str, bearer: &str) -> Request<Body> {
 
 fn issue_step_up(state: &AppState, bearer: &str, body: &Value, rev: u64) -> String {
     let req: ActionRequest = serde_json::from_value(body.clone()).expect("action request");
-    let fp = sunrise_panel::mutations::action_fingerprint(&req);
+    let fp = sunrise_panel::mutations::request_step_up_fingerprint(&req);
     let kind = req.kind;
     let kind_str = serde_json::to_value(kind)
         .ok()

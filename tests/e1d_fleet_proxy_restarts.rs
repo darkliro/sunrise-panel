@@ -70,7 +70,7 @@ async fn get_json(app: &axum::Router, uri: &str, bearer: &str) -> (StatusCode, V
 
 fn issue_step_up(state: &AppState, bearer: &str, kind: &str, body: &Value, rev: u64) -> String {
     let req: ActionRequest = serde_json::from_value(body.clone()).expect("action request");
-    let fp = sunrise_panel::mutations::action_fingerprint(&req);
+    let fp = sunrise_panel::mutations::request_step_up_fingerprint(&req);
     state
         .store
         .issue_step_up_ticket(

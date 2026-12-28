@@ -695,6 +695,16 @@ impl AppState {
             .anticheat_groups()
     }
 
+    pub fn anticheat_groups_for_servers(
+        &self,
+        allowed: &[String],
+    ) -> Vec<crate::e1e::AnticheatGroup> {
+        self.mutations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .anticheat_groups_for_servers(allowed)
+    }
+
     pub fn economy_health(&self, now: u64) -> crate::e1e::EconomyHealthView {
         self.mutations
             .lock()

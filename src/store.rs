@@ -627,13 +627,22 @@ impl Store {
     }
 
     pub fn revoke_scoped_token(&self, prefix: &str) -> bool {
-        self.lock()
+        let conn = self.lock();
+        let token_revoked = conn
             .execute(
                 "UPDATE scoped_tokens SET revoked=1 WHERE prefix=?1",
                 params![prefix],
             )
             .map(|n| n > 0)
-            .unwrap_or(false)
+            .unwrap_or(false);
+        let session_revoked = conn
+            .execute(
+                "DELETE FROM sessions WHERE actor_id=?1",
+                params![format!("token:{prefix}")],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        token_revoked || session_revoked
     }
 
     pub fn create_session(
@@ -850,11 +859,15 @@ impl Store {
         {
             return Err(StepUpFailure::Mismatch);
         }
-        conn.execute(
-            "UPDATE step_up_tickets SET used=1 WHERE token_hash=?1 AND used=0",
-            params![hash],
-        )
-        .map_err(|_| StepUpFailure::Invalid)?;
+        let changed = conn
+            .execute(
+                "UPDATE step_up_tickets SET used=1 WHERE token_hash=?1 AND used=0",
+                params![hash],
+            )
+            .map_err(|_| StepUpFailure::Invalid)?;
+        if changed != 1 {
+            return Err(StepUpFailure::AlreadyUsed);
+        }
         Ok(ticket)
     }
 

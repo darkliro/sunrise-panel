@@ -12,6 +12,7 @@ use crate::rbac::{Grant, Role, Scope};
 use crate::store::{Store, constant_time_eq};
 
 pub const SESSION_COOKIE: &str = "__Host-sunrise_session";
+pub const SESSION_COOKIE_HTTP: &str = "sunrise_session";
 pub const CSRF_HEADER: &str = "x-sunrise-csrf";
 
 pub const LOGIN_MAX_FAILURES: u32 = 5;
@@ -27,10 +28,18 @@ pub fn cookie_secure(cfg: &Config) -> bool {
     cfg.tls_terminated || cfg.public_origin.starts_with("https://")
 }
 
+pub fn session_cookie_name(secure: bool) -> &'static str {
+    if secure {
+        SESSION_COOKIE
+    } else {
+        SESSION_COOKIE_HTTP
+    }
+}
+
 pub fn session_cookie_header(session_id: &str, max_age_secs: u64, secure: bool) -> String {
     let mut value = format!(
         "{}={session_id}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age_secs}",
-        SESSION_COOKIE
+        session_cookie_name(secure)
     );
     if secure {
         value.push_str("; Secure");
@@ -41,7 +50,7 @@ pub fn session_cookie_header(session_id: &str, max_age_secs: u64, secure: bool) 
 pub fn clear_session_cookie_header(secure: bool) -> String {
     let mut value = format!(
         "{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
-        SESSION_COOKIE
+        session_cookie_name(secure)
     );
     if secure {
         value.push_str("; Secure");
@@ -214,7 +223,7 @@ pub async fn resolve_principal(
         return Ok((identity, principal));
     }
 
-    if let Some(session_token) = cookie_value(headers, SESSION_COOKIE) {
+    if let Some(session_token) = cookie_value(headers, session_cookie_name(cookie_secure(cfg))) {
         let session = store
             .get_session(&session_token)
             .ok_or(AuthFailure::InvalidToken)?;

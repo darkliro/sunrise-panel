@@ -8,7 +8,9 @@ use axum::http::header::{CONTENT_TYPE, RETRY_AFTER, SET_COOKIE};
 use axum::http::{Request, StatusCode};
 use common::{TempDir, fixture_state, request, router, send, test_config};
 use serde_json::{Value, json};
-use sunrise_panel::auth::{SESSION_COOKIE, session_cookie_header};
+use sunrise_panel::auth::{
+    SESSION_COOKIE, SESSION_COOKIE_HTTP, session_cookie_header, session_cookie_name,
+};
 use sunrise_panel::state::AppState;
 use sunrise_panel::store::{SESSION_ABSOLUTE_TTL_SECS, step_up_fingerprint};
 
@@ -132,7 +134,7 @@ async fn h2_login_page_and_session_flow_rotation_csrf_logout() {
     assert!(set_cookie.contains("Max-Age=28800"));
     assert!(!set_cookie.contains("Secure"));
     let cookie = cookie_pair(set_cookie);
-    assert!(cookie.starts_with(&format!("{SESSION_COOKIE}=")));
+    assert!(cookie.starts_with(&format!("{SESSION_COOKIE_HTTP}=")));
     let session_id = cookie.split_once('=').unwrap().1.to_string();
     assert_eq!(session_id.len(), 64);
     assert!(session_id.chars().all(|c| c.is_ascii_hexdigit()));
@@ -292,7 +294,7 @@ async fn h2_session_absolute_idle_expiry_and_secure_flag() {
     cfg.tls_terminated = true;
     let state_tls = AppState::new(cfg, "test").unwrap();
     let app_tls = router(state_tls.clone());
-    let token = issued(&state_tls, "viewer", "network", "");
+    let token = issued(&state_tls, "admin", "network", "");
     let (status, headers, _) = send(
         &app_tls,
         post_req("/api/v1/auth/session", &json!({ "token": token }), &[]),
@@ -302,7 +304,25 @@ async fn h2_session_absolute_idle_expiry_and_secure_flag() {
     let sc = headers.get(SET_COOKIE).unwrap().to_str().unwrap();
     assert!(sc.contains("Secure"));
     assert!(sc.contains("Max-Age=28800"));
+    assert!(sc.starts_with(&format!("{SESSION_COOKIE}=")));
+    assert_eq!(session_cookie_name(true), SESSION_COOKIE);
+    assert_eq!(session_cookie_name(false), SESSION_COOKIE_HTTP);
     assert_eq!(SESSION_ABSOLUTE_TTL_SECS, 28800);
+    // The TLS-mode cookie name authenticates over TLS; the plain-HTTP name is not accepted.
+    let tls_cookie = cookie_pair(sc);
+    let (status, _, _) = send(
+        &app_tls,
+        get_with_headers("/api/v1/audit", &[("cookie", &tls_cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let wrong_name = format!("sunrise_session={}", tls_cookie.split_once('=').unwrap().1);
+    let (status, _, _) = send(
+        &app_tls,
+        get_with_headers("/api/v1/audit", &[("cookie", &wrong_name)]),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -781,4 +801,26 @@ async fn h2_cli_scoped_token_issue_list_revoke_and_audit() {
     let events = store.list_audit(50, None);
     assert!(events.iter().any(|e| e.action_kind == "token.issue"));
     assert!(events.iter().any(|e| e.action_kind == "token.revoke"));
+}
+
+#[tokio::test]
+async fn h2_revoke_scoped_token_revokes_browser_sessions() {
+    let (_dir, state) = fixture_state("h2-revoke-sessions");
+    let (token, prefix) = state
+        .store
+        .issue_scoped_token("revoke-me", "admin", "network", "", 3600)
+        .unwrap();
+    let session = state
+        .store
+        .create_session(&format!("token:{prefix}"), "admin", "network", "", 3600)
+        .unwrap();
+    let other = state
+        .store
+        .create_session("token:other", "admin", "network", "", 3600)
+        .unwrap();
+    assert!(state.store.get_session(&session.session_id).is_some());
+    assert!(state.store.revoke_scoped_token(&prefix));
+    assert!(state.store.verify_scoped_token(&token).is_none());
+    assert!(state.store.get_session(&session.session_id).is_none());
+    assert!(state.store.get_session(&other.session_id).is_some());
 }

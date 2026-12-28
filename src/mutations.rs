@@ -292,6 +292,7 @@ enum StateMutation {
         server_id: String,
         backup_id: String,
         pre_snapshot_id: String,
+        manifest_sha256: String,
     },
 }
 
@@ -515,6 +516,219 @@ pub fn action_fingerprint(request: &ActionRequest) -> String {
 
 fn fingerprint_target_label(request: &ActionRequest) -> String {
     serde_json::to_string(&request.target).unwrap_or_default()
+}
+
+fn lifecycle_op_name(op: LifecycleOp) -> &'static str {
+    match op {
+        LifecycleOp::Start => "start",
+        LifecycleOp::GracefulStop => "graceful_stop",
+        LifecycleOp::Restart => "restart",
+        LifecycleOp::Kill => "kill",
+    }
+}
+
+fn moderation_op_name(op: ModerationOp) -> &'static str {
+    match op {
+        ModerationOp::Warn => "warn",
+        ModerationOp::Mute => "mute",
+        ModerationOp::Kick => "kick",
+        ModerationOp::Tempban => "tempban",
+        ModerationOp::Ban => "ban",
+        ModerationOp::Unban => "unban",
+    }
+}
+
+fn container_resource(container: &ContainerRef) -> String {
+    match container {
+        ContainerRef::PlayerInventory { player_id } => format!("player_inventory:{player_id}"),
+        ContainerRef::PlayerEnderChest { player_id } => {
+            format!("player_ender_chest:{player_id}")
+        }
+        ContainerRef::PlayerArmor { player_id } => format!("player_armor:{player_id}"),
+        ContainerRef::BlockContainer {
+            dimension, x, y, z, ..
+        } => format!("block:{dimension}:{x}:{y}:{z}"),
+        ContainerRef::ModdedCustom { container_id, .. } => {
+            format!("modded:{container_id}")
+        }
+    }
+}
+
+pub fn step_up_resource_for_input(input: &ActionInput) -> String {
+    match input {
+        ActionInput::InventorySlotEdit { container, .. } => container_resource(container),
+        ActionInput::ServerLifecycle { server_id, op, .. } => {
+            format!("{server_id}:{}", lifecycle_op_name(*op))
+        }
+        ActionInput::ConsoleCommand { command, .. } => command.clone(),
+        ActionInput::Moderation { player_id, op, .. } => {
+            format!("{player_id}:{}", moderation_op_name(*op))
+        }
+        ActionInput::AnnouncementSend { scope, .. } => match scope {
+            AnnouncementScope::Network => "network".into(),
+            AnnouncementScope::Server { server_id } => server_id.clone(),
+        },
+        ActionInput::FileWrite { path, .. } | ActionInput::FileDelete { path } => path.clone(),
+        ActionInput::FileRename { path, new_path } => format!("{path}->{new_path}"),
+        ActionInput::BackupCreate { server_id, .. } => server_id.clone(),
+        ActionInput::BackupRestore { backup_id, .. }
+        | ActionInput::BackupDelete { backup_id, .. } => backup_id.clone(),
+        ActionInput::CronUpsert { job_id, name, .. } => {
+            job_id.clone().unwrap_or_else(|| name.clone())
+        }
+        ActionInput::CronDelete { job_id } | ActionInput::CronRunNow { job_id } => job_id.clone(),
+        ActionInput::RollbackExecute { preview_id, .. } => preview_id.clone(),
+        ActionInput::ConfigApply { file, .. } | ActionInput::ConfigUndo { file, .. } => {
+            file.clone()
+        }
+        ActionInput::PermissionTreeApply { server_id, .. } => server_id.clone(),
+        ActionInput::PermissionTreeUndo { snapshot_id, .. } => snapshot_id.clone(),
+        ActionInput::ProxyBackendAdd {
+            proxy_id,
+            backend_id,
+            ..
+        }
+        | ActionInput::ProxyBackendDrain {
+            proxy_id,
+            backend_id,
+            ..
+        }
+        | ActionInput::ProxyBackendUndrain {
+            proxy_id,
+            backend_id,
+            ..
+        }
+        | ActionInput::ProxyBackendRemove {
+            proxy_id,
+            backend_id,
+            ..
+        } => format!("{proxy_id}:{backend_id}"),
+        ActionInput::ProxyTransferPlayer {
+            proxy_id,
+            player_id,
+            to_backend,
+            ..
+        } => format!("{proxy_id}:{player_id}:{to_backend}"),
+        ActionInput::ProxyMaintenanceSet { proxy_id, .. }
+        | ActionInput::ProxyMotdSet { proxy_id, .. }
+        | ActionInput::ProxyForcedHostsSet { proxy_id, .. }
+        | ActionInput::ProxyCapSet { proxy_id, .. } => proxy_id.clone(),
+        ActionInput::RollingRestartStart { group_id, .. } => group_id.clone(),
+        ActionInput::RollingRestartPause { run_id }
+        | ActionInput::RollingRestartAbort { run_id }
+        | ActionInput::RollingRestartResume { run_id } => run_id.clone(),
+        ActionInput::ReportClaim { report_id }
+        | ActionInput::ReportClose { report_id, .. }
+        | ActionInput::ReportEscalate { report_id, .. }
+        | ActionInput::ReportComment { report_id, .. } => report_id.clone(),
+        ActionInput::AnticheatDecision { item_id, .. } => item_id.clone(),
+        ActionInput::EconomyCaseCreate {
+            subject_player_id, ..
+        } => subject_player_id.clone(),
+        ActionInput::EconomyCaseUpdate { case_id, .. } => case_id.clone(),
+        ActionInput::PlayerIpUnmask { player_id, .. } => player_id.clone(),
+        ActionInput::AppealDecide { appeal_id, .. } => appeal_id.clone(),
+        ActionInput::LiveOpsSchedule {
+            server_id,
+            at_ms,
+            schedule_id,
+            ..
+        } => schedule_id
+            .clone()
+            .unwrap_or_else(|| format!("{server_id}:{at_ms}")),
+        ActionInput::LiveOpsCancel { schedule_id } => schedule_id.clone(),
+        ActionInput::StaffHandoverWrite { .. } => "staff_handover".into(),
+        ActionInput::ModInstallCatalog { mod_id, .. }
+        | ActionInput::ModEnable { mod_id, .. }
+        | ActionInput::ModDisable { mod_id, .. }
+        | ActionInput::ModUpdate { mod_id, .. }
+        | ActionInput::ModRemove { mod_id, .. }
+        | ActionInput::ModFleetRollout { mod_id, .. } => mod_id.clone(),
+        ActionInput::ModUploadInstall { filename, .. } => filename.clone(),
+        ActionInput::ModRollback { snapshot_id, .. } => snapshot_id.clone(),
+        ActionInput::DatapackInstall {
+            world_id, filename, ..
+        } => format!("{world_id}:{filename}"),
+        ActionInput::DatapackEnable {
+            world_id, pack_id, ..
+        }
+        | ActionInput::DatapackDisable {
+            world_id, pack_id, ..
+        }
+        | ActionInput::DatapackRemove {
+            world_id, pack_id, ..
+        } => format!("{world_id}:{pack_id}"),
+        ActionInput::DatapackReorder { world_id, .. }
+        | ActionInput::DatapackReload { world_id, .. } => world_id.clone(),
+        ActionInput::DatapackRollback {
+            world_id,
+            snapshot_id,
+            ..
+        } => format!("{world_id}:{snapshot_id}"),
+        ActionInput::ResourcePackUpload { filename, .. } => filename.clone(),
+        ActionInput::ResourcePackActivate { version_id, .. }
+        | ActionInput::ResourcePackRemove { version_id, .. } => version_id.clone(),
+        ActionInput::ResourcePackExternalUrlSet { url, .. } => url.clone(),
+        ActionInput::ResourcePackRollback { snapshot_id, .. } => snapshot_id.clone(),
+        ActionInput::ServerPropertiesApply { .. } => "server.properties".into(),
+    }
+}
+
+pub fn step_up_server_id(request: &ActionRequest) -> String {
+    let from_target = target_server_id(&request.target);
+    if !from_target.is_empty() {
+        return from_target;
+    }
+    match &request.input {
+        ActionInput::ServerLifecycle { server_id, .. }
+        | ActionInput::ConsoleCommand { server_id, .. }
+        | ActionInput::BackupCreate { server_id, .. }
+        | ActionInput::BackupRestore { server_id, .. }
+        | ActionInput::BackupDelete { server_id, .. }
+        | ActionInput::ConfigApply { server_id, .. }
+        | ActionInput::ConfigUndo { server_id, .. }
+        | ActionInput::PermissionTreeApply { server_id, .. }
+        | ActionInput::PermissionTreeUndo { server_id, .. }
+        | ActionInput::PlayerIpUnmask { server_id, .. }
+        | ActionInput::LiveOpsSchedule { server_id, .. }
+        | ActionInput::ModInstallCatalog { server_id, .. }
+        | ActionInput::ModUploadInstall { server_id, .. }
+        | ActionInput::ModEnable { server_id, .. }
+        | ActionInput::ModDisable { server_id, .. }
+        | ActionInput::ModUpdate { server_id, .. }
+        | ActionInput::ModRemove { server_id, .. }
+        | ActionInput::ModRollback { server_id, .. }
+        | ActionInput::DatapackInstall { server_id, .. }
+        | ActionInput::DatapackEnable { server_id, .. }
+        | ActionInput::DatapackDisable { server_id, .. }
+        | ActionInput::DatapackReorder { server_id, .. }
+        | ActionInput::DatapackRemove { server_id, .. }
+        | ActionInput::DatapackRollback { server_id, .. }
+        | ActionInput::DatapackReload { server_id, .. }
+        | ActionInput::ResourcePackUpload { server_id, .. }
+        | ActionInput::ResourcePackActivate { server_id, .. }
+        | ActionInput::ResourcePackExternalUrlSet { server_id, .. }
+        | ActionInput::ResourcePackRemove { server_id, .. }
+        | ActionInput::ResourcePackRollback { server_id, .. }
+        | ActionInput::ServerPropertiesApply { server_id, .. } => server_id.clone(),
+        ActionInput::AnnouncementSend {
+            scope: AnnouncementScope::Server { server_id },
+            ..
+        } => server_id.clone(),
+        _ => String::new(),
+    }
+}
+
+pub fn request_step_up_fingerprint(request: &ActionRequest) -> String {
+    let action = action_kind_name(request.kind);
+    let server_id = step_up_server_id(request);
+    let resource = step_up_resource_for_input(&request.input);
+    step_up_fingerprint(
+        action,
+        &server_id,
+        Some(&resource),
+        Some(request.expected_revision),
+    )
 }
 
 fn target_server_id(target: &ActionTarget) -> String {
@@ -910,21 +1124,104 @@ fn verify_backup_archive(
     Ok(())
 }
 
+fn reject_symlink_components(base: &std::path::Path, rel: &str) -> Result<(), String> {
+    let mut cur = base.to_path_buf();
+    for part in rel.split('/') {
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err("refusing to follow symlinked path".into());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn prepare_restore_destination(
+    server_root: &std::path::Path,
+    rel: &str,
+) -> Result<PathBuf, String> {
+    match std::fs::symlink_metadata(server_root) {
+        Ok(md) if md.file_type().is_symlink() => {
+            return Err("refusing symlinked server root".into());
+        }
+        Ok(md) if !md.is_dir() => return Err("server root is not a directory".into()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(server_root).map_err(|e| e.to_string())?;
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    let mut cur = server_root.to_path_buf();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err("refusing to restore through symlinked ancestor".into());
+            }
+            Ok(md) if !md.is_dir() => {
+                return Err("restore ancestor is not a directory".into());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur).map_err(|e| e.to_string())?;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let dest = cur.join(parts.last().copied().unwrap_or(rel));
+    match std::fs::symlink_metadata(&dest) {
+        Ok(md) if md.file_type().is_symlink() => {
+            return Err("refusing to restore over symlink".into());
+        }
+        Ok(md) if md.is_dir() => {
+            return Err("refusing to restore over directory".into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    Ok(dest)
+}
+
 fn restore_backup_archive(
     root: &std::path::Path,
     server_id: &str,
     backup_id: &str,
     pre_snapshot_id: &str,
+    expected_manifest_sha256: &str,
 ) -> Result<(), String> {
     let backup = backup_dir(root, server_id, backup_id);
     let raw = std::fs::read(backup.join("manifest.json")).map_err(|e| e.to_string())?;
+    if sha256_hex(&raw) != expected_manifest_sha256 {
+        return Err("backup archive manifest checksum mismatch; refusing restore".into());
+    }
     let manifest: BackupManifest =
         serde_json::from_slice(&raw).map_err(|e| format!("corrupt backup manifest: {e}"))?;
+    if manifest.server_id != server_id {
+        return Err("backup manifest belongs to another server".into());
+    }
+    let source_root = backup.join("files");
+    let mut archived = Vec::with_capacity(manifest.files.len());
+    for entry in &manifest.files {
+        if !safe_backup_rel(&entry.path) {
+            return Err("unsafe backup manifest path".into());
+        }
+        reject_symlink_components(&source_root, &entry.path)?;
+        let bytes = std::fs::read(source_root.join(&entry.path)).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 != entry.size_bytes || sha256_hex(&bytes) != entry.sha256 {
+            return Err("backup archive file checksum mismatch; refusing restore".into());
+        }
+        archived.push((entry.path.clone(), bytes));
+    }
     let server_root = root.join(server_id);
     let (current_entries, current_files) = collect_backup_entries(&server_root)?;
     let (pre_manifest, _) =
         build_backup_manifest(server_id, now_ms(), current_entries).map_err(|e| e.message)?;
-    let pre_dir = backup_dir(root, server_id, pre_snapshot_id);
     write_backup_archive(
         root,
         server_id,
@@ -932,18 +1229,8 @@ fn restore_backup_archive(
         &pre_manifest,
         &current_files,
     )?;
-    let _ = pre_dir;
-    std::fs::create_dir_all(&server_root).map_err(|e| e.to_string())?;
-    for entry in &manifest.files {
-        if !safe_backup_rel(&entry.path) {
-            return Err("unsafe backup manifest path".into());
-        }
-        let bytes =
-            std::fs::read(backup.join("files").join(&entry.path)).map_err(|e| e.to_string())?;
-        let dest = server_root.join(&entry.path);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
+    for (rel, bytes) in &archived {
+        let dest = prepare_restore_destination(&server_root, rel)?;
         std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
     }
     let keep: std::collections::HashSet<&str> =
@@ -1532,38 +1819,15 @@ impl MutationEngine {
                 return self.cache_and_return(cache_key, req_hash, now, outcome);
             };
             let kind_name = action_kind_name(request.kind);
-            let direct = store.consume_step_up_ticket(
+            let step_up_fp = request_step_up_fingerprint(request);
+            let consumed = store.consume_step_up_ticket(
                 token,
                 principal.step_up_session_id(),
                 &principal.actor_id,
                 kind_name,
-                &fingerprint,
+                &step_up_fp,
                 Some(request.expected_revision),
             );
-            let consumed = match direct {
-                Err(StepUpFailure::Mismatch) => {
-                    let server_id = target_server_id(&request.target);
-                    let alt = step_up_fingerprint(
-                        kind_name,
-                        &server_id,
-                        None,
-                        Some(request.expected_revision),
-                    );
-                    if alt != fingerprint {
-                        store.consume_step_up_ticket(
-                            token,
-                            principal.step_up_session_id(),
-                            &principal.actor_id,
-                            kind_name,
-                            &alt,
-                            Some(request.expected_revision),
-                        )
-                    } else {
-                        direct
-                    }
-                }
-                other => other,
-            };
             match consumed {
                 Ok(_) => step_up_used = true,
                 Err(StepUpFailure::Invalid)
@@ -1859,12 +2123,14 @@ impl MutationEngine {
                     server_id,
                     backup_id,
                     pre_snapshot_id,
+                    manifest_sha256,
                 } => {
                     if let Err(e) = restore_backup_archive(
                         &self.files_root,
                         &server_id,
                         &backup_id,
                         &pre_snapshot_id,
+                        &manifest_sha256,
                     ) {
                         return self.audit_append_failed(
                             store,
@@ -2091,6 +2357,7 @@ impl MutationEngine {
             } => self.prepare_anticheat_decision(
                 store,
                 request,
+                target_scope,
                 item_id,
                 *decision,
                 evidence_ids,
@@ -4414,6 +4681,7 @@ impl MutationEngine {
                     server_id: server_id.to_string(),
                     backup_id: backup_id.to_string(),
                     pre_snapshot_id,
+                    manifest_sha256: backup.manifest_sha256.clone(),
                 },
             ],
             diff_before: before_json,
@@ -4937,6 +5205,7 @@ impl MutationEngine {
         &self,
         store: &Store,
         request: &ActionRequest,
+        target_scope: &TargetScope,
         item_id: &str,
         decision: AnticheatVerdict,
         evidence_ids: &[String],
@@ -4945,11 +5214,16 @@ impl MutationEngine {
         principal: &Principal,
         now: u64,
     ) -> Result<PreparedAction, MutationError> {
+        let scoped_server = match target_scope {
+            TargetScope::Server { server_id, .. } => Some(server_id.as_str()),
+            _ => None,
+        };
         let groups = self.anticheat_groups();
         let group = groups.iter().find(|g| {
             g.group_key == item_id
                 || self.anticheat_violations.iter().any(|v| {
-                    v.id == item_id && anticheat_group_key(&v.suspect_id, &v.check) == g.group_key
+                    v.id == item_id
+                        && anticheat_group_key(&v.server_id, &v.suspect_id, &v.check) == g.group_key
                 })
         });
         let Some(group) = group else {
@@ -4959,6 +5233,15 @@ impl MutationEngine {
                 "anticheat item or group not found",
             ));
         };
+        if let Some(server_id) = scoped_server
+            && group.server_id != server_id
+        {
+            return Err(MutationError::new(
+                403,
+                ErrorCode::Forbidden,
+                "anticheat group belongs to another server",
+            ));
+        }
         let note = match note {
             Some(n) => Some(validate_note(n, 2048).map_err(MutationError::invalid)?),
             None => None,
@@ -4969,6 +5252,13 @@ impl MutationEngine {
                 return Err(MutationError::invalid("invalid evidence_id"));
             }
             let ev = Self::evidence_ref_for_id(store, id)?;
+            if ev.source.server_id.as_deref() != Some(group.server_id.as_str()) {
+                return Err(MutationError::new(
+                    403,
+                    ErrorCode::Forbidden,
+                    "evidence belongs to another server",
+                ));
+            }
             if !attached.iter().any(|e: &EvidenceRef| e.id == ev.id) {
                 attached.push(ev);
             }
@@ -5843,6 +6133,28 @@ impl MutationEngine {
             &self.anticheat_decisions,
             &self.revisions,
         )
+    }
+
+    pub fn anticheat_groups_for_server(&self, server_id: Option<&str>) -> Vec<AnticheatGroup> {
+        crate::e1e::build_anticheat_groups_for_scope(
+            &self.anticheat_violations,
+            &self.anticheat_decisions,
+            &self.revisions,
+            server_id,
+        )
+    }
+
+    pub fn anticheat_groups_for_servers(&self, allowed: &[String]) -> Vec<AnticheatGroup> {
+        crate::e1e::build_anticheat_groups_for_servers(
+            &self.anticheat_violations,
+            &self.anticheat_decisions,
+            &self.revisions,
+            allowed,
+        )
+    }
+
+    pub fn record_anticheat_violation(&mut self, violation: AnticheatViolation) {
+        self.anticheat_violations.push(violation);
     }
 
     pub fn economy_health_view(&self, now: u64) -> EconomyHealthView {

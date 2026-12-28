@@ -70,7 +70,7 @@ async fn post(app: &axum::Router, uri: &str, body: &Value, bearer: &str) -> (Sta
 
 fn issue_step_up(state: &AppState, bearer: &str, kind: &str, body: &Value, rev: u64) -> String {
     let req: ActionRequest = serde_json::from_value(body.clone()).expect("action request");
-    let fp = sunrise_panel::mutations::action_fingerprint(&req);
+    let fp = sunrise_panel::mutations::request_step_up_fingerprint(&req);
     state
         .store
         .issue_step_up_ticket(
@@ -1069,7 +1069,7 @@ async fn e1c_file_browser_http_rejects_traversal_and_symlink_escape() {
     let (_dir, state) = fixture_state("e1c-files-http");
     let app = router(state.clone());
     let admin = bearer_token(&state, "admin", "network", "");
-    let root = state.server_data_root();
+    let root = state.server_data_root().join("smp-main");
     let outside = std::path::Path::new(&state.cfg.data_dir).join("outside");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::create_dir_all(&outside).unwrap();

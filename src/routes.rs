@@ -26,9 +26,9 @@ use serde_json::{Value, json};
 
 use crate::auth::{
     AuthMethod, LOGIN_BACKOFF_BASE_MS, LOGIN_BACKOFF_MAX_MS, LOGIN_MAX_FAILURES, LOGIN_WINDOW_MS,
-    Principal, SESSION_COOKIE, STEP_UP_BACKOFF_BASE_MS, STEP_UP_BACKOFF_MAX_MS,
-    STEP_UP_MAX_FAILURES, STEP_UP_WINDOW_MS, clear_session_cookie_header, cookie_secure,
-    cookie_value, resolve_principal, session_cookie_header, validate_csrf_origin,
+    Principal, STEP_UP_BACKOFF_BASE_MS, STEP_UP_BACKOFF_MAX_MS, STEP_UP_MAX_FAILURES,
+    STEP_UP_WINDOW_MS, clear_session_cookie_header, cookie_secure, cookie_value, resolve_principal,
+    session_cookie_header, session_cookie_name, validate_csrf_origin,
 };
 use crate::config_form::ConfigPatch;
 use crate::e1e;
@@ -1069,7 +1069,7 @@ async fn auth_session_create(
             None,
         );
     };
-    if let Some(old) = cookie_value(&headers, SESSION_COOKIE) {
+    if let Some(old) = cookie_value(&headers, session_cookie_name(cookie_secure(&state.cfg))) {
         let _ = state.store.delete_session(&old);
     }
     let actor_id = format!("token:{}", info.prefix);
@@ -1663,7 +1663,7 @@ async fn api_files_list(
     {
         return res;
     }
-    let jail = match FileJail::open(state.server_data_root()) {
+    let jail = match FileJail::open(legacy_files_root(&state)) {
         Ok(j) => j,
         Err(e) => {
             return api_error(
@@ -1698,7 +1698,7 @@ async fn api_files_read(
         return res;
     }
     let path = q.path.unwrap_or_default();
-    let jail = match FileJail::open(state.server_data_root()) {
+    let jail = match FileJail::open(legacy_files_root(&state)) {
         Ok(j) => j,
         Err(e) => {
             return api_error(
@@ -2542,8 +2542,12 @@ fn files_content_at(root: &std::path::Path) -> String {
     }
 }
 
+fn legacy_files_root(state: &AppState) -> std::path::PathBuf {
+    state.server_data_root().join("smp-main")
+}
+
 fn files_content(state: &AppState) -> String {
-    let rows = files_content_at(&state.server_data_root());
+    let rows = files_content_at(&legacy_files_root(state));
     format!(
         "<header class=\"page-head\"><h1>File Browser</h1><p class=\"muted\">Sandboxed to the server data root; traversal, symlink escapes, NUL bytes and disallowed extensions are rejected.</p></header>\
 <section class=\"card\"><div class=\"card-head\"><h2>Root listing</h2></div>\
@@ -6259,18 +6263,20 @@ async fn anticheat_page(
         return forbidden_page(&state, &identity, "panel.anticheat.read is required");
     }
     let now = now_ms();
-    let groups: Vec<_> = state
-        .anticheat_groups()
-        .into_iter()
-        .filter(|g| {
+    let allowed: Vec<String> = state
+        .servers
+        .iter()
+        .filter(|s| {
             can_at_server(
                 &state,
                 &principal,
                 Permission::PanelAnticheatRead,
-                &g.server_id,
+                &s.server_id,
             )
         })
+        .map(|s| s.server_id.clone())
         .collect();
+    let groups: Vec<_> = state.anticheat_groups_for_servers(&allowed);
     let rows: String = groups
         .iter()
         .map(|g| {
@@ -6827,18 +6833,20 @@ async fn api_anticheat(
             "panel.anticheat.read is required",
         );
     }
-    let groups: Vec<_> = state
-        .anticheat_groups()
-        .into_iter()
-        .filter(|g| {
+    let allowed: Vec<String> = state
+        .servers
+        .iter()
+        .filter(|s| {
             can_at_server(
                 &state,
                 &principal,
                 Permission::PanelAnticheatRead,
-                &g.server_id,
+                &s.server_id,
             )
         })
+        .map(|s| s.server_id.clone())
         .collect();
+    let groups: Vec<_> = state.anticheat_groups_for_servers(&allowed);
     (
         StatusCode::OK,
         Json(json!({ "schema_version": 1, "auto_ban": false, "groups": groups })),

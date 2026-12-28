@@ -310,6 +310,95 @@
     };
   }
 
+  function stepUpResource(input, kind) {
+    input = input || {};
+    var k = input.kind || kind || "";
+    switch (k) {
+      case "inventory_slot_edit": {
+        var c = input.container || {};
+        if (c.kind === "player_inventory") return "player_inventory:" + (c.player_id || "");
+        if (c.kind === "player_ender_chest") return "player_ender_chest:" + (c.player_id || "");
+        if (c.kind === "player_armor") return "player_armor:" + (c.player_id || "");
+        if (c.kind === "block_container") return "block:" + (c.dimension || "") + ":" + c.x + ":" + c.y + ":" + c.z;
+        if (c.kind === "modded_custom") return "modded:" + (c.container_id || "");
+        return "";
+      }
+      case "server_lifecycle": return (input.server_id || "") + ":" + (input.op || "");
+      case "console_command": return String(input.command || "");
+      case "moderation": return (input.player_id || "") + ":" + (input.op || "");
+      case "announcement_send": {
+        var sc = input.scope || {};
+        return sc.kind === "server" ? (sc.server_id || "") : "network";
+      }
+      case "file_write":
+      case "file_delete": return String(input.path || "");
+      case "file_rename": return String(input.path || "") + "->" + String(input.new_path || "");
+      case "backup_create": return String(input.server_id || "");
+      case "backup_restore":
+      case "backup_delete": return String(input.backup_id || "");
+      case "cron_upsert": return String(input.job_id || input.name || "");
+      case "cron_delete":
+      case "cron_run_now": return String(input.job_id || "");
+      case "rollback_execute": return String(input.preview_id || input.plan_id || "");
+      case "config_apply":
+      case "config_undo": return String(input.file || "");
+      case "permission_tree_apply": return String(input.server_id || "");
+      case "permission_tree_undo": return String(input.snapshot_id || "");
+      case "proxy_backend_add":
+      case "proxy_backend_drain":
+      case "proxy_backend_undrain":
+      case "proxy_backend_remove":
+        return String(input.proxy_id || "") + ":" + String(input.backend_id || "");
+      case "proxy_transfer_player":
+        return String(input.proxy_id || "") + ":" + String(input.player_id || "") + ":" + String(input.to_backend || "");
+      case "proxy_maintenance_set":
+      case "proxy_motd_set":
+      case "proxy_forced_hosts_set":
+      case "proxy_cap_set": return String(input.proxy_id || "");
+      case "rolling_restart_start": return String(input.group_id || "");
+      case "rolling_restart_pause":
+      case "rolling_restart_abort":
+      case "rolling_restart_resume": return String(input.run_id || "");
+      case "report_claim":
+      case "report_close":
+      case "report_escalate":
+      case "report_comment": return String(input.report_id || "");
+      case "anticheat_decision": return String(input.item_id || "");
+      case "economy_case_create": return String(input.subject_player_id || "");
+      case "economy_case_update": return String(input.case_id || "");
+      case "player_ip_unmask": return String(input.player_id || "");
+      case "appeal_decide": return String(input.appeal_id || "");
+      case "liveops_schedule": return String(input.schedule_id || ((input.server_id || "") + ":" + String(input.at_ms || "")));
+      case "liveops_cancel": return String(input.schedule_id || "");
+      case "staff_handover_write": return "staff_handover";
+      case "mod_install_catalog":
+      case "mod_enable":
+      case "mod_disable":
+      case "mod_update":
+      case "mod_remove":
+      case "mod_fleet_rollout": return String(input.mod_id || "");
+      case "mod_upload_install": return String(input.filename || "");
+      case "mod_rollback": return String(input.snapshot_id || "");
+      case "datapack_install": return String(input.world_id || "") + ":" + String(input.filename || "");
+      case "datapack_enable":
+      case "datapack_disable":
+      case "datapack_remove":
+        return String(input.world_id || "") + ":" + String(input.pack_id || "");
+      case "datapack_reorder":
+      case "datapack_reload": return String(input.world_id || "");
+      case "datapack_rollback":
+        return String(input.world_id || "") + ":" + String(input.snapshot_id || "");
+      case "resource_pack_upload": return String(input.filename || "");
+      case "resource_pack_activate":
+      case "resource_pack_remove":
+        return String(input.version_id || input.pack_id || "");
+      case "resource_pack_external_url_set": return String(input.url || "");
+      case "resource_pack_rollback": return String(input.snapshot_id || "");
+      case "server_properties_apply": return "server.properties";
+      default: return String(input.path || input.backup_id || input.id || "");
+    }
+  }
+
   async function sunriseAction(opts) {
     opts = opts || {};
     var cfg = {
@@ -414,12 +503,13 @@
       });
       if (!tokenResult) return { ok: false, cancelled: true };
       var stepServer = cfg.serverId || (body.target && body.target.server_id) || (body.input && body.input.server_id) || "";
+      var stepResource = cfg.resource || stepUpResource(body.input, body.kind || cfg.kind);
       var stepRes = await postJson("/api/v1/step-up", {
         token: tokenResult.token,
         reason: body.reason || cfg.reasonText || "step-up authorization",
         action: body.kind,
         server_id: stepServer,
-        resource: cfg.resource,
+        resource: stepResource,
         revision: body.expected_revision,
       });
       if (!stepRes.ok) {
