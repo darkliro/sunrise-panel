@@ -78,8 +78,8 @@ A loopback-only (`127.0.0.1` / `[::1]`) five-step SSR + JSON wizard with no shel
 (3) new world / validated map ZIP import / read-only Paper scan against the 6 certified importers, (4)
 configuration + `panel.toml`, (5) deterministic atomic provisioning with rollback (no overwrite), lossless
 `server.properties`, quote-safe `start-sunrise.sh`/`.bat`, verified `.smod` staging (`--offline-catalog DIR`
-SHA-256 checked, or `--online` SSRF-pinned HTTPS) and a one-time admin token stored only as a `0600` SHA-256
-hash. Every response sends strict CSP/no-referrer/nosniff/frame-ancestors/no-store headers, POSTs require
+SHA-256 checked, or `--online` SSRF-pinned HTTPS) and a one-time scoped admin token provisioned into `data/panel.sqlite`
+(hashed at rest, `0600` on Unix, bounded expiry). Every response sends strict CSP/no-referrer/nosniff/frame-ancestors/no-store headers, POSTs require
 same-origin Origin/Referer + CSRF, and sessions are 256-bit CSPRNG cookies (`HttpOnly; SameSite=Strict`)
 with bounded expiry invalidated on finish or cancel. `rcon.password` is always redacted in previews/scans.
 

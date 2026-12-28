@@ -25,12 +25,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 pub fn random_bytes(n: usize) -> Result<Vec<u8>, String> {
-    use std::io::Read;
     let mut buf = vec![0u8; n];
-    let mut f =
-        std::fs::File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
-    f.read_exact(&mut buf)
-        .map_err(|e| format!("read /dev/urandom: {e}"))?;
+    getrandom::getrandom(&mut buf).map_err(|e| format!("OS CSPRNG unavailable: {e}"))?;
     Ok(buf)
 }
 

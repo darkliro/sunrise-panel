@@ -2,10 +2,13 @@
 //! Tailscale LocalAPI WhoIs. Client-supplied Tailscale-User-* headers are never trusted.
 
 use std::net::IpAddr;
+#[cfg(unix)]
 use std::time::Duration;
 
 use serde_json::Value;
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 use crate::store::Store;
@@ -73,6 +76,7 @@ pub fn parse_whois_json(body: &[u8]) -> Option<TailscaleUser> {
     })
 }
 
+#[cfg(unix)]
 fn percent_encode(input: &str) -> String {
     let mut out = String::new();
     for b in input.bytes() {
@@ -86,6 +90,7 @@ fn percent_encode(input: &str) -> String {
 }
 
 /// Query the local tailscaled LocalAPI over its Unix socket. Never shells out.
+#[cfg(unix)]
 pub async fn whois_localapi(socket: &str, ip: IpAddr) -> Result<Option<TailscaleUser>, String> {
     let mut stream = tokio::time::timeout(Duration::from_millis(1200), UnixStream::connect(socket))
         .await
@@ -118,6 +123,11 @@ pub async fn whois_localapi(socket: &str, ip: IpAddr) -> Result<Option<Tailscale
     }
     let body = &buf[split + 4..];
     Ok(parse_whois_json(body))
+}
+
+#[cfg(not(unix))]
+pub async fn whois_localapi(_socket: &str, _ip: IpAddr) -> Result<Option<TailscaleUser>, String> {
+    Err("Tailscale LocalAPI Unix socket is unavailable on this platform".into())
 }
 
 pub struct AuthContext<'a> {

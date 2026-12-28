@@ -7,16 +7,21 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
+use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, Request, StatusCode};
 use common::TempDir;
 use serde_json::{Value, json};
+use sunrise_panel::auth::resolve_principal;
+use sunrise_panel::config::Config;
+use sunrise_panel::identity::IdentitySource;
 use sunrise_panel::mods::PinnedCatalog;
+use sunrise_panel::rbac::{Role, Scope};
 use sunrise_panel::setup_wizard::{
     ProvisionFile, SetupMode, SetupOptions, SetupProfile, SetupWizard, atomic_provision_dir,
     recommended_plugins, render_start_scripts, scan_paper_server, validate_script_safe,
     validate_setup_bind,
 };
-use sunrise_panel::store::sha256_hex;
+use sunrise_panel::store::{Store, sha256_hex};
 use tower::ServiceExt;
 
 const PORT: u16 = 8137;
@@ -837,6 +842,42 @@ async fn g1_paper_scan_read_only_detects_importers_and_redacts_rcon() {
     assert_eq!(v["code"], "symlink_refused");
 }
 
+#[tokio::test]
+async fn g1_wizard_ssr_escapes_paper_properties_html_injection() {
+    let dir = TempDir::new("g1-wizard-xss");
+    let source = dir.0.join("paper");
+    std::fs::create_dir_all(source.join("world")).unwrap();
+    std::fs::write(source.join("world/level.dat"), b"level").unwrap();
+    let payload = "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.test\">";
+    std::fs::write(
+        source.join("server.properties"),
+        format!("server-port=25565\nlevel-name=world\nmotd=Paper\nresource-pack={payload}\n"),
+    )
+    .unwrap();
+
+    let (_wizard, app, token) = default_wizard(&dir);
+    let (cookie, csrf) = bootstrap(&app, &token).await;
+    advance_to_step3(&app, &cookie, &csrf).await;
+    let (status, _, v) = post_json(
+        &app,
+        &cookie,
+        &csrf,
+        "/api/setup/step/3",
+        json!({"kind": "scan_paper", "path": source.display().to_string()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+
+    let (status, _, body) = get_req(&app, "/wizard", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("&lt;meta"),
+        "wizard must escape preview: {body}"
+    );
+    assert!(!body.contains("<meta http-equiv"), "{body}");
+    assert!(!body.contains(payload), "{body}");
+}
+
 fn custom_catalog(artifact: &[u8]) -> PinnedCatalog {
     let sha = sha256_hex(artifact);
     let raw = json!({
@@ -916,7 +957,7 @@ async fn run_flow_to_step5(
 }
 
 #[tokio::test]
-async fn g1_offline_smod_verified_and_atomic_provision_with_token_hash() {
+async fn g1_offline_smod_verified_and_atomic_provision_with_scoped_admin_token() {
     let artifact = b"verified-native-smod-bytes";
     let catalog = custom_catalog(artifact);
     let dir = TempDir::new("g1-provision");
@@ -943,7 +984,7 @@ async fn g1_offline_smod_verified_and_atomic_provision_with_token_hash() {
     assert_eq!(status, StatusCode::OK, "{v}");
     assert!(headers.get("set-cookie").is_some());
     let admin_token = v["admin_token"].as_str().unwrap().to_string();
-    assert!(admin_token.starts_with("sr_setup_"), "{admin_token}");
+    assert!(admin_token.starts_with("sr_live_"), "{admin_token}");
     assert_eq!(v["panel_auth_mode"], "token");
     assert_eq!(v["plugins"], json!(["test-mod"]));
     assert!(wizard.finished_snapshot().is_some());
@@ -966,13 +1007,14 @@ async fn g1_offline_smod_verified_and_atomic_provision_with_token_hash() {
         "sunrise-server.toml",
         "server.properties",
         "panel.toml",
-        "panel-admin-token.sha256",
+        "data/panel.sqlite",
         "plugins/test-mod.smod",
         "start-sunrise.sh",
         "start-sunrise.bat",
     ] {
         assert!(target.join(rel).is_file(), "missing {rel}");
     }
+    assert!(!target.join("panel-admin-token.sha256").exists());
     let sh_mode = std::fs::metadata(target.join("start-sunrise.sh"))
         .unwrap()
         .permissions()
@@ -985,17 +1027,47 @@ async fn g1_offline_smod_verified_and_atomic_provision_with_token_hash() {
         .mode()
         & 0o777;
     assert_eq!(panel_mode, 0o600);
-    let token_file_mode = std::fs::metadata(target.join("panel-admin-token.sha256"))
+    let db_path = target.join("data/panel.sqlite");
+    let db_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(db_mode, 0o600);
+    let data_dir_mode = std::fs::metadata(target.join("data"))
         .unwrap()
         .permissions()
         .mode()
         & 0o777;
-    assert_eq!(token_file_mode, 0o600);
+    assert_eq!(data_dir_mode, 0o700);
+
+    // Returned admin token authenticates against the provisioned panel store and auth.
+    let store = Store::open(&db_path).unwrap();
+    let info = store
+        .verify_scoped_token(&admin_token)
+        .expect("setup token must verify against panel.sqlite");
+    assert_eq!(info.role, "admin");
+    assert_eq!(info.scope_kind, "network");
+    assert_eq!(info.scope_id, "");
+    assert!(info.expires_at_ms > info.created_at_ms);
+    let mut auth_headers = HeaderMap::new();
+    auth_headers.insert(
+        AUTHORIZATION,
+        format!("Bearer {admin_token}").parse().unwrap(),
+    );
+    let (identity, principal) = resolve_principal(
+        &store,
+        &Config::default(),
+        "127.0.0.1".parse().unwrap(),
+        &auth_headers,
+    )
+    .await
+    .expect("setup token must resolve to a principal");
+    assert_eq!(identity.source, IdentitySource::Token);
+    assert!(
+        principal
+            .grants
+            .iter()
+            .any(|g| g.role == Role::Admin && g.scope == Scope::Network)
+    );
 
     // Admin token is hashed at rest and never present in plaintext on disk.
-    let token_file = std::fs::read_to_string(target.join("panel-admin-token.sha256")).unwrap();
-    assert!(token_file.contains(&sha256_hex(admin_token.as_bytes())));
-    assert!(!token_file.contains(&admin_token));
     fn scan_plaintext(dir: &Path, needle: &str) -> bool {
         for entry in std::fs::read_dir(dir).unwrap() {
             let p = entry.unwrap().path();

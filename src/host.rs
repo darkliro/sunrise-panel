@@ -144,6 +144,7 @@ pub fn read_meminfo() -> HashMap<String, u64> {
     out
 }
 
+#[cfg(unix)]
 fn read_root_disk() -> (u64, u64, u64, u64) {
     use nix::sys::statvfs::statvfs;
     match statvfs("/") {
@@ -159,6 +160,11 @@ fn read_root_disk() -> (u64, u64, u64, u64) {
         }
         Err(_) => (0, 0, 0, 0),
     }
+}
+
+#[cfg(not(unix))]
+fn read_root_disk() -> (u64, u64, u64, u64) {
+    (0, 0, 0, 0)
 }
 
 pub fn read_disk_io_ticks() -> HashMap<String, u64> {

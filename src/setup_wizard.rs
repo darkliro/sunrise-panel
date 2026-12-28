@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,8 +27,9 @@ use crate::config::Config;
 use crate::files::FileJail;
 use crate::html::esc;
 use crate::mods::{self, CatalogPlugin, PinnedCatalog, is_sha256_hex};
+use crate::rbac::Role;
 use crate::resourcepacks::{self, PropertiesDoc};
-use crate::store::{now_ms, sha256_hex};
+use crate::store::{Store, now_ms, sha256_hex};
 use crate::{VERSION, build_hash};
 
 pub const SESSION_COOKIE: &str = "sunrise_setup";
@@ -37,6 +37,7 @@ pub const CSRF_HEADER: &str = "x-sunrise-csrf";
 pub const SESSION_TTL_MS: u64 = 30 * 60 * 1000;
 pub const BOOTSTRAP_TOKEN_BYTES: usize = 32;
 pub const ADMIN_TOKEN_BYTES: usize = 32;
+pub const ADMIN_TOKEN_TTL_SECS: u64 = 24 * 60 * 60;
 pub const MAX_MAP_UPLOAD_BYTES: u64 = archive::MAX_COMPRESSED_BYTES;
 pub const MAX_PROPERTIES_BYTES: usize = 256 * 1024;
 pub const MAX_SCAN_ENTRIES: usize = 20_000;
@@ -69,6 +70,36 @@ const ALLOWED_SMOD_HOSTS: [&str; 3] = [
 ];
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+fn set_file_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_file_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn secure_panel_storage(db_path: &Path) -> Result<(), String> {
+    if let Some(dir) = db_path.parent() {
+        set_file_mode(dir, 0o700).map_err(|e| format!("chmod panel data dir: {e}"))?;
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let candidate = PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if candidate.exists() {
+            set_file_mode(&candidate, 0o600).map_err(|e| format!("chmod panel database: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn secure_panel_storage(_db_path: &Path) -> Result<(), String> {
+    Ok(())
+}
 
 fn random_token_hex(bytes: usize) -> Result<String, WizardError> {
     let mut buf = vec![0u8; bytes];
@@ -1557,7 +1588,7 @@ fn wizard_page_inner(w: &SetupWizard, headers: &HeaderMap) -> Result<Response, W
                 panel_auth_mode: PanelAuthMode::Token,
             });
             let auth = cfg.panel_auth_mode.as_str();
-            let preview = build_preview(state, &cfg).unwrap_or_default();
+            let preview = esc(&build_preview(state, &cfg).unwrap_or_default().to_string());
             format!(
                 "<section class=\"card\"><h2>Step 4 — Configuration &amp; panel</h2>\
                  <form method=\"post\" action=\"/wizard/step/4\">\
@@ -2211,10 +2242,10 @@ fn render_summary_html(result: &ProvisionResult) -> String {
         .as_deref()
         .map(|token| {
             format!(
-                "<p><strong>Admin bootstrap token (shown once):</strong> <code>{}</code></p>\
-                 <p>Its SHA-256 hash was written to <code>{}</code> with mode 0600.</p>",
+                "<p><strong>Panel admin token (shown once):</strong> <code>{}</code></p>\
+                 <p>Its SHA-256 hash is stored in <code>{}</code> (0600 on Unix). Send it as <code>Authorization: Bearer &lt;token&gt;</code>.</p>",
                 esc(token),
-                esc(result.admin_token_sha256_file.as_deref().unwrap_or(""))
+                esc(&format!("{}/data/panel.sqlite", result.target_dir))
             )
         })
         .unwrap_or_default();
@@ -2605,7 +2636,6 @@ pub struct ProvisionResult {
     pub files: Vec<ProvisionedFile>,
     pub plugins: Vec<String>,
     pub admin_token: Option<String>,
-    pub admin_token_sha256_file: Option<String>,
     pub panel_enabled: bool,
     pub panel_auth_mode: Option<String>,
     pub summary: String,
@@ -2709,7 +2739,7 @@ pub fn atomic_provision_dir(
             handle
                 .sync_all()
                 .map_err(|e| WizardError::internal(format!("fsync temp file: {e}")))?;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(file.mode))
+            set_file_mode(&tmp, file.mode)
                 .map_err(|e| WizardError::internal(format!("chmod temp file: {e}")))?;
             drop(handle);
             if fs::symlink_metadata(&path).is_ok() {
@@ -2990,13 +3020,6 @@ fn provision(
         None
     };
 
-    let admin_token = if cfg.panel_enabled && cfg.panel_auth_mode == PanelAuthMode::Token {
-        Some(format!("sr_setup_{}", random_token_hex(ADMIN_TOKEN_BYTES)?))
-    } else {
-        None
-    };
-    let admin_token_hash = admin_token.as_deref().map(|t| sha256_hex(t.as_bytes()));
-
     let mut files: Vec<ProvisionFile> = Vec::new();
     files.push(ProvisionFile {
         path: "sunrise-server.toml".into(),
@@ -3012,13 +3035,6 @@ fn provision(
         files.push(ProvisionFile {
             path: "panel.toml".into(),
             bytes: panel.into_bytes(),
-            mode: 0o600,
-        });
-    }
-    if let Some(hash) = admin_token_hash.as_ref() {
-        files.push(ProvisionFile {
-            path: "panel-admin-token.sha256".into(),
-            bytes: format!("sha256={hash}\n").into_bytes(),
             mode: 0o600,
         });
     }
@@ -3051,14 +3067,46 @@ fn provision(
         }
     }
 
-    let provisioned = atomic_provision_dir(target, &files)?;
+    let mut provisioned = atomic_provision_dir(target, &files)?;
+    let mut admin_token = None;
+    if cfg.panel_enabled && cfg.panel_auth_mode == PanelAuthMode::Token {
+        let db_path = target.join("data").join("panel.sqlite");
+        let issued = (|| -> Result<String, String> {
+            let store = Store::open(&db_path)?;
+            let (token, _prefix) = store.issue_scoped_token(
+                "sunrise-setup-admin",
+                Role::Admin.as_str(),
+                "network",
+                "",
+                ADMIN_TOKEN_TTL_SECS,
+            )?;
+            drop(store);
+            secure_panel_storage(&db_path)?;
+            Ok(token)
+        })();
+        match issued {
+            Ok(token) => {
+                let bytes = fs::read(&db_path).map_err(|e| {
+                    let _ = fs::remove_dir_all(target);
+                    WizardError::internal(format!("read provisioned panel database: {e}"))
+                })?;
+                provisioned.push(ProvisionedFile {
+                    path: "data/panel.sqlite".into(),
+                    sha256: sha256_hex(&bytes),
+                    bytes: bytes.len(),
+                    mode: format!("{:04o}", 0o600),
+                });
+                admin_token = Some(token);
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(target);
+                return Err(WizardError::internal(format!(
+                    "provision panel admin token: {e}"
+                )));
+            }
+        }
+    }
     let target_str = target.display().to_string();
-    let auth_file = admin_token.as_ref().map(|_| {
-        target
-            .join("panel-admin-token.sha256")
-            .display()
-            .to_string()
-    });
     let summary = format!(
         "Provisioned Sunrise server '{}' ({}, {}) at {} with {} plugins, {} files. Launch with ./start-sunrise.sh or start-sunrise.bat.",
         cfg.server_name,
@@ -3073,7 +3121,6 @@ fn provision(
         files: provisioned,
         plugins: selected_plugins.into_iter().map(|p| p.id).collect(),
         admin_token,
-        admin_token_sha256_file: auth_file,
         panel_enabled: cfg.panel_enabled,
         panel_auth_mode: cfg
             .panel_enabled
@@ -3280,10 +3327,11 @@ pub fn run_setup_cli(raw_args: Vec<String>) -> Result<(), String> {
             } else if let Ok(result) = serde_json::from_value::<ProvisionResult>(finished) {
                 println!("{}", result.summary);
                 if let Some(token) = result.admin_token.as_deref() {
-                    println!("admin bootstrap token (shown once): {token}");
-                    if let Some(file) = result.admin_token_sha256_file.as_deref() {
-                        println!("admin token sha256 hash stored at {file} (mode 0600)");
-                    }
+                    println!("panel admin token (shown once): {token}");
+                    println!(
+                        "panel admin token hash stored in {}/data/panel.sqlite (0600 on Unix)",
+                        result.target_dir
+                    );
                 }
                 println!("target: {}", result.target_dir);
             }

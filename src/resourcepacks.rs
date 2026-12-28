@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1335,7 +1334,7 @@ fn reject_symlink_and_hardlink_file(path: &Path, label: &str) -> Result<bool, Re
             "{label} is not a regular file"
         ))),
         Ok(meta) => {
-            if meta.nlink() > 1 {
+            if unix_nlink(&meta) > 1 {
                 return Err(ResourcepacksError::conflict(format!(
                     "refusing hardlinked {label}"
                 )));
@@ -1365,6 +1364,39 @@ fn sync_dir(dir: &Path) -> Result<(), ResourcepacksError> {
         .map_err(|e| ResourcepacksError::internal(e.to_string()))
 }
 
+#[cfg(unix)]
+fn set_file_permissions(file: &fs::File, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_file_permissions(_file: &fs::File, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unix_file_mode(meta: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn unix_file_mode(_meta: &fs::Metadata) -> u32 {
+    0o644
+}
+
+#[cfg(unix)]
+fn unix_nlink(meta: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink()
+}
+
+#[cfg(not(unix))]
+fn unix_nlink(_meta: &fs::Metadata) -> u64 {
+    1
+}
+
 fn write_atomic_mode_preserving(
     dir: &Path,
     path: &Path,
@@ -1388,7 +1420,7 @@ fn write_atomic_mode_preserving(
         .map_err(|e| ResourcepacksError::internal(e.to_string()))?;
     let write_res = f
         .write_all(bytes)
-        .and_then(|_| f.set_permissions(fs::Permissions::from_mode(mode)))
+        .and_then(|_| set_file_permissions(&f, mode))
         .and_then(|_| f.sync_all());
     drop(f);
     if let Err(e) = write_res {
@@ -1569,7 +1601,7 @@ impl ResourcepacksManager {
         }
         let meta =
             fs::symlink_metadata(&path).map_err(|e| ResourcepacksError::internal(e.to_string()))?;
-        let mode = meta.permissions().mode() & 0o7777;
+        let mode = unix_file_mode(&meta);
         let raw = fs::read(&path).map_err(|e| ResourcepacksError::internal(e.to_string()))?;
         if raw.len() > 4 * 1024 * 1024 {
             return Err(ResourcepacksError::conflict(
@@ -1638,7 +1670,7 @@ impl ResourcepacksManager {
         };
         let snapshot_file = snap_dir.join("server.properties");
         if fs::symlink_metadata(&snapshot_file)
-            .map(|m| m.file_type().is_symlink() || m.nlink() > 1)
+            .map(|m| m.file_type().is_symlink() || unix_nlink(&m) > 1)
             .unwrap_or(false)
         {
             return Err(ResourcepacksError::conflict(
@@ -2412,7 +2444,7 @@ impl ResourcepacksManager {
                 let res = f
                     .write_all(archive_bytes)
                     .and_then(|_| f.sync_all())
-                    .and_then(|_| f.set_permissions(fs::Permissions::from_mode(0o444)));
+                    .and_then(|_| set_file_permissions(&f, 0o444));
                 drop(f);
                 if let Err(e) = res {
                     let _ = fs::remove_file(&path);
