@@ -20,10 +20,11 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use futures_util::stream;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::auth::{Principal, resolve_principal, validate_csrf_origin};
+use crate::auth::{AuthMethod, Principal, resolve_principal, validate_csrf_origin};
 use crate::config_form::ConfigPatch;
+use crate::e1e;
 use crate::files::FileJail;
 use crate::host;
 use crate::html;
@@ -107,12 +108,33 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/evidence/{id}", get(evidence_page))
         .route("/proxy", get(proxy_page))
         .route("/restarts", get(restarts_page))
+        .route("/reports", get(reports_page))
+        .route("/reports/{report_id}", get(report_detail_page))
+        .route("/anticheat", get(anticheat_page))
+        .route("/economy", get(economy_page))
+        .route("/economy/cases/{case_id}", get(economy_case_page))
+        .route("/staff", get(staff_page))
+        .route("/appeals", get(appeals_page))
+        .route("/liveops", get(liveops_page))
         .route("/api/v1/health", get(api_health))
         .route("/api/v1/flight", get(api_flight))
         .route("/api/v1/fleet", get(api_fleet))
         .route("/api/v1/proxy", get(api_proxy))
         .route("/api/v1/proxies", get(api_proxy))
         .route("/api/v1/restarts", get(api_restarts))
+        .route("/api/v1/reports", get(api_reports))
+        .route("/api/v1/reports/{report_id}", get(api_report_detail))
+        .route("/api/v1/anticheat", get(api_anticheat))
+        .route("/api/v1/economy", get(api_economy))
+        .route("/api/v1/economy/cases/{case_id}", get(api_economy_case))
+        .route("/api/v1/staff", get(api_staff))
+        .route("/api/v1/appeals", get(api_appeals))
+        .route("/api/v1/liveops", get(api_liveops))
+        .route(
+            "/api/v1/servers/{server_id}/players/{player_id}",
+            get(api_player360),
+        )
+        .route("/api/v1/evidence/{id}", get(api_evidence))
         .route("/api/v1/node-agent/heartbeat", post(node_agent_heartbeat))
         .route("/api/v1/panels", get(api_panels))
         .route("/api/v1/audit", get(api_audit))
@@ -1365,9 +1387,18 @@ struct PlayerQuery {
 async fn player_page(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
     Path((server_id, player_id)): Path<(String, String)>,
     Query(q): Query<PlayerQuery>,
 ) -> Response {
+    if !state.players.contains_key(&server_id) {
+        return not_found_page(&state, &identity, "unknown server");
+    }
+    if !is_dev_loopback(&principal)
+        && !can_at_server(&state, &principal, Permission::PanelPlayersRead, &server_id)
+    {
+        return forbidden_page(&state, &identity, "panel.players.read is required");
+    }
     let Some(players) = state.players.get(&server_id) else {
         return not_found_page(&state, &identity, "unknown server");
     };
@@ -1375,6 +1406,7 @@ async fn player_page(
         return not_found_page(&state, &identity, "unknown player");
     };
     let now = now_ms();
+    let allow_unmasked = state.has_unmask_permission(&principal, &server_id);
     let invs = state
         .inventories
         .get(&(server_id.clone(), player_id.clone()));
@@ -1410,6 +1442,111 @@ async fn player_page(
         Some((_, grid)) => html::inventory_grid_html(grid),
         None => "<p class=\"muted\">No inventory snapshot available for this player.</p>".into(),
     };
+    let view = state.player360(&server_id, &player_id, allow_unmasked);
+    let ip_display = match view.as_ref().and_then(|v| v.ip_unmasked.as_deref()) {
+        Some(ip) => format!(
+            "{} {}",
+            html::esc(ip),
+            html::badge("warn", "unmasked · audited")
+        ),
+        None => html::clean(&player.ip_masked, 64),
+    };
+    let mut linked = String::new();
+    if let Some(v) = &view {
+        linked.push_str(&format!(
+            "<p>Punishments: <strong>{}</strong> · Reports: <strong>{}</strong> · Anti-cheat groups: <strong>{}</strong></p>",
+            v.punishments.len(),
+            v.reports.len(),
+            v.anticheat_groups.len()
+        ));
+        if !v.coreprotect.is_empty() {
+            linked.push_str("<h3>CoreProtect summary</h3><ul>");
+            for c in &v.coreprotect {
+                linked.push_str(&format!(
+                    "<li>{} · actions 24h {} · placed {} · broken {} · containers {}</li>",
+                    html::clean(&c.summary, 200),
+                    c.actions_24h,
+                    c.blocks_placed,
+                    c.blocks_broken,
+                    c.containers_accessed
+                ));
+            }
+            linked.push_str("</ul>");
+        }
+        if !v.economy_accounts.is_empty() || !v.economy_transfers.is_empty() {
+            linked.push_str("<h3>Economy</h3><ul>");
+            for a in &v.economy_accounts {
+                linked.push_str(&format!(
+                    "<li>Balance <strong>{}</strong> (last tx {})</li>",
+                    a.balance,
+                    html::esc(&html::fmt_ago(now, a.last_tx_ms))
+                ));
+            }
+            for t in v.economy_transfers.iter().take(10) {
+                linked.push_str(&format!(
+                    "<li>Transfer {} {} → {} ({})</li>",
+                    t.amount,
+                    html::esc(&t.from_player_id),
+                    html::esc(&t.to_player_id),
+                    html::clean(&t.kind, 32)
+                ));
+            }
+            linked.push_str("</ul>");
+        }
+        if !v.reports.is_empty() {
+            linked.push_str("<h3>Reports</h3><ul>");
+            for r in &v.reports {
+                linked.push_str(&format!(
+                    "<li><a href=\"/reports/{}\">{}</a> · {} · {}</li>",
+                    html::esc(&r.report_id),
+                    html::esc(&r.report_id),
+                    html::clean(&r.category, 32),
+                    html::esc(r.state.as_str())
+                ));
+            }
+            linked.push_str("</ul>");
+        }
+        if !v.anticheat_groups.is_empty() {
+            linked.push_str("<h3>Anti-cheat</h3><ul>");
+            for g in &v.anticheat_groups {
+                linked.push_str(&format!(
+                    "<li>{} × {} · verdict {}</li>",
+                    html::clean(&g.check, 64),
+                    g.count,
+                    html::esc(
+                        &g.verdict
+                            .map(|x| x.as_str().to_string())
+                            .unwrap_or_else(|| "unreviewed".into())
+                    )
+                ));
+            }
+            linked.push_str("</ul>");
+        }
+        if !v.evidence.is_empty() {
+            linked.push_str("<h3>Evidence</h3><ul>");
+            for ev in &v.evidence {
+                linked.push_str(&format!(
+                    "<li><a href=\"{}\">{}</a> · <code>{}</code></li>",
+                    html::esc(&ev.viewer_href),
+                    html::esc(&ev.id),
+                    html::esc(&ev.sha256[..ev.sha256.len().min(16)])
+                ));
+            }
+            linked.push_str("</ul>");
+        }
+        if !v.timeline.is_empty() {
+            linked.push_str("<h3>Timeline</h3><ul>");
+            for item in v.timeline.iter().take(25) {
+                linked.push_str(&format!(
+                    "<li>{} · {} · {}</li>",
+                    html::esc(&html::fmt_ago(now, item.ts_ms)),
+                    html::clean(&item.kind, 32),
+                    html::clean(&item.summary, 200)
+                ));
+            }
+            linked.push_str("</ul>");
+        }
+    }
     let content = format!(
         "<header class=\"page-head\"><h1>Player 360 · {}</h1><p class=\"muted\">read-only profile and inventory evidence</p></header>\
 <section class=\"card\"><dl class=\"kv\">\
@@ -1417,6 +1554,7 @@ async fn player_page(
 <dt>Status</dt><dd>{}</dd><dt>Last seen</dt><dd>{}</dd>\
 <dt>Playtime</dt><dd>{}</dd><dt>Ping</dt><dd>{} ms</dd>\
 <dt>IP</dt><dd>{}</dd><dt>Operator</dt><dd>{}</dd></dl></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Unified case profile</h2></div>{linked}</section>\
 <section class=\"card\"><div class=\"card-head\"><h2>InventoryGrid</h2>{}</div>{tabs}{grid_html}</section>",
         html::clean(&player.name, 64),
         html::clean(&player.name, 64),
@@ -1428,7 +1566,7 @@ async fn player_page(
         html::esc(&html::fmt_ago(now, player.last_seen_ms)),
         html::fmt_duration(player.playtime_secs),
         player.ping_ms,
-        html::clean(&player.ip_masked, 64),
+        ip_display,
         if player.operator { "yes" } else { "no" },
         html::badge("unknown", "read-only · E1a"),
     );
@@ -1678,12 +1816,1013 @@ async fn evidence_page(
     Extension(identity): Extension<Identity>,
     Path(id): Path<String>,
 ) -> Html<String> {
-    let content = format!(
-        "<header class=\"page-head\"><h1>Evidence viewer</h1><p class=\"muted\">Immutable evidence reference · read-only</p></header>\
-<section class=\"card\"><p>Evidence id <code>{}</code></p><p class=\"muted\">The local mirror does not hold this artifact's bytes in E1a standalone mode. Evidence is hash-verified on read by the node-agent and never mutated.</p></section>",
+    let mut body_html = format!(
+        "<p>Evidence id <code>{}</code></p><p class=\"muted\">The local mirror does not hold this artifact's bytes in E1a standalone mode. Evidence is hash-verified on read by the node-agent and never mutated.</p>",
         html::clean(&id, 64)
     );
+    if state.store.get_evidence(&id).is_some() {
+        match state.store.verify_evidence(&id) {
+            Ok(record) => {
+                let preview = String::from_utf8_lossy(&record.body);
+                let text = wire::clean_text(&preview, 4096);
+                body_html = format!(
+                    "<p>Kind <code>{}</code> · SHA-256 <code>{}</code> · {} bytes</p>\n<pre class=\"evidence-body\">{}</pre>",
+                    html::esc(&record.kind),
+                    html::esc(&record.sha256),
+                    record.size_bytes,
+                    html::esc(&text)
+                );
+            }
+            Err(err) => {
+                let _ = state.store.append_audit(
+                    "system:evidence",
+                    "evidence.tamper_detected",
+                    &format!(
+                        "evidence {} failed integrity verification",
+                        html::clean(&id, 64)
+                    ),
+                    Some(&format!("evidence:{id}")),
+                    None,
+                    None,
+                    &json!({ "evidence_id": id, "error": err }).to_string(),
+                );
+                body_html = format!(
+                    "<div class=\"badge badge-crit\">TAMPER WARNING</div>\n<p>Evidence <code>{}</code> failed SHA-256 verification and is refused for rendering.</p>",
+                    html::esc(&id)
+                );
+            }
+        }
+    }
+    let content = format!(
+        "<header class=\"page-head\"><h1>Evidence viewer</h1><p class=\"muted\">Immutable evidence reference · hash-verified on read · read-only</p></header>\
+<section class=\"card\">{body_html}</section>"
+    );
     render(&state, &identity, "Evidence", "audit", &content)
+}
+
+fn is_dev_loopback(principal: &Principal) -> bool {
+    matches!(principal.method, AuthMethod::DevLoopback)
+}
+
+fn can_at_server(
+    state: &AppState,
+    principal: &Principal,
+    permission: Permission,
+    server_id: &str,
+) -> bool {
+    let target = TargetScope::Server {
+        server_id: server_id.to_string(),
+        node_id: state.server(server_id).map(|s| s.node_id.clone()),
+    };
+    crate::rbac::authorize(&principal.grants, permission, &target).is_ok()
+}
+
+fn has_any_permission(state: &AppState, principal: &Principal, permission: Permission) -> bool {
+    if crate::rbac::authorize(&principal.grants, permission, &TargetScope::Network).is_ok() {
+        return true;
+    }
+    state
+        .servers
+        .iter()
+        .any(|s| can_at_server(state, principal, permission, &s.server_id))
+}
+
+fn report_entry_json(
+    store: &crate::store::Store,
+    report: &e1e::ReportRecord,
+    now: u64,
+    include_context: bool,
+) -> serde_json::Value {
+    let mut value = json!({
+        "report_id": report.report_id,
+        "server_id": report.server_id,
+        "source_plugin": report.source_plugin,
+        "reporter_id": report.reporter_id,
+        "reporter_name": report.reporter_name,
+        "subject_player_id": report.subject_player_id,
+        "subject_name": report.subject_name,
+        "category": report.category,
+        "reason": report.reason,
+        "priority": report.priority,
+        "state": report.state,
+        "assigned_to": report.assigned_to,
+        "escalated_to": report.escalated_to,
+        "disposition": report.disposition,
+        "close_reason": report.close_reason,
+        "revision": report.revision,
+        "created_at_ms": report.created_at_ms,
+        "first_response_at_ms": report.first_response_at_ms,
+        "closed_at_ms": report.closed_at_ms,
+        "updated_at_ms": report.updated_at_ms,
+        "sla": report.sla(now),
+        "snapshot_evidence": report.snapshot_evidence,
+        "evidence": report.evidence,
+        "comments": report.comments,
+    });
+    if include_context {
+        match e1e::load_frozen_context(store, report) {
+            Ok(ctx) => {
+                value["frozen_context"] = serde_json::to_value(&ctx).unwrap_or_default();
+                value["tamper_warning"] = Value::Null;
+            }
+            Err(err) => {
+                value["frozen_context"] = Value::Null;
+                value["tamper_warning"] = json!(err);
+            }
+        }
+    }
+    value
+}
+
+#[derive(Deserialize)]
+struct ReportsQuery {
+    state: Option<String>,
+    server_id: Option<String>,
+    player_id: Option<String>,
+    q: Option<String>,
+}
+
+async fn reports_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+    Query(query): Query<ReportsQuery>,
+) -> Response {
+    if !is_dev_loopback(&principal)
+        && !has_any_permission(&state, &principal, Permission::PanelReportsRead)
+    {
+        return forbidden_page(&state, &identity, "panel.reports.read is required");
+    }
+    let now = now_ms();
+    let mut reports = state.reports();
+    reports.retain(|r| {
+        is_dev_loopback(&principal)
+            || can_at_server(
+                &state,
+                &principal,
+                Permission::PanelReportsRead,
+                &r.server_id,
+            )
+    });
+    if let Some(s) = &query.state {
+        reports.retain(|r| r.state.as_str() == s.as_str());
+    }
+    if let Some(s) = &query.server_id {
+        reports.retain(|r| &r.server_id == s);
+    }
+    if let Some(p) = &query.player_id {
+        reports.retain(|r| &r.subject_player_id == p || &r.reporter_id == p);
+    }
+    if let Some(q) = &query.q {
+        let needle = q.to_lowercase();
+        reports.retain(|r| {
+            r.reason.to_lowercase().contains(&needle)
+                || r.subject_name.to_lowercase().contains(&needle)
+                || r.report_id.to_lowercase().contains(&needle)
+        });
+    }
+    let mut sections = String::new();
+    for st in [
+        e1e::ReportState::New,
+        e1e::ReportState::Claimed,
+        e1e::ReportState::Escalated,
+        e1e::ReportState::Closed,
+    ] {
+        let rows: String = reports
+            .iter()
+            .filter(|r| r.state == st)
+            .map(|r| {
+                let sla = r.sla(now);
+                format!(
+                    "<tr><td><a href=\"/reports/{id}\">{id}</a></td><td>{subject}</td><td>{category}</td><td>{priority:?}</td><td>{assigned}</td><td>{} min</td><td>{overdue}</td></tr>",
+                    sla.age_ms / 60_000,
+                    id = html::esc(&r.report_id),
+                    subject = html::clean(&r.subject_name, 64),
+                    category = html::clean(&r.category, 32),
+                    priority = r.priority,
+                    assigned = html::clean(r.assigned_to.as_deref().unwrap_or("unclaimed"), 64),
+                    overdue = if sla.first_response_overdue || sla.resolution_overdue {
+                        html::badge("crit", "SLA overdue")
+                    } else {
+                        html::badge("ok", "on track")
+                    }
+                )
+            })
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        sections.push_str(&format!(
+            "<section class=\"card\"><div class=\"card-head\"><h2>{}</h2><span class=\"muted\">{} report(s)</span></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Report</th><th scope=\"col\">Subject</th><th scope=\"col\">Type</th><th scope=\"col\">Priority</th><th scope=\"col\">Assigned</th><th scope=\"col\">SLA age</th><th scope=\"col\">Status</th></tr></thead><tbody>{rows}</tbody></table></div></section>",
+            st.as_str().to_uppercase(),
+            reports.iter().filter(|r| r.state == st).count()
+        ));
+    }
+    if sections.is_empty() {
+        sections = "<section class=\"card\"><p class=\"muted\">No reports match the current filters.</p></section>".into();
+    }
+    let content = format!(
+        "<header class=\"page-head\"><h1>Reports Triage</h1><p class=\"muted\">Unified /report inbox · immutable frozen context · RBAC + revision checked actions</p></header>{sections}"
+    );
+    render(&state, &identity, "Reports Triage", "reports", &content).into_response()
+}
+
+async fn report_detail_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+    Path(report_id): Path<String>,
+) -> Response {
+    let Some(report) = state.report(&report_id) else {
+        return not_found_page(&state, &identity, "unknown report");
+    };
+    if !is_dev_loopback(&principal)
+        && !can_at_server(
+            &state,
+            &principal,
+            Permission::PanelReportsRead,
+            &report.server_id,
+        )
+    {
+        return forbidden_page(&state, &identity, "panel.reports.read is required");
+    }
+    let now = now_ms();
+    let sla = report.sla(now);
+    let context_html = match e1e::load_frozen_context(&state.store, &report) {
+        Ok(ctx) => {
+            let mut out = format!(
+                "<p>Frozen at {} · <code>{}</code></p>",
+                html::esc(&html::fmt_ts(ctx.captured_at_ms)),
+                html::esc(&report.snapshot_evidence.id)
+            );
+            for (name, src) in [
+                ("Chat", &ctx.chat),
+                ("Inventory", &ctx.inventory),
+                ("Location", &ctx.location),
+                ("Ping/TPS", &ctx.ping_tps),
+                ("Combat log", &ctx.combat_log),
+                ("CoreProtect", &ctx.coreprotect),
+            ] {
+                if src.is_available() {
+                    let data = src.data.as_ref().map(|v| v.to_string()).unwrap_or_default();
+                    out.push_str(&format!(
+                        "<p>{} {} <code>{}</code></p>",
+                        html::clean(name, 32),
+                        html::badge("ok", "Available"),
+                        html::clean(&data, 512)
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "<p>{} {} <span class=\"muted\">{}</span></p>",
+                        html::clean(name, 32),
+                        html::badge("crit", "Unavailable"),
+                        html::clean(
+                            src.reason
+                                .as_deref()
+                                .unwrap_or("source unavailable at capture time"),
+                            160
+                        )
+                    ));
+                }
+            }
+            out
+        }
+        Err(err) => format!(
+            "<p>{} {}</p><p class=\"muted\">{}</p>",
+            html::badge("crit", "TAMPER WARNING"),
+            html::clean(
+                "Frozen context failed SHA-256 verification and is refused for rendering.",
+                200
+            ),
+            html::clean(&err, 200)
+        ),
+    };
+    let mut comments = String::new();
+    for c in &report.comments {
+        comments.push_str(&format!(
+            "<li>{} · {} · {}</li>",
+            html::esc(&html::fmt_ts(c.created_at_ms)),
+            html::clean(&c.actor_id, 64),
+            html::clean(&c.body, 512)
+        ));
+    }
+    let mut evidence_html = String::new();
+    for ev in std::iter::once(&report.snapshot_evidence).chain(report.evidence.iter()) {
+        evidence_html.push_str(&format!(
+            "<li><a href=\"{}\">{}</a> · {} · {} bytes</li>",
+            html::esc(&ev.viewer_href),
+            html::esc(&ev.id),
+            html::esc(&ev.sha256),
+            ev.size_bytes
+        ));
+    }
+    let content = format!(
+        "<header class=\"page-head\"><h1>Report {}</h1><p class=\"muted\">revision {} · state {}</p></header>\
+<section class=\"card\"><h2>Summary</h2><dl class=\"kv\"><dt>Server</dt><dd>{}</dd><dt>Reporter</dt><dd>{}</dd><dt>Subject</dt><dd>{} <a href=\"/servers/{}/players/{}\">Player 360</a></dd><dt>Category</dt><dd>{}</dd><dt>Priority</dt><dd>{:?}</dd><dt>Reason</dt><dd>{}</dd><dt>Assigned</dt><dd>{}</dd><dt>Created</dt><dd>{}</dd><dt>SLA age</dt><dd>{} min (first response overdue: {}, resolution overdue: {})</dd><dt>Disposition</dt><dd>{}</dd></dl></section>\
+<section class=\"card\"><h2>Frozen context</h2>{}</section>\
+<section class=\"card\"><h2>Evidence (immutable)</h2><ul>{}</ul></section>\
+<section class=\"card\"><h2>Comments (append-only)</h2><ul>{}</ul></section>\
+<section class=\"card\"><h2>Quick punishment prefill</h2><p class=\"muted\">Typed moderation action <code>moderation</code> for player <code>{}</code> on server <code>{}</code>; use reason: {}</p></section>",
+        html::esc(&report.report_id),
+        report.revision,
+        report.state.as_str(),
+        html::esc(&report.server_id),
+        html::clean(&report.reporter_name, 64),
+        html::clean(&report.subject_name, 64),
+        html::esc(&report.server_id),
+        html::esc(&report.subject_player_id),
+        html::clean(&report.category, 32),
+        report.priority,
+        html::clean(&report.reason, 400),
+        html::clean(report.assigned_to.as_deref().unwrap_or("unclaimed"), 64),
+        html::esc(&html::fmt_ts(report.created_at_ms)),
+        sla.age_ms / 60_000,
+        sla.first_response_overdue,
+        sla.resolution_overdue,
+        html::clean(
+            report
+                .disposition
+                .map(|d| format!("{d:?}"))
+                .as_deref()
+                .unwrap_or("open"),
+            32
+        ),
+        context_html,
+        evidence_html,
+        if comments.is_empty() {
+            "<li class=\"muted\">none</li>".into()
+        } else {
+            comments
+        },
+        html::esc(&report.subject_player_id),
+        html::esc(&report.server_id),
+        html::clean(&report.reason, 120)
+    );
+    render(&state, &identity, "Report", "reports", &content).into_response()
+}
+
+async fn anticheat_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if !is_dev_loopback(&principal)
+        && !has_any_permission(&state, &principal, Permission::PanelAnticheatRead)
+    {
+        return forbidden_page(&state, &identity, "panel.anticheat.read is required");
+    }
+    let now = now_ms();
+    let groups: Vec<_> = state
+        .anticheat_groups()
+        .into_iter()
+        .filter(|g| {
+            is_dev_loopback(&principal)
+                || can_at_server(
+                    &state,
+                    &principal,
+                    Permission::PanelAnticheatRead,
+                    &g.server_id,
+                )
+        })
+        .collect();
+    let rows: String = groups
+        .iter()
+        .map(|g| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td><td>{} min → {} min</td><td>{} ms</td><td>{:.1}</td><td>{}</td><td>{}</td></tr>",
+                html::clean(&g.suspect_name, 64),
+                html::esc(&g.server_id),
+                html::clean(&g.check, 64),
+                g.count,
+                g.first_seen_ms / 60_000,
+                g.last_seen_ms / 60_000,
+                g.ping_ms,
+                g.tps,
+                html::clean(&g.latest_detail, 120),
+                g.verdict.map(|v| html::badge("warn", v.as_str())).unwrap_or_else(|| html::badge("unknown", "unreviewed"))
+            )
+        })
+        .collect();
+    let content = format!(
+        "<header class=\"page-head\"><h1>Anti-Cheat Evidence Queue</h1><p class=\"muted\">Human-in-the-loop review grouped by (suspect, check) · no auto-ban path · now {}</p></header>\
+<section class=\"card\"><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Suspect</th><th scope=\"col\">Server</th><th scope=\"col\">Check</th><th scope=\"col\">Count</th><th scope=\"col\">First → last seen</th><th scope=\"col\">Ping</th><th scope=\"col\">TPS</th><th scope=\"col\">Latest</th><th scope=\"col\">Verdict</th></tr></thead><tbody>{rows}</tbody></table></div></section>",
+        html::esc(&html::fmt_ts(now))
+    );
+    render(&state, &identity, "Anti-Cheat Queue", "reports", &content).into_response()
+}
+
+async fn economy_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if !is_dev_loopback(&principal)
+        && !has_any_permission(&state, &principal, Permission::PanelEconomyRead)
+    {
+        return forbidden_page(&state, &identity, "panel.economy.read is required");
+    }
+    let now = now_ms();
+    let health = state.economy_health(now);
+    let top_balances: String = health
+        .top_balances
+        .iter()
+        .map(|a| {
+            format!(
+                "<tr><td><a href=\"/servers/smp-main/players/{}\">{}</a></td><td>{}</td><td>{}</td></tr>",
+                html::esc(&a.player_id),
+                html::clean(&a.name, 64),
+                a.balance,
+                a.created_at_ms >= now.saturating_sub(24 * 3600 * 1000)
+            )
+        })
+        .collect();
+    let top_transfers: String = health
+        .top_transfers
+        .iter()
+        .map(|t| {
+            format!(
+                "<tr><td>{}</td><td>{} → {}</td><td>{}</td><td><code>{}</code></td></tr>",
+                html::clean(&t.id, 64),
+                html::esc(&t.from_player_id),
+                html::esc(&t.to_player_id),
+                t.amount,
+                html::clean(&t.escrow_key, 64)
+            )
+        })
+        .collect();
+    let anomalies: String = health
+        .anomalies
+        .iter()
+        .map(|a| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><a href=\"/evidence/{}\">evidence</a></td></tr>",
+                html::clean(&a.anomaly.anomaly_id, 64),
+                html::clean(&a.anomaly.kind, 64),
+                html::clean(&a.anomaly.player_name, 64),
+                html::clean(&a.anomaly.summary, 160),
+                a.linked_case_id
+                    .as_deref()
+                    .map(|c| format!("<a href=\"/economy/cases/{}\">{}</a>", html::esc(c), html::esc(c)))
+                    .unwrap_or_else(|| html::badge("warn", "unlinked")),
+                html::esc(&a.anomaly.evidence.id)
+            )
+        })
+        .collect();
+    let cases: String = health
+        .cases
+        .iter()
+        .map(|c| {
+            format!(
+                "<tr><td><a href=\"/economy/cases/{id}\">{id}</a></td><td>{title}</td><td>{status}</td><td>{subject}</td><td>{rev}</td></tr>",
+                id = html::esc(&c.case_id),
+                title = html::clean(&c.title, 120),
+                status = c.status.as_str(),
+                subject = html::esc(&c.subject_player_id),
+                rev = c.revision
+            )
+        })
+        .collect();
+    let checks: String = health
+        .conservation_checks
+        .iter()
+        .map(|c| {
+            format!(
+                "<li>{} {} — {}</li>",
+                if c.ok {
+                    html::badge("ok", "pass")
+                } else {
+                    html::badge("crit", "fail")
+                },
+                html::clean(&c.name, 64),
+                html::clean(&c.detail, 160)
+            )
+        })
+        .collect();
+    let content = format!(
+        "<header class=\"page-head\"><h1>Economy Health &amp; Dupe Monitor</h1><p class=\"muted\">Read-only ledger monitor · no automatic balance or item mutation</p></header>\
+<div class=\"kpi-row\">{}{}{}</div>\
+<section class=\"card\"><h2>Conservation checks</h2><ul>{}</ul></section>\
+<section class=\"card\"><h2>Top balances</h2><table class=\"data-table\"><thead><tr><th>Player</th><th>Balance</th><th>New account</th></tr></thead><tbody>{}</tbody></table></section>\
+<section class=\"card\"><h2>Top transfers</h2><table class=\"data-table\"><thead><tr><th>Transfer</th><th>Flow</th><th>Amount</th><th>Escrow key</th></tr></thead><tbody>{}</tbody></table></section>\
+<section class=\"card\"><h2>Anomalies → EconomyCase</h2><table class=\"data-table\"><thead><tr><th>Anomaly</th><th>Kind</th><th>Player</th><th>Summary</th><th>Case</th><th>Evidence</th></tr></thead><tbody>{}</tbody></table></section>\
+<section class=\"card\"><h2>Economy cases</h2><table class=\"data-table\"><thead><tr><th>Case</th><th>Title</th><th>Status</th><th>Subject</th><th>Revision</th></tr></thead><tbody>{}</tbody></table></section>",
+        html::stat_card(
+            "Total supply",
+            &health.total_supply.to_string(),
+            "unknown",
+            "canonical ledger"
+        ),
+        html::stat_card(
+            "Faucets",
+            &health.faucet_total.to_string(),
+            "unknown",
+            "24h inflow"
+        ),
+        html::stat_card(
+            "Sinks",
+            &health.sink_total.to_string(),
+            "unknown",
+            "24h outflow"
+        ),
+        checks,
+        top_balances,
+        top_transfers,
+        anomalies,
+        cases
+    );
+    render(&state, &identity, "Economy Health", "reports", &content).into_response()
+}
+
+async fn economy_case_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+    Path(case_id): Path<String>,
+) -> Response {
+    if !is_dev_loopback(&principal)
+        && !has_any_permission(&state, &principal, Permission::PanelEconomyRead)
+    {
+        return forbidden_page(&state, &identity, "panel.economy.read is required");
+    }
+    let Some(case) = state.economy_case(&case_id) else {
+        return not_found_page(&state, &identity, "unknown economy case");
+    };
+    let notes: String = case
+        .notes
+        .iter()
+        .map(|n| {
+            format!(
+                "<li>{} · {} · {}</li>",
+                html::clean(&n.actor_id, 64),
+                html::clean(&n.body, 400),
+                html::esc(&html::fmt_ts(n.created_at_ms))
+            )
+        })
+        .collect();
+    let evidence: String = case
+        .evidence
+        .iter()
+        .map(|e| {
+            format!(
+                "<li><a href=\"{}\">{}</a> · <code>{}</code></li>",
+                html::esc(&e.viewer_href),
+                html::esc(&e.id),
+                html::esc(&e.sha256)
+            )
+        })
+        .collect();
+    let content = format!(
+        "<header class=\"page-head\"><h1>EconomyCase · {}</h1><p class=\"muted\">revision {} · {}</p></header>\
+<section class=\"card\"><dl class=\"kv\"><dt>Title</dt><dd>{}</dd><dt>Subject</dt><dd>{}</dd><dt>Status</dt><dd>{}</dd><dt>Owner</dt><dd>{}</dd><dt>Linked reports</dt><dd>{}</dd><dt>Linked anomalies</dt><dd>{}</dd><dt>Conclusion</dt><dd>{}</dd></dl></section>\
+<section class=\"card\"><h2>Notes</h2><ul>{}</ul></section>\
+<section class=\"card\"><h2>Immutable evidence</h2><ul>{}</ul></section>",
+        html::esc(&case.case_id),
+        case.revision,
+        case.status.as_str(),
+        html::clean(&case.title, 160),
+        html::esc(&case.subject_player_id),
+        case.status.as_str(),
+        html::clean(case.owner.as_deref().unwrap_or("unassigned"), 64),
+        html::esc(&case.linked_report_ids.join(", ")),
+        html::esc(&case.linked_anomaly_ids.join(", ")),
+        html::clean(case.conclusion.as_deref().unwrap_or("—"), 400),
+        notes,
+        evidence
+    );
+    render(&state, &identity, "EconomyCase", "reports", &content).into_response()
+}
+
+async fn staff_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if !is_dev_loopback(&principal)
+        && !has_any_permission(&state, &principal, Permission::PanelReportsRead)
+    {
+        return forbidden_page(&state, &identity, "panel.reports.read is required");
+    }
+    let now = now_ms();
+    let view = state.staff_ops(now);
+    let load: String = view
+        .staff_load
+        .iter()
+        .map(|s| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html::clean(&s.staff_id, 64),
+                s.open,
+                s.claimed,
+                s.escalated,
+                s.closed
+            )
+        })
+        .collect();
+    let overdue: String = view
+        .sla_overdue
+        .iter()
+        .map(|r| {
+            format!(
+                "<li><a href=\"/reports/{}\">{}</a> · {} · age {} min</li>",
+                html::esc(&r.report_id),
+                html::esc(&r.report_id),
+                html::clean(&r.subject_name, 64),
+                r.sla(now).age_ms / 60_000
+            )
+        })
+        .collect();
+    let aging: String = view
+        .unclaimed_aging
+        .iter()
+        .map(|r| {
+            format!(
+                "<li><a href=\"/reports/{}\">{}</a> · age {} min</li>",
+                html::esc(&r.report_id),
+                html::esc(&r.report_id),
+                r.sla(now).age_ms / 60_000
+            )
+        })
+        .collect();
+    let handover = view
+        .handover
+        .as_ref()
+        .map(|h| {
+            format!(
+                "<p>revision {} · {} · {}</p><p>{}</p><ul>{}</ul>",
+                h.revision,
+                html::clean(&h.actor_id, 64),
+                html::esc(&html::fmt_ts(h.written_at_ms)),
+                html::clean(&h.note, 2000),
+                h.unresolved_items
+                    .iter()
+                    .map(|i| format!("<li>{}</li>", html::clean(i, 200)))
+                    .collect::<String>()
+            )
+        })
+        .unwrap_or_else(|| "<p class=\"muted\">No handover note yet.</p>".into());
+    let content = format!(
+        "<header class=\"page-head\"><h1>Staff Ops · SLA &amp; Shift Handover</h1><p class=\"muted\">Deterministic SLA timers · unclaimed aging · staff load</p></header>\
+<section class=\"card\"><h2>Staff load</h2><table class=\"data-table\"><thead><tr><th>Staff</th><th>Open</th><th>Claimed</th><th>Escalated</th><th>Closed</th></tr></thead><tbody>{load}</tbody></table></section>\
+<section class=\"card\"><h2>SLA overdue</h2><ul>{overdue}</ul></section>\
+<section class=\"card\"><h2>Unclaimed aging</h2><ul>{aging}</ul></section>\
+<section class=\"card\"><h2>Shift handover</h2>{handover}</section>"
+    );
+    render(&state, &identity, "Staff Ops", "reports", &content).into_response()
+}
+
+async fn appeals_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if !is_dev_loopback(&principal)
+        && !has_any_permission(&state, &principal, Permission::PanelAppealsHandle)
+    {
+        return forbidden_page(&state, &identity, "panel.appeals.handle is required");
+    }
+    let rows: String = state
+        .appeals()
+        .iter()
+        .map(|a| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html::esc(&a.appeal_id),
+                html::clean(&a.player_name, 64),
+                html::esc(&a.punishment_id),
+                html::clean(&a.state, 32),
+                html::clean(a.decision.map(|d| d.as_str()).unwrap_or("pending"), 32)
+            )
+        })
+        .collect();
+    let content = format!(
+        "<header class=\"page-head\"><h1>Appeals Desk v2</h1><p class=\"muted\">Typed uphold/reduce/revoke decisions with mandatory reason and audit</p></header>\
+<section class=\"card\"><table class=\"data-table\"><thead><tr><th>Appeal</th><th>Player</th><th>Punishment</th><th>State</th><th>Decision</th></tr></thead><tbody>{rows}</tbody></table></section>"
+    );
+    render(&state, &identity, "Appeals Desk", "reports", &content).into_response()
+}
+
+async fn liveops_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if !is_dev_loopback(&principal)
+        && !has_any_permission(&state, &principal, Permission::PanelLiveopsManage)
+    {
+        return forbidden_page(&state, &identity, "panel.liveops.manage is required");
+    }
+    let rows: String = state
+        .liveops_schedules()
+        .iter()
+        .map(|s| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html::esc(&s.schedule_id),
+                html::esc(&s.server_id),
+                html::esc(&html::fmt_ts(s.at_ms)),
+                html::clean(&s.timezone, 64),
+                html::clean(&format!("{:?}", s.action), 64),
+                html::clean(&s.status, 32)
+            )
+        })
+        .collect();
+    let content = format!(
+        "<header class=\"page-head\"><h1>Live-Ops Scheduler</h1><p class=\"muted\">Typed actions only · timezone validated · revisioned cancel · never arbitrary commands</p></header>\
+<section class=\"card\"><table class=\"data-table\"><thead><tr><th>Schedule</th><th>Server</th><th>At</th><th>Timezone</th><th>Action</th><th>Status</th></tr></thead><tbody>{rows}</tbody></table></section>"
+    );
+    render(&state, &identity, "Live-Ops", "reports", &content).into_response()
+}
+
+async fn api_reports(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Query(query): Query<ReportsQuery>,
+) -> Response {
+    if !is_dev_loopback(&principal)
+        && !has_any_permission(&state, &principal, Permission::PanelReportsRead)
+    {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "panel.reports.read is required",
+        );
+    }
+    let now = now_ms();
+    let mut reports = state.reports();
+    reports.retain(|r| {
+        is_dev_loopback(&principal)
+            || can_at_server(
+                &state,
+                &principal,
+                Permission::PanelReportsRead,
+                &r.server_id,
+            )
+    });
+    if let Some(s) = &query.state {
+        reports.retain(|r| r.state.as_str() == s.as_str());
+    }
+    if let Some(s) = &query.server_id {
+        reports.retain(|r| &r.server_id == s);
+    }
+    if let Some(p) = &query.player_id {
+        reports.retain(|r| &r.subject_player_id == p || &r.reporter_id == p);
+    }
+    if let Some(q) = &query.q {
+        let needle = q.to_lowercase();
+        reports.retain(|r| {
+            r.reason.to_lowercase().contains(&needle)
+                || r.subject_name.to_lowercase().contains(&needle)
+        });
+    }
+    let entries: Vec<Value> = reports
+        .iter()
+        .map(|r| report_entry_json(&state.store, r, now, false))
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({ "schema_version": 1, "now_ms": now, "reports": entries })),
+    )
+        .into_response()
+}
+
+async fn api_report_detail(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(report_id): Path<String>,
+) -> Response {
+    let Some(report) = state.report(&report_id) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown report");
+    };
+    if !is_dev_loopback(&principal)
+        && !can_at_server(
+            &state,
+            &principal,
+            Permission::PanelReportsRead,
+            &report.server_id,
+        )
+    {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "panel.reports.read is required",
+        );
+    }
+    let value = report_entry_json(&state.store, &report, now_ms(), true);
+    (
+        StatusCode::OK,
+        Json(json!({ "schema_version": 1, "report": value })),
+    )
+        .into_response()
+}
+
+async fn api_anticheat(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if !is_dev_loopback(&principal)
+        && !has_any_permission(&state, &principal, Permission::PanelAnticheatRead)
+    {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "panel.anticheat.read is required",
+        );
+    }
+    let groups: Vec<_> = state
+        .anticheat_groups()
+        .into_iter()
+        .filter(|g| {
+            is_dev_loopback(&principal)
+                || can_at_server(
+                    &state,
+                    &principal,
+                    Permission::PanelAnticheatRead,
+                    &g.server_id,
+                )
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({ "schema_version": 1, "auto_ban": false, "groups": groups })),
+    )
+        .into_response()
+}
+
+async fn api_economy(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if !is_dev_loopback(&principal)
+        && !has_any_permission(&state, &principal, Permission::PanelEconomyRead)
+    {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "panel.economy.read is required",
+        );
+    }
+    let health = state.economy_health(now_ms());
+    (
+        StatusCode::OK,
+        Json(json!({ "schema_version": 1, "health": health })),
+    )
+        .into_response()
+}
+
+async fn api_economy_case(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(case_id): Path<String>,
+) -> Response {
+    if !is_dev_loopback(&principal)
+        && !has_any_permission(&state, &principal, Permission::PanelEconomyRead)
+    {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "panel.economy.read is required",
+        );
+    }
+    match state.economy_case(&case_id) {
+        Some(case) => (
+            StatusCode::OK,
+            Json(json!({ "schema_version": 1, "case": case })),
+        )
+            .into_response(),
+        None => api_error(StatusCode::NOT_FOUND, "not_found", "unknown economy case"),
+    }
+}
+
+async fn api_staff(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if !is_dev_loopback(&principal)
+        && !has_any_permission(&state, &principal, Permission::PanelReportsRead)
+    {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "panel.reports.read is required",
+        );
+    }
+    let view = state.staff_ops(now_ms());
+    (
+        StatusCode::OK,
+        Json(json!({ "schema_version": 1, "staff": view })),
+    )
+        .into_response()
+}
+
+async fn api_appeals(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if !is_dev_loopback(&principal)
+        && !has_any_permission(&state, &principal, Permission::PanelAppealsHandle)
+    {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "panel.appeals.handle is required",
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "schema_version": 1, "appeals": state.appeals() })),
+    )
+        .into_response()
+}
+
+async fn api_liveops(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if !is_dev_loopback(&principal)
+        && !has_any_permission(&state, &principal, Permission::PanelLiveopsManage)
+    {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "panel.liveops.manage is required",
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "schema_version": 1, "schedules": state.liveops_schedules() })),
+    )
+        .into_response()
+}
+
+async fn api_player360(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path((server_id, player_id)): Path<(String, String)>,
+) -> Response {
+    if !state.players.contains_key(&server_id) {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if !is_dev_loopback(&principal)
+        && !can_at_server(&state, &principal, Permission::PanelPlayersRead, &server_id)
+    {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "panel.players.read is required",
+        );
+    }
+    let allow_unmasked = state.has_unmask_permission(&principal, &server_id);
+    match state.player360(&server_id, &player_id, allow_unmasked) {
+        Some(view) => (
+            StatusCode::OK,
+            Json(json!({ "schema_version": 1, "player": view })),
+        )
+            .into_response(),
+        None => api_error(StatusCode::NOT_FOUND, "not_found", "unknown player"),
+    }
+}
+
+async fn api_evidence(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match state.store.get_evidence(&id) {
+        None => api_error(StatusCode::NOT_FOUND, "not_found", "evidence not found"),
+        Some(record) => {
+            match state.store.verify_evidence(&id) {
+                Ok(record) => {
+                    let body = String::from_utf8_lossy(&record.body);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "schema_version": 1,
+                            "verified": true,
+                            "evidence_id": record.id,
+                            "kind": record.kind,
+                            "sha256": record.sha256,
+                            "size_bytes": record.size_bytes,
+                            "media_type": record.media_type,
+                            "body": wire::clean_text(&body, 16384),
+                        })),
+                    )
+                        .into_response()
+                }
+                Err(err) => {
+                    let _ = state.store.append_audit(
+                    "system:evidence",
+                    "evidence.tamper_detected",
+                    &format!("evidence {} failed integrity verification", wire::clean_text(&id, 64)),
+                    Some(&format!("evidence:{id}")),
+                    None,
+                    None,
+                    &json!({ "evidence_id": id, "expected_sha256": record.sha256, "error": err }).to_string(),
+                );
+                    api_error(
+                        StatusCode::CONFLICT,
+                        "evidence_tampered",
+                        "evidence hash mismatch; content refused",
+                    )
+                }
+            }
+        }
+    }
 }
 
 fn can_read_node(principal: &Principal, node_id: &str) -> bool {

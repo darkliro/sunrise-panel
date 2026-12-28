@@ -332,6 +332,7 @@ impl AppState {
             engine.load_persisted_e1d(&state.store);
             if fixtures {
                 engine.seed_e1d_fixtures(&state.store, now);
+                engine.seed_e1e_fixtures(&state.store, now);
             }
             for ((server_id, _player), list) in &state.inventories {
                 for (_, grid) in list {
@@ -549,6 +550,91 @@ impl AppState {
     }
 
     /// One bounded background tick: refresh host metrics, fixture metrics/logs.
+    pub fn reports(&self) -> Vec<crate::e1e::ReportRecord> {
+        self.mutations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .report_records()
+    }
+
+    pub fn report(&self, report_id: &str) -> Option<crate::e1e::ReportRecord> {
+        self.mutations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .report_record(report_id)
+    }
+
+    pub fn anticheat_groups(&self) -> Vec<crate::e1e::AnticheatGroup> {
+        self.mutations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .anticheat_groups()
+    }
+
+    pub fn economy_health(&self, now: u64) -> crate::e1e::EconomyHealthView {
+        self.mutations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .economy_health_view(now)
+    }
+
+    pub fn economy_case(&self, case_id: &str) -> Option<crate::e1e::EconomyCase> {
+        self.mutations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .economy_case(case_id)
+    }
+
+    pub fn staff_ops(&self, now: u64) -> crate::e1e::StaffOpsView {
+        self.mutations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .staff_ops(now)
+    }
+
+    pub fn appeals(&self) -> Vec<crate::e1e::AppealRecord> {
+        self.mutations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .appeals()
+    }
+
+    pub fn liveops_schedules(&self) -> Vec<crate::e1e::LiveOpsRecord> {
+        self.mutations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .liveops_schedules()
+    }
+
+    pub fn player360(
+        &self,
+        server_id: &str,
+        player_id: &str,
+        allow_unmasked_ip: bool,
+    ) -> Option<crate::e1e::Player360View> {
+        let players = self.players.get(server_id)?;
+        let player = players.iter().find(|p| p.player_id == player_id)?;
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        Some(guard.player360(&self.store, server_id, player, allow_unmasked_ip))
+    }
+
+    pub fn has_unmask_permission(
+        &self,
+        principal: &crate::auth::Principal,
+        server_id: &str,
+    ) -> bool {
+        let target = crate::rbac::TargetScope::Server {
+            server_id: server_id.to_string(),
+            node_id: self.server(server_id).map(|s| s.node_id.clone()),
+        };
+        crate::rbac::authorize(
+            &principal.grants,
+            crate::rbac::Permission::PanelIpUnmask,
+            &target,
+        )
+        .is_ok()
+    }
+
     pub fn background_tick(&self) {
         let now = now_ms();
         let seq = self.tick_seq.fetch_add(1, Ordering::Relaxed);

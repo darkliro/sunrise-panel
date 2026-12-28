@@ -5,6 +5,7 @@ pub mod auth;
 pub mod config;
 pub mod config_form;
 pub mod doctor;
+pub mod e1e;
 pub mod files;
 pub mod fleet;
 pub mod host;

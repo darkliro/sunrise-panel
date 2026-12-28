@@ -150,6 +150,9 @@ pub fn page(
         ("proxy", "/proxy", "Proxy"),
         ("restarts", "/restarts", "Restarts"),
         ("audit", "/audit", "Audit"),
+        ("reports", "/reports", "Reports"),
+        ("economy", "/economy", "Economy"),
+        ("staff", "/staff", "Staff"),
         ("plugins", "/plugins", "Plugins"),
     ];
     let mut nav_html = String::new();

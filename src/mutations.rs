@@ -10,6 +10,13 @@ use crate::auth::Principal;
 use crate::config_form::{
     self, ConfigFormView, ConfigPatch, ConfigPreview, ConfigSnapshotRecord, ConfigSnapshotSummary,
 };
+use crate::e1e::{
+    AnticheatDecisionRecord, AnticheatGroup, AnticheatViolation, AppealRecord, CaseNote,
+    EconomyCase, EconomyHealthView, EconomyLedger, LiveOpsRecord, Player360View,
+    PlayerTimelineItem, ReportComment, ReportRecord, ReportState, StaffHandover, UnmaskRecord,
+    anticheat_group_key, build_anticheat_groups, economy_health, staff_ops_view, validate_note,
+    validate_timezone,
+};
 use crate::permissions::{
     self, PermissionError, PermissionPreview, PermissionSnapshotRecord, PermissionSnapshotSummary,
     PermissionTreePatch, PermissionTreeState, PermissionTreeView,
@@ -30,10 +37,12 @@ use crate::store::{
 };
 use crate::wire::{
     ActionInput, ActionKind, ActionOutcome, ActionRequest, ActionTarget, AnnouncementScope,
-    ContainerRef, CronActionKind, DangerLevel, ErrorCode, EvidenceKind, EvidenceRef,
-    EvidenceSource, LifecycleOp, MAX_NBT_BYTES_PER_STACK, MAX_SLOT_EDITS_PER_ACTION, ModerationOp,
-    NbtView, NewItemStack, PanelActionResult, RefreshHint, SlotExpectation, WireError, clean_text,
+    AnticheatVerdict, AppealDecision, ContainerRef, CronActionKind, DangerLevel, EconomyCaseStatus,
+    ErrorCode, EvidenceKind, EvidenceRef, EvidenceSource, LifecycleOp, LiveOpsAction,
+    MAX_NBT_BYTES_PER_STACK, MAX_SLOT_EDITS_PER_ACTION, ModerationOp, NbtView, NewItemStack,
+    PanelActionResult, RefreshHint, ReportDisposition, SlotExpectation, WireError, clean_text,
 };
+use std::collections::BTreeMap;
 
 pub const IDEMPOTENCY_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -221,6 +230,28 @@ enum StateMutation {
     PersistRolling {
         run: RollingRestartRun,
     },
+    PutReport {
+        report: Box<ReportRecord>,
+    },
+    PutAnticheatDecision {
+        record: AnticheatDecisionRecord,
+    },
+    PutEconomyCase {
+        case: EconomyCase,
+    },
+    SetStaffHandover {
+        handover: StaffHandover,
+    },
+    PutAppeal {
+        appeal: AppealRecord,
+    },
+    PutLiveOps {
+        schedule: LiveOpsRecord,
+    },
+    PutUnmask {
+        key: String,
+        record: UnmaskRecord,
+    },
 }
 
 struct PreparedAction {
@@ -251,6 +282,15 @@ pub struct MutationEngine {
     proxies: HashMap<String, ProxyState>,
     rolling_runs: HashMap<String, RollingRestartRun>,
     rolling_probe_reasons: HashMap<String, String>,
+    reports: BTreeMap<String, ReportRecord>,
+    anticheat_violations: Vec<AnticheatViolation>,
+    anticheat_decisions: BTreeMap<String, AnticheatDecisionRecord>,
+    economy: EconomyLedger,
+    coreprotect: Vec<crate::e1e::CoreProtectSummary>,
+    appeals: BTreeMap<String, AppealRecord>,
+    liveops: BTreeMap<String, LiveOpsRecord>,
+    staff_handover: Option<StaffHandover>,
+    unmask_records: HashMap<String, UnmaskRecord>,
     files_root: PathBuf,
     config_root: PathBuf,
     assertion_secret: Vec<u8>,
@@ -279,6 +319,23 @@ impl Default for MutationEngine {
             proxies: HashMap::new(),
             rolling_runs: HashMap::new(),
             rolling_probe_reasons: HashMap::new(),
+            reports: BTreeMap::new(),
+            anticheat_violations: Vec::new(),
+            anticheat_decisions: BTreeMap::new(),
+            economy: EconomyLedger {
+                accounts: Vec::new(),
+                transfers: Vec::new(),
+                faucets: Vec::new(),
+                sinks: Vec::new(),
+                item_mint_sink: Vec::new(),
+                anomalies: Vec::new(),
+                cases: BTreeMap::new(),
+            },
+            coreprotect: Vec::new(),
+            appeals: BTreeMap::new(),
+            liveops: BTreeMap::new(),
+            staff_handover: None,
+            unmask_records: HashMap::new(),
             files_root: PathBuf::from("data/server"),
             config_root: PathBuf::from("data/server/config"),
             assertion_secret: secret,
@@ -888,6 +945,10 @@ impl MutationEngine {
                 op: LifecycleOp::GracefulStop | LifecycleOp::Kill,
                 ..
             } => Some(DangerLevel::Destructive),
+            ActionInput::AppealDecide {
+                decision: AppealDecision::Revoke,
+                ..
+            } => Some(DangerLevel::Destructive),
             _ => None,
         };
         let (auth, policy) = match rbac::authorize_action(
@@ -1048,6 +1109,7 @@ impl MutationEngine {
         }
 
         let prepared = match self.prepare_action(
+            store,
             request,
             &target_scope,
             &auth,
@@ -1304,6 +1366,28 @@ impl MutationEngine {
                     }
                     self.rolling_runs.insert(run.run_id.clone(), run);
                 }
+                StateMutation::PutReport { report } => {
+                    self.reports.insert(report.report_id.clone(), *report);
+                }
+                StateMutation::PutAnticheatDecision { record } => {
+                    self.anticheat_decisions
+                        .insert(record.group_key.clone(), record);
+                }
+                StateMutation::PutEconomyCase { case } => {
+                    self.economy.cases.insert(case.case_id.clone(), case);
+                }
+                StateMutation::SetStaffHandover { handover } => {
+                    self.staff_handover = Some(handover);
+                }
+                StateMutation::PutAppeal { appeal } => {
+                    self.appeals.insert(appeal.appeal_id.clone(), appeal);
+                }
+                StateMutation::PutLiveOps { schedule } => {
+                    self.liveops.insert(schedule.schedule_id.clone(), schedule);
+                }
+                StateMutation::PutUnmask { key, record } => {
+                    self.unmask_records.insert(key, record);
+                }
             }
         }
         self.consume_preview_for_request(request);
@@ -1349,8 +1433,10 @@ impl MutationEngine {
         outcome
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_action(
         &self,
+        store: &Store,
         request: &ActionRequest,
         target_scope: &TargetScope,
         auth: &Authorization,
@@ -1498,6 +1584,110 @@ impl MutationEngine {
             | ActionInput::RollingRestartResume { .. } => {
                 self.prepare_rolling_action(request, target_scope, now)
             }
+            ActionInput::ReportClaim { report_id } => {
+                self.prepare_report_claim(request, report_id, principal, now)
+            }
+            ActionInput::ReportClose {
+                report_id,
+                disposition,
+            } => self.prepare_report_close(request, report_id, *disposition, reason, now),
+            ActionInput::ReportEscalate { report_id, note } => {
+                self.prepare_report_escalate(request, report_id, note.as_deref(), principal, now)
+            }
+            ActionInput::ReportComment { report_id, comment } => {
+                self.prepare_report_comment(request, report_id, comment, principal, now)
+            }
+            ActionInput::AnticheatDecision {
+                item_id,
+                decision,
+                evidence_ids,
+                note,
+            } => self.prepare_anticheat_decision(
+                store,
+                request,
+                item_id,
+                *decision,
+                evidence_ids,
+                note.as_deref(),
+                reason,
+                principal,
+                now,
+            ),
+            ActionInput::EconomyCaseCreate {
+                subject_player_id,
+                evidence_ids,
+                title,
+                anomaly_ids,
+                note,
+                linked_report_ids,
+            } => self.prepare_economy_case_create(
+                store,
+                request,
+                subject_player_id,
+                evidence_ids,
+                title.as_deref(),
+                anomaly_ids,
+                note.as_deref(),
+                linked_report_ids,
+                principal,
+                now,
+            ),
+            ActionInput::EconomyCaseUpdate {
+                case_id,
+                status,
+                note,
+                conclusion,
+                evidence_ids,
+                owner,
+                linked_report_ids,
+            } => self.prepare_economy_case_update(
+                store,
+                request,
+                case_id,
+                *status,
+                note.as_deref(),
+                conclusion.as_deref(),
+                evidence_ids,
+                owner.as_deref(),
+                linked_report_ids,
+                principal,
+                now,
+            ),
+            ActionInput::PlayerIpUnmask {
+                server_id,
+                player_id,
+            } => {
+                self.prepare_player_ip_unmask(request, server_id, player_id, principal, reason, now)
+            }
+            ActionInput::AppealDecide {
+                appeal_id,
+                decision,
+            } => self.prepare_appeal_decide(request, appeal_id, *decision, reason, principal, now),
+            ActionInput::LiveOpsSchedule {
+                server_id,
+                at_ms,
+                action,
+                timezone,
+                message,
+                schedule_id,
+            } => self.prepare_liveops_schedule(
+                request,
+                server_id,
+                *at_ms,
+                *action,
+                timezone.as_deref(),
+                message.as_deref(),
+                schedule_id.as_deref(),
+                principal,
+                now,
+            ),
+            ActionInput::LiveOpsCancel { schedule_id } => {
+                self.prepare_liveops_cancel(request, schedule_id, reason, principal, now)
+            }
+            ActionInput::StaffHandoverWrite {
+                note,
+                unresolved_items,
+            } => self.prepare_staff_handover(request, note, unresolved_items, principal, now),
             ActionInput::ConsoleCommand { .. }
             | ActionInput::FileWrite { .. }
             | ActionInput::FileDelete { .. }
@@ -2298,9 +2488,1176 @@ impl MutationEngine {
         })
     }
 
+    fn evidence_ref_for_id(store: &Store, evidence_id: &str) -> Result<EvidenceRef, MutationError> {
+        let record = store
+            .verify_evidence(evidence_id)
+            .map_err(|e| MutationError::new(404, ErrorCode::NotFound, e))?;
+        let kind = evidence_kind_from_str(&record.kind);
+        let server_id = record.server_id.clone();
+        Ok(EvidenceRef {
+            id: record.id.clone(),
+            kind,
+            source: EvidenceSource {
+                server_id,
+                node_id: Some("pc-fixe".into()),
+                plugin_id: Some("sunrise-panel".into()),
+            },
+            collected_at_ms: record.created_at_ms,
+            sha256: record.sha256,
+            size_bytes: record.size_bytes,
+            media_type: record.media_type,
+            viewer_href: format!("/evidence/{}", record.id),
+            redactions: Vec::new(),
+        })
+    }
+
+    fn require_target_report(
+        request: &ActionRequest,
+        report_id: &str,
+    ) -> Result<(), MutationError> {
+        match &request.target {
+            ActionTarget::Report { report_id: target } if target == report_id => Ok(()),
+            ActionTarget::Panel => Ok(()),
+            ActionTarget::Report { .. } => Err(MutationError::invalid("target report mismatch")),
+            _ => Err(MutationError::invalid(
+                "report action requires a report target",
+            )),
+        }
+    }
+
+    fn prepare_report_claim(
+        &self,
+        request: &ActionRequest,
+        report_id: &str,
+        principal: &Principal,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        Self::require_target_report(request, report_id)?;
+        let Some(existing) = self.reports.get(report_id) else {
+            return Err(MutationError::new(
+                404,
+                ErrorCode::NotFound,
+                "report not found",
+            ));
+        };
+        let key = format!("report:{report_id}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        if existing.state == ReportState::Closed {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "closed report is immutable",
+            ));
+        }
+        if existing.state != ReportState::New {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "report is already claimed or escalated",
+            ));
+        }
+        let before_json = serde_json::to_string(existing).unwrap_or_default();
+        let mut updated = existing.clone();
+        updated.state = ReportState::Claimed;
+        updated.assigned_to = Some(principal.actor_id.clone());
+        updated.first_response_at_ms = Some(updated.first_response_at_ms.unwrap_or(now));
+        updated.updated_at_ms = now;
+        updated.revision = new_revision;
+        let after_json = serde_json::to_string(&updated).unwrap_or_default();
+        let result = json!({
+            "report_id": report_id,
+            "state": updated.state.as_str(),
+            "assigned_to": updated.assigned_to,
+            "first_response_at_ms": updated.first_response_at_ms,
+            "revision": new_revision,
+            "sla": updated.sla(now),
+        });
+        Ok(PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::PutReport {
+                    report: Box::new(updated),
+                },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        })
+    }
+
+    fn prepare_report_close(
+        &self,
+        request: &ActionRequest,
+        report_id: &str,
+        disposition: ReportDisposition,
+        reason: Option<&str>,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        Self::require_target_report(request, report_id)?;
+        let Some(existing) = self.reports.get(report_id) else {
+            return Err(MutationError::new(
+                404,
+                ErrorCode::NotFound,
+                "report not found",
+            ));
+        };
+        let key = format!("report:{report_id}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        if existing.state == ReportState::Closed {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "closed report is immutable",
+            ));
+        }
+        let close_reason = reason.unwrap_or_default().trim().to_string();
+        if close_reason.is_empty() {
+            return Err(MutationError::new(
+                400,
+                ErrorCode::ReasonRequired,
+                "closing a report requires a reason",
+            ));
+        }
+        let before_json = serde_json::to_string(existing).unwrap_or_default();
+        let mut updated = existing.clone();
+        updated.state = ReportState::Closed;
+        updated.disposition = Some(disposition);
+        updated.close_reason = Some(close_reason.clone());
+        updated.first_response_at_ms = Some(updated.first_response_at_ms.unwrap_or(now));
+        updated.closed_at_ms = Some(now);
+        updated.updated_at_ms = now;
+        updated.revision = new_revision;
+        let after_json = serde_json::to_string(&updated).unwrap_or_default();
+        let result = json!({
+            "report_id": report_id,
+            "state": updated.state.as_str(),
+            "disposition": disposition,
+            "reason": close_reason,
+            "closed_at_ms": now,
+            "revision": new_revision,
+            "sla": updated.sla(now),
+        });
+        Ok(PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::PutReport {
+                    report: Box::new(updated),
+                },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        })
+    }
+
+    fn prepare_report_escalate(
+        &self,
+        request: &ActionRequest,
+        report_id: &str,
+        note: Option<&str>,
+        principal: &Principal,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        Self::require_target_report(request, report_id)?;
+        let Some(existing) = self.reports.get(report_id) else {
+            return Err(MutationError::new(
+                404,
+                ErrorCode::NotFound,
+                "report not found",
+            ));
+        };
+        let key = format!("report:{report_id}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let note = match note {
+            Some(n) => Some(validate_note(n, 1024).map_err(MutationError::invalid)?),
+            None => None,
+        };
+        let before_json = serde_json::to_string(existing).unwrap_or_default();
+        let mut updated = existing.clone();
+        let was_closed = updated.state == ReportState::Closed;
+        if !was_closed {
+            updated.state = ReportState::Escalated;
+        }
+        updated.escalated_to = Some("senior_staff".into());
+        updated.first_response_at_ms = Some(updated.first_response_at_ms.unwrap_or(now));
+        if let Some(n) = &note {
+            updated.comments.push(ReportComment {
+                id: make_uuidv7(now),
+                actor_id: principal.actor_id.clone(),
+                body: n.clone(),
+                created_at_ms: now,
+            });
+        }
+        updated.updated_at_ms = now;
+        updated.revision = new_revision;
+        let after_json = serde_json::to_string(&updated).unwrap_or_default();
+        let result = json!({
+            "report_id": report_id,
+            "state": updated.state.as_str(),
+            "escalated_to": updated.escalated_to,
+            "revision": new_revision,
+        });
+        Ok(PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::PutReport {
+                    report: Box::new(updated),
+                },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        })
+    }
+
+    fn prepare_report_comment(
+        &self,
+        request: &ActionRequest,
+        report_id: &str,
+        comment: &str,
+        principal: &Principal,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        Self::require_target_report(request, report_id)?;
+        let Some(existing) = self.reports.get(report_id) else {
+            return Err(MutationError::new(
+                404,
+                ErrorCode::NotFound,
+                "report not found",
+            ));
+        };
+        let body = validate_note(comment, 1024).map_err(MutationError::invalid)?;
+        let key = format!("report:{report_id}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let before_json = serde_json::to_string(existing).unwrap_or_default();
+        let mut updated = existing.clone();
+        let comment_id = make_uuidv7(now);
+        updated.comments.push(ReportComment {
+            id: comment_id.clone(),
+            actor_id: principal.actor_id.clone(),
+            body,
+            created_at_ms: now,
+        });
+        updated.updated_at_ms = now;
+        updated.revision = new_revision;
+        let after_json = serde_json::to_string(&updated).unwrap_or_default();
+        let result = json!({
+            "report_id": report_id,
+            "comment_id": comment_id,
+            "comment_count": updated.comments.len(),
+            "revision": new_revision,
+        });
+        Ok(PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::PutReport {
+                    report: Box::new(updated),
+                },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_anticheat_decision(
+        &self,
+        store: &Store,
+        request: &ActionRequest,
+        item_id: &str,
+        decision: AnticheatVerdict,
+        evidence_ids: &[String],
+        note: Option<&str>,
+        reason: Option<&str>,
+        principal: &Principal,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        let groups = self.anticheat_groups();
+        let group = groups.iter().find(|g| {
+            g.group_key == item_id
+                || self.anticheat_violations.iter().any(|v| {
+                    v.id == item_id && anticheat_group_key(&v.suspect_id, &v.check) == g.group_key
+                })
+        });
+        let Some(group) = group else {
+            return Err(MutationError::new(
+                404,
+                ErrorCode::NotFound,
+                "anticheat item or group not found",
+            ));
+        };
+        let note = match note {
+            Some(n) => Some(validate_note(n, 2048).map_err(MutationError::invalid)?),
+            None => None,
+        };
+        let mut attached = Vec::new();
+        for id in evidence_ids {
+            if id.len() > 128 {
+                return Err(MutationError::invalid("invalid evidence_id"));
+            }
+            let ev = Self::evidence_ref_for_id(store, id)?;
+            if !attached.iter().any(|e: &EvidenceRef| e.id == ev.id) {
+                attached.push(ev);
+            }
+        }
+        let key = format!("anticheat:{}", group.group_key);
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let before_json = serde_json::to_string(&self.anticheat_decisions.get(&group.group_key))
+            .unwrap_or_default();
+        let record = AnticheatDecisionRecord {
+            group_key: group.group_key.clone(),
+            suspect_id: group.suspect_id.clone(),
+            check: group.check.clone(),
+            verdict: decision,
+            reason: reason.map(str::to_string),
+            note,
+            reviewer_id: principal.actor_id.clone(),
+            evidence: attached,
+            revision: new_revision,
+            decided_at_ms: now,
+        };
+        let after_json = serde_json::to_string(&record).unwrap_or_default();
+        let result = json!({
+            "group_key": group.group_key,
+            "suspect_id": group.suspect_id,
+            "check": group.check,
+            "verdict": decision.as_str(),
+            "reviewer_id": principal.actor_id,
+            "revision": new_revision,
+            "auto_ban": false,
+        });
+        Ok(PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::PutAnticheatDecision { record },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_economy_case_create(
+        &self,
+        store: &Store,
+        request: &ActionRequest,
+        subject_player_id: &str,
+        evidence_ids: &[String],
+        title: Option<&str>,
+        anomaly_ids: &[String],
+        note: Option<&str>,
+        linked_report_ids: &[String],
+        principal: &Principal,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        if subject_player_id.trim().is_empty() || subject_player_id.len() > 128 {
+            return Err(MutationError::invalid("invalid subject_player_id"));
+        }
+        if let ActionTarget::Player {
+            player_id: target, ..
+        } = &request.target
+            && target != subject_player_id
+        {
+            return Err(MutationError::invalid("target player mismatch"));
+        }
+        let mut anomaly_ids = anomaly_ids.to_vec();
+        anomaly_ids.sort();
+        anomaly_ids.dedup();
+        for id in &anomaly_ids {
+            if !self.economy.anomalies.iter().any(|a| a.anomaly_id == *id) {
+                return Err(MutationError::new(
+                    404,
+                    ErrorCode::NotFound,
+                    "economy anomaly not found",
+                ));
+            }
+        }
+        let mut ids = evidence_ids.to_vec();
+        if ids.is_empty() {
+            for a in &self.economy.anomalies {
+                if anomaly_ids.contains(&a.anomaly_id) {
+                    ids.push(a.evidence.id.clone());
+                }
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        if ids.is_empty() {
+            return Err(MutationError::invalid(
+                "an economy case requires linked evidence or anomaly_ids",
+            ));
+        }
+        if ids.len() > 32 {
+            return Err(MutationError::invalid("too many evidence refs"));
+        }
+        let mut evidence = Vec::new();
+        for id in &ids {
+            evidence.push(Self::evidence_ref_for_id(store, id)?);
+        }
+        let mut report_ids = linked_report_ids.to_vec();
+        report_ids.sort();
+        report_ids.dedup();
+        for rid in &report_ids {
+            if !self.reports.contains_key(rid) {
+                return Err(MutationError::new(
+                    404,
+                    ErrorCode::NotFound,
+                    "linked report not found",
+                ));
+            }
+        }
+        let note = match note {
+            Some(n) => Some(
+                validate_note(n, crate::e1e::MAX_CASE_NOTE_BYTES)
+                    .map_err(MutationError::invalid)?,
+            ),
+            None => None,
+        };
+        let title = title
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| clean_text(t, 128))
+            .unwrap_or_else(|| format!("Economy case for {subject_player_id}"));
+        let case_id = format!("case-{}", make_uuidv7(now));
+        let key = format!("economy_case:{case_id}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let mut notes = Vec::new();
+        if let Some(n) = note {
+            notes.push(CaseNote {
+                actor_id: principal.actor_id.clone(),
+                body: n,
+                created_at_ms: now,
+            });
+        }
+        let case = EconomyCase {
+            case_id: case_id.clone(),
+            title,
+            subject_player_id: subject_player_id.to_string(),
+            status: EconomyCaseStatus::Open,
+            owner: Some(principal.actor_id.clone()),
+            notes,
+            evidence,
+            linked_report_ids: report_ids,
+            linked_players: vec![subject_player_id.to_string()],
+            linked_anomaly_ids: anomaly_ids.clone(),
+            conclusion: None,
+            revision: new_revision,
+            created_at_ms: now,
+            updated_at_ms: now,
+            created_by: principal.actor_id.clone(),
+        };
+        let after_json = serde_json::to_string(&case).unwrap_or_default();
+        let result = json!({
+            "case_id": case_id,
+            "subject_player_id": subject_player_id,
+            "status": case.status.as_str(),
+            "linked_anomaly_ids": anomaly_ids,
+            "linked_evidence_ids": ids,
+            "revision": new_revision,
+        });
+        Ok(PreparedAction {
+            before_sha: sha256_hex(b"{}"),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::PutEconomyCase { case },
+            ],
+            diff_before: "{}".into(),
+            diff_after: after_json,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_economy_case_update(
+        &self,
+        store: &Store,
+        request: &ActionRequest,
+        case_id: &str,
+        status: Option<EconomyCaseStatus>,
+        note: Option<&str>,
+        conclusion: Option<&str>,
+        evidence_ids: &[String],
+        owner: Option<&str>,
+        linked_report_ids: &[String],
+        principal: &Principal,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        if let ActionTarget::Case { case_id: target } = &request.target
+            && target != case_id
+        {
+            return Err(MutationError::invalid("target case mismatch"));
+        }
+        let Some(existing) = self.economy.cases.get(case_id) else {
+            return Err(MutationError::new(
+                404,
+                ErrorCode::NotFound,
+                "economy case not found",
+            ));
+        };
+        let key = format!("economy_case:{case_id}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        if existing.status == EconomyCaseStatus::Closed {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "closed economy case is immutable",
+            ));
+        }
+        let before_json = serde_json::to_string(existing).unwrap_or_default();
+        let mut updated = existing.clone();
+        if let Some(s) = status {
+            updated.status = s;
+        }
+        if let Some(n) = note {
+            let body = validate_note(n, crate::e1e::MAX_CASE_NOTE_BYTES)
+                .map_err(MutationError::invalid)?;
+            updated.notes.push(CaseNote {
+                actor_id: principal.actor_id.clone(),
+                body,
+                created_at_ms: now,
+            });
+        }
+        if let Some(c) = conclusion {
+            let c = validate_note(c, crate::e1e::MAX_CASE_NOTE_BYTES)
+                .map_err(MutationError::invalid)?;
+            updated.conclusion = Some(c);
+        }
+        if let Some(o) = owner {
+            let o = o.trim();
+            if o.is_empty() || o.len() > 128 || o.chars().any(|c| c.is_control()) {
+                return Err(MutationError::invalid("invalid owner"));
+            }
+            updated.owner = Some(o.to_string());
+        }
+        for id in evidence_ids {
+            let ev = Self::evidence_ref_for_id(store, id)?;
+            if !updated.evidence.iter().any(|e| e.id == ev.id) {
+                updated.evidence.push(ev);
+            }
+        }
+        for rid in linked_report_ids {
+            if !self.reports.contains_key(rid) {
+                return Err(MutationError::new(
+                    404,
+                    ErrorCode::NotFound,
+                    "linked report not found",
+                ));
+            }
+            if !updated.linked_report_ids.contains(rid) {
+                updated.linked_report_ids.push(rid.clone());
+            }
+        }
+        updated.updated_at_ms = now;
+        updated.revision = new_revision;
+        let after_json = serde_json::to_string(&updated).unwrap_or_default();
+        let result = json!({
+            "case_id": case_id,
+            "status": updated.status.as_str(),
+            "revision": new_revision,
+            "note_count": updated.notes.len(),
+        });
+        Ok(PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::PutEconomyCase { case: updated },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        })
+    }
+
+    fn prepare_player_ip_unmask(
+        &self,
+        request: &ActionRequest,
+        server_id: &str,
+        player_id: &str,
+        principal: &Principal,
+        reason: Option<&str>,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        if server_id.is_empty() || server_id.len() > 64 || server_id.chars().any(|c| c.is_control())
+        {
+            return Err(MutationError::invalid("invalid server_id"));
+        }
+        if player_id.is_empty()
+            || player_id.len() > 128
+            || player_id.chars().any(|c| c.is_control())
+        {
+            return Err(MutationError::invalid("invalid player_id"));
+        }
+        match &request.target {
+            ActionTarget::Player {
+                server_id: s,
+                player_id: p,
+            } if s == server_id && p == player_id => {}
+            ActionTarget::Panel => {}
+            _ => {
+                return Err(MutationError::invalid(
+                    "unmask requires a matching player target",
+                ));
+            }
+        }
+        let key = format!("player_unmask:{server_id}:{player_id}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let ip = crate::e1e::unmask_ip_for(player_id, crate::e1e::masked_ip_for_player(player_id));
+        let before_json =
+            serde_json::to_string(&self.unmask_records.get(&format!("{server_id}:{player_id}")))
+                .unwrap_or_default();
+        let record = UnmaskRecord {
+            server_id: server_id.to_string(),
+            player_id: player_id.to_string(),
+            ip: ip.clone(),
+            actor_id: principal.actor_id.clone(),
+            reason: reason.unwrap_or_default().to_string(),
+            unmasked_at_ms: now,
+            audit_event_id: String::new(),
+        };
+        let after_json = serde_json::to_string(&record).unwrap_or_default();
+        let result = json!({
+            "server_id": server_id,
+            "player_id": player_id,
+            "ip_unmasked": ip,
+            "revision": new_revision,
+            "audited": true,
+        });
+        Ok(PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::PutUnmask {
+                    key: format!("{server_id}:{player_id}"),
+                    record,
+                },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        })
+    }
+
+    fn prepare_appeal_decide(
+        &self,
+        request: &ActionRequest,
+        appeal_id: &str,
+        decision: AppealDecision,
+        reason: Option<&str>,
+        principal: &Principal,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        let Some(existing) = self.appeals.get(appeal_id) else {
+            return Err(MutationError::new(
+                404,
+                ErrorCode::NotFound,
+                "appeal not found",
+            ));
+        };
+        let key = format!("appeal:{appeal_id}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        if existing.decision.is_some() {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "appeal already decided",
+            ));
+        }
+        let decision_reason = reason.unwrap_or_default().trim().to_string();
+        if decision_reason.is_empty() {
+            return Err(MutationError::new(
+                400,
+                ErrorCode::ReasonRequired,
+                "appeal decision requires a reason",
+            ));
+        }
+        let before_json = serde_json::to_string(existing).unwrap_or_default();
+        let mut updated = existing.clone();
+        updated.state = "decided".into();
+        updated.decision = Some(decision);
+        updated.decision_reason = Some(decision_reason);
+        updated.decided_by = Some(principal.actor_id.clone());
+        updated.decided_at_ms = Some(now);
+        updated.revision = new_revision;
+        let after_json = serde_json::to_string(&updated).unwrap_or_default();
+        let result = json!({
+            "appeal_id": appeal_id,
+            "punishment_id": updated.punishment_id,
+            "decision": decision.as_str(),
+            "decided_by": principal.actor_id,
+            "revision": new_revision,
+        });
+        Ok(PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::PutAppeal { appeal: updated },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_liveops_schedule(
+        &self,
+        request: &ActionRequest,
+        server_id: &str,
+        at_ms: u64,
+        action: LiveOpsAction,
+        timezone: Option<&str>,
+        message: Option<&str>,
+        schedule_id: Option<&str>,
+        principal: &Principal,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        if server_id.is_empty() || server_id.len() > 64 || server_id.chars().any(|c| c.is_control())
+        {
+            return Err(MutationError::invalid("invalid server_id"));
+        }
+        if at_ms <= now {
+            return Err(MutationError::invalid(
+                "scheduled time must be in the future",
+            ));
+        }
+        const MAX_AHEAD_MS: u64 = 366 * 24 * 3600 * 1000;
+        if at_ms > now.saturating_add(MAX_AHEAD_MS) {
+            return Err(MutationError::invalid(
+                "scheduled time is too far in the future",
+            ));
+        }
+        let timezone = timezone.unwrap_or("UTC").trim();
+        if !validate_timezone(timezone) {
+            return Err(MutationError::invalid("invalid timezone"));
+        }
+        let message = match message {
+            Some(m) => Some(validate_note(m, 1024).map_err(MutationError::invalid)?),
+            None => None,
+        };
+        let id = match schedule_id {
+            Some(id) if !id.trim().is_empty() => {
+                if id.len() > 64 || id.chars().any(|c| c.is_control()) {
+                    return Err(MutationError::invalid("invalid schedule_id"));
+                }
+                id.to_string()
+            }
+            _ => format!("lo-{}", make_uuidv7(now)),
+        };
+        if self.liveops.contains_key(&id) {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "live-ops schedule already exists",
+            ));
+        }
+        let key = format!("liveops:{id}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let record = LiveOpsRecord {
+            schedule_id: id.clone(),
+            server_id: server_id.to_string(),
+            at_ms,
+            timezone: timezone.to_string(),
+            action,
+            message,
+            status: "scheduled".into(),
+            created_by: principal.actor_id.clone(),
+            created_at_ms: now,
+            cancelled_by: None,
+            cancelled_at_ms: None,
+            cancel_reason: None,
+            revision: new_revision,
+        };
+        let after_json = serde_json::to_string(&record).unwrap_or_default();
+        let result = json!({
+            "schedule_id": id,
+            "server_id": server_id,
+            "at_ms": at_ms,
+            "timezone": timezone,
+            "action": action,
+            "status": "scheduled",
+            "revision": new_revision,
+            "typed_action_only": true,
+        });
+        Ok(PreparedAction {
+            before_sha: sha256_hex(b"{}"),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::PutLiveOps { schedule: record },
+            ],
+            diff_before: "{}".into(),
+            diff_after: after_json,
+        })
+    }
+
+    fn prepare_liveops_cancel(
+        &self,
+        request: &ActionRequest,
+        schedule_id: &str,
+        reason: Option<&str>,
+        principal: &Principal,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        let Some(existing) = self.liveops.get(schedule_id) else {
+            return Err(MutationError::new(
+                404,
+                ErrorCode::NotFound,
+                "live-ops schedule not found",
+            ));
+        };
+        let key = format!("liveops:{schedule_id}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        if existing.status == "cancelled" {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "schedule is already cancelled",
+            ));
+        }
+        let before_json = serde_json::to_string(existing).unwrap_or_default();
+        let mut updated = existing.clone();
+        updated.status = "cancelled".into();
+        updated.cancelled_by = Some(principal.actor_id.clone());
+        updated.cancelled_at_ms = Some(now);
+        updated.cancel_reason = reason.map(str::to_string);
+        updated.revision = new_revision;
+        let after_json = serde_json::to_string(&updated).unwrap_or_default();
+        let result = json!({
+            "schedule_id": schedule_id,
+            "status": "cancelled",
+            "revision": new_revision,
+        });
+        Ok(PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::PutLiveOps { schedule: updated },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        })
+    }
+
+    fn prepare_staff_handover(
+        &self,
+        request: &ActionRequest,
+        note: &str,
+        unresolved_items: &[String],
+        principal: &Principal,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        let note = validate_note(note, crate::e1e::MAX_HANDOVER_NOTE_BYTES)
+            .map_err(MutationError::invalid)?;
+        if unresolved_items.len() > 32 {
+            return Err(MutationError::invalid("too many unresolved items"));
+        }
+        let mut items = Vec::new();
+        for item in unresolved_items {
+            items.push(validate_note(item, 256).map_err(MutationError::invalid)?);
+        }
+        let key = "staff:handover".to_string();
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let before_json = serde_json::to_string(&self.staff_handover).unwrap_or_default();
+        let handover = StaffHandover {
+            revision: new_revision,
+            note,
+            unresolved_items: items,
+            actor_id: principal.actor_id.clone(),
+            written_at_ms: now,
+        };
+        let after_json = serde_json::to_string(&handover).unwrap_or_default();
+        let result = json!({
+            "revision": new_revision,
+            "unresolved_count": handover.unresolved_items.len(),
+            "written_at_ms": now,
+        });
+        Ok(PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::SetStaffHandover { handover },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        })
+    }
+
     pub fn configure_roots(&mut self, files_root: PathBuf, config_root: PathBuf) {
         self.files_root = files_root;
         self.config_root = config_root;
+    }
+
+    pub fn seed_e1e_fixtures(&mut self, store: &Store, now: u64) {
+        if !self.reports.is_empty() || !self.economy.accounts.is_empty() {
+            return;
+        }
+        let seed = crate::e1e::seed_fixtures(store, now);
+        self.reports = seed.reports;
+        self.anticheat_violations = seed.anticheat_violations;
+        self.economy = seed.economy;
+        self.coreprotect = seed.coreprotect;
+        self.appeals = seed.appeals;
+        self.staff_handover = seed.staff_handover;
+        self.revisions.extend(seed.revisions);
+    }
+
+    pub fn report_records(&self) -> Vec<ReportRecord> {
+        self.reports.values().cloned().collect()
+    }
+
+    pub fn report_record(&self, report_id: &str) -> Option<ReportRecord> {
+        self.reports.get(report_id).cloned()
+    }
+
+    pub fn anticheat_groups(&self) -> Vec<AnticheatGroup> {
+        build_anticheat_groups(
+            &self.anticheat_violations,
+            &self.anticheat_decisions,
+            &self.revisions,
+        )
+    }
+
+    pub fn economy_health_view(&self, now: u64) -> EconomyHealthView {
+        economy_health(&self.economy, now)
+    }
+
+    pub fn economy_cases(&self) -> Vec<EconomyCase> {
+        self.economy.cases.values().cloned().collect()
+    }
+
+    pub fn economy_case(&self, case_id: &str) -> Option<EconomyCase> {
+        self.economy.cases.get(case_id).cloned()
+    }
+
+    pub fn staff_ops(&self, now: u64) -> crate::e1e::StaffOpsView {
+        staff_ops_view(&self.reports, self.staff_handover.as_ref(), now)
+    }
+
+    pub fn appeals(&self) -> Vec<AppealRecord> {
+        self.appeals.values().cloned().collect()
+    }
+
+    pub fn liveops_schedules(&self) -> Vec<LiveOpsRecord> {
+        self.liveops.values().cloned().collect()
+    }
+
+    pub fn unmask_record(&self, server_id: &str, player_id: &str) -> Option<UnmaskRecord> {
+        self.unmask_records
+            .get(&format!("{server_id}:{player_id}"))
+            .cloned()
+    }
+
+    pub fn player360(
+        &self,
+        store: &Store,
+        server_id: &str,
+        player: &crate::world::PlayerInfo,
+        allow_unmasked_ip: bool,
+    ) -> Player360View {
+        let player_id = &player.player_id;
+        let punishments: Vec<Punishment> = self
+            .punishments
+            .iter()
+            .filter(|p| p.player_id == *player_id && p.server_id == server_id)
+            .cloned()
+            .collect();
+        let reports: Vec<ReportRecord> = self
+            .reports
+            .values()
+            .filter(|r| {
+                r.server_id == server_id
+                    && (r.subject_player_id == *player_id || r.reporter_id == *player_id)
+            })
+            .cloned()
+            .collect();
+        let anticheat_groups: Vec<AnticheatGroup> = self
+            .anticheat_groups()
+            .into_iter()
+            .filter(|g| g.suspect_id == *player_id && g.server_id == server_id)
+            .collect();
+        let coreprotect: Vec<crate::e1e::CoreProtectSummary> = self
+            .coreprotect
+            .iter()
+            .filter(|c| c.player_id == *player_id && c.server_id == server_id)
+            .cloned()
+            .collect();
+        let economy_accounts: Vec<crate::e1e::EconomyAccount> = self
+            .economy
+            .accounts
+            .iter()
+            .filter(|a| a.player_id == *player_id)
+            .cloned()
+            .collect();
+        let economy_transfers: Vec<crate::e1e::EconomyTransfer> = self
+            .economy
+            .transfers
+            .iter()
+            .filter(|t| t.from_player_id == *player_id || t.to_player_id == *player_id)
+            .cloned()
+            .collect();
+        let unmask = if allow_unmasked_ip {
+            self.unmask_record(server_id, player_id)
+        } else {
+            None
+        };
+        let mut evidence = Vec::new();
+        for report in &reports {
+            if !evidence
+                .iter()
+                .any(|e: &EvidenceRef| e.id == report.snapshot_evidence.id)
+            {
+                evidence.push(report.snapshot_evidence.clone());
+            }
+        }
+        for group in &anticheat_groups {
+            for ev in &group.evidence {
+                if !evidence.iter().any(|e: &EvidenceRef| e.id == ev.id) {
+                    evidence.push(ev.clone());
+                }
+            }
+        }
+        let mut timeline = Vec::new();
+        for p in &punishments {
+            timeline.push(PlayerTimelineItem {
+                ts_ms: p.created_at_ms,
+                kind: "punishment".into(),
+                summary: format!("{} by {}: {}", p.op, p.actor_id, clean_text(&p.reason, 120)),
+                actor_id: Some(p.actor_id.clone()),
+                evidence: Vec::new(),
+            });
+        }
+        for r in &reports {
+            timeline.push(PlayerTimelineItem {
+                ts_ms: r.created_at_ms,
+                kind: "report".into(),
+                summary: format!(
+                    "report {} ({}) {}",
+                    r.report_id,
+                    r.category,
+                    r.state.as_str()
+                ),
+                actor_id: Some(r.reporter_id.clone()),
+                evidence: vec![r.snapshot_evidence.clone()],
+            });
+        }
+        for t in &economy_transfers {
+            timeline.push(PlayerTimelineItem {
+                ts_ms: t.ts_ms,
+                kind: "economy_transfer".into(),
+                summary: format!(
+                    "{} {} -> {} ({})",
+                    t.amount, t.from_player_id, t.to_player_id, t.kind
+                ),
+                actor_id: None,
+                evidence: Vec::new(),
+            });
+        }
+        let audit_events = store.list_audit(500, None);
+        for ev in audit_events.into_iter().filter(|a| {
+            a.target.as_deref().is_some_and(|t| t.contains(player_id))
+                || a.payload.contains(player_id)
+        }) {
+            timeline.push(PlayerTimelineItem {
+                ts_ms: ev.ts_ms,
+                kind: "audit".into(),
+                summary: ev.summary,
+                actor_id: Some(ev.actor),
+                evidence: Vec::new(),
+            });
+        }
+        timeline.sort_by_key(|a| std::cmp::Reverse(a.ts_ms));
+        timeline.truncate(100);
+        Player360View {
+            server_id: server_id.to_string(),
+            player_id: player_id.clone(),
+            name: player.name.clone(),
+            online: player.online,
+            last_seen_ms: player.last_seen_ms,
+            playtime_secs: player.playtime_secs,
+            ping_ms: player.ping_ms,
+            operator: player.operator,
+            ip_masked: player.ip_masked.clone(),
+            ip_unmasked: unmask.as_ref().map(|u| u.ip.clone()),
+            unmasked_at_ms: unmask.as_ref().map(|u| u.unmasked_at_ms),
+            unmasked_by: unmask.as_ref().map(|u| u.actor_id.clone()),
+            punishments,
+            reports,
+            anticheat_groups,
+            coreprotect,
+            economy_accounts,
+            economy_transfers,
+            evidence,
+            timeline,
+        }
     }
 
     pub fn load_persisted_e1d(&mut self, store: &Store) {
@@ -4002,6 +5359,26 @@ fn make_evidence(
     (evidence, sha)
 }
 
+pub fn evidence_kind_from_str(kind: &str) -> EvidenceKind {
+    match kind {
+        "audit_event" => EvidenceKind::AuditEvent,
+        "report_snapshot" => EvidenceKind::ReportSnapshot,
+        "inventory_snapshot" => EvidenceKind::InventorySnapshot,
+        "chunk_snapshot" => EvidenceKind::ChunkSnapshot,
+        "combat_log_slice" => EvidenceKind::CombatLogSlice,
+        "market_ledger_slice" => EvidenceKind::MarketLedgerSlice,
+        "console_capture" => EvidenceKind::ConsoleCapture,
+        "config_snapshot" => EvidenceKind::ConfigSnapshot,
+        "backup_manifest" => EvidenceKind::BackupManifest,
+        "world_snapshot" => EvidenceKind::WorldSnapshot,
+        "permission_snapshot" => EvidenceKind::PermissionSnapshot,
+        "crash_dump" => EvidenceKind::CrashDump,
+        "proxy_event" => EvidenceKind::ProxyEvent,
+        "player_profile_snapshot" => EvidenceKind::PlayerProfileSnapshot,
+        _ => EvidenceKind::ReportSnapshot,
+    }
+}
+
 pub fn evidence_kind_str(kind: EvidenceKind) -> &'static str {
     match kind {
         EvidenceKind::AuditEvent => "audit_event",
@@ -4154,6 +5531,99 @@ fn resolve_request_scope(
             _ => Err(MutationError::invalid(
                 "rolling restart requires a panel or server target",
             )),
+        },
+        ActionInput::ReportClaim { report_id }
+        | ActionInput::ReportClose { report_id, .. }
+        | ActionInput::ReportEscalate { report_id, .. }
+        | ActionInput::ReportComment { report_id, .. } => match &request.target {
+            ActionTarget::Report { report_id: target } if target == report_id => {
+                Ok(TargetScope::Network)
+            }
+            ActionTarget::Report { .. } => Err(MutationError::invalid("target report mismatch")),
+            ActionTarget::Panel => Ok(TargetScope::Network),
+            ActionTarget::Server { server_id } => Ok(TargetScope::Server {
+                server_id: server_id.clone(),
+                node_id: resolve_node(server_id),
+            }),
+            ActionTarget::Player { server_id, .. } => Ok(TargetScope::Server {
+                server_id: server_id.clone(),
+                node_id: resolve_node(server_id),
+            }),
+            _ => Err(MutationError::invalid(
+                "report action requires a report target",
+            )),
+        },
+        ActionInput::AnticheatDecision { .. } => match &request.target {
+            ActionTarget::Player { server_id, .. } => Ok(TargetScope::Server {
+                server_id: server_id.clone(),
+                node_id: resolve_node(server_id),
+            }),
+            ActionTarget::Server { server_id } => Ok(TargetScope::Server {
+                server_id: server_id.clone(),
+                node_id: resolve_node(server_id),
+            }),
+            ActionTarget::Panel | ActionTarget::Report { .. } | ActionTarget::Case { .. } => {
+                Ok(TargetScope::Network)
+            }
+            _ => Err(MutationError::invalid(
+                "anticheat review requires a player or panel target",
+            )),
+        },
+        ActionInput::EconomyCaseCreate {
+            subject_player_id, ..
+        } => match &request.target {
+            ActionTarget::Player { player_id, .. } if player_id == subject_player_id => {
+                Ok(TargetScope::Network)
+            }
+            ActionTarget::Panel | ActionTarget::Case { .. } => Ok(TargetScope::Network),
+            ActionTarget::Report { .. } => Ok(TargetScope::Network),
+            _ => Ok(TargetScope::Network),
+        },
+        ActionInput::EconomyCaseUpdate { case_id, .. } => match &request.target {
+            ActionTarget::Case { case_id: target } if target == case_id => Ok(TargetScope::Network),
+            ActionTarget::Case { .. } => Err(MutationError::invalid("target case mismatch")),
+            ActionTarget::Panel | ActionTarget::Report { .. } => Ok(TargetScope::Network),
+            ActionTarget::Player { server_id, .. } => Ok(TargetScope::Server {
+                server_id: server_id.clone(),
+                node_id: resolve_node(server_id),
+            }),
+            _ => Err(MutationError::invalid(
+                "economy case requires a case target",
+            )),
+        },
+        ActionInput::PlayerIpUnmask { server_id, .. } => Ok(TargetScope::Server {
+            server_id: server_id.clone(),
+            node_id: resolve_node(server_id),
+        }),
+        ActionInput::AppealDecide { .. } => match &request.target {
+            ActionTarget::Player { server_id, .. } | ActionTarget::Server { server_id } => {
+                Ok(TargetScope::Server {
+                    server_id: server_id.clone(),
+                    node_id: resolve_node(server_id),
+                })
+            }
+            ActionTarget::Panel | ActionTarget::Report { .. } | ActionTarget::Case { .. } => {
+                Ok(TargetScope::Network)
+            }
+            _ => Ok(TargetScope::Network),
+        },
+        ActionInput::LiveOpsSchedule { server_id, .. } => Ok(TargetScope::Server {
+            server_id: server_id.clone(),
+            node_id: resolve_node(server_id),
+        }),
+        ActionInput::LiveOpsCancel { .. } => match &request.target {
+            ActionTarget::Server { server_id } => Ok(TargetScope::Server {
+                server_id: server_id.clone(),
+                node_id: resolve_node(server_id),
+            }),
+            _ => Ok(TargetScope::Network),
+        },
+        ActionInput::StaffHandoverWrite { .. } => match &request.target {
+            ActionTarget::Server { server_id } => Ok(TargetScope::Server {
+                server_id: server_id.clone(),
+                node_id: resolve_node(server_id),
+            }),
+            _ => Ok(TargetScope::Network),
         },
     }
 }

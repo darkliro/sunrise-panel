@@ -730,7 +730,9 @@ pub enum ActionKind {
     EconomyCaseUpdate,
     PlayerIpUnmask,
     AppealDecide,
+    #[serde(rename = "liveops_schedule", alias = "live_ops_schedule")]
     LiveOpsSchedule,
+    #[serde(rename = "liveops_cancel", alias = "live_ops_cancel")]
     LiveOpsCancel,
     StaffHandoverWrite,
 }
@@ -1465,6 +1467,87 @@ pub enum ActionInput {
     RollingRestartResume {
         run_id: String,
     },
+    ReportClaim {
+        report_id: String,
+    },
+    ReportClose {
+        report_id: String,
+        disposition: ReportDisposition,
+    },
+    ReportEscalate {
+        report_id: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    ReportComment {
+        report_id: String,
+        comment: String,
+    },
+    AnticheatDecision {
+        item_id: String,
+        decision: AnticheatVerdict,
+        #[serde(default)]
+        evidence_ids: Vec<String>,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    EconomyCaseCreate {
+        subject_player_id: String,
+        #[serde(default)]
+        evidence_ids: Vec<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        anomaly_ids: Vec<String>,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
+        linked_report_ids: Vec<String>,
+    },
+    EconomyCaseUpdate {
+        case_id: String,
+        #[serde(default)]
+        status: Option<EconomyCaseStatus>,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
+        conclusion: Option<String>,
+        #[serde(default)]
+        evidence_ids: Vec<String>,
+        #[serde(default)]
+        owner: Option<String>,
+        #[serde(default)]
+        linked_report_ids: Vec<String>,
+    },
+    PlayerIpUnmask {
+        server_id: String,
+        player_id: String,
+    },
+    AppealDecide {
+        appeal_id: String,
+        decision: AppealDecision,
+    },
+    #[serde(rename = "liveops_schedule", alias = "live_ops_schedule")]
+    LiveOpsSchedule {
+        server_id: String,
+        at_ms: u64,
+        action: LiveOpsAction,
+        #[serde(default)]
+        timezone: Option<String>,
+        #[serde(default)]
+        message: Option<String>,
+        #[serde(default)]
+        schedule_id: Option<String>,
+    },
+    #[serde(rename = "liveops_cancel", alias = "live_ops_cancel")]
+    LiveOpsCancel {
+        schedule_id: String,
+    },
+    StaffHandoverWrite {
+        note: String,
+        #[serde(default)]
+        unresolved_items: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1516,8 +1599,63 @@ impl ActionInput {
             Self::RollingRestartPause { .. } => ActionKind::RollingRestartPause,
             Self::RollingRestartAbort { .. } => ActionKind::RollingRestartAbort,
             Self::RollingRestartResume { .. } => ActionKind::RollingRestartResume,
+            Self::ReportClaim { .. } => ActionKind::ReportClaim,
+            Self::ReportClose { .. } => ActionKind::ReportClose,
+            Self::ReportEscalate { .. } => ActionKind::ReportEscalate,
+            Self::ReportComment { .. } => ActionKind::ReportComment,
+            Self::AnticheatDecision { .. } => ActionKind::AnticheatDecision,
+            Self::EconomyCaseCreate { .. } => ActionKind::EconomyCaseCreate,
+            Self::EconomyCaseUpdate { .. } => ActionKind::EconomyCaseUpdate,
+            Self::PlayerIpUnmask { .. } => ActionKind::PlayerIpUnmask,
+            Self::AppealDecide { .. } => ActionKind::AppealDecide,
+            Self::LiveOpsSchedule { .. } => ActionKind::LiveOpsSchedule,
+            Self::LiveOpsCancel { .. } => ActionKind::LiveOpsCancel,
+            Self::StaffHandoverWrite { .. } => ActionKind::StaffHandoverWrite,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportDisposition {
+    Actioned,
+    NoAction,
+    Duplicate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnticheatVerdict {
+    #[serde(rename = "confirmed", alias = "confirm")]
+    Confirmed,
+    #[serde(rename = "false_positive", alias = "dismiss")]
+    FalsePositive,
+    #[serde(rename = "inconclusive", alias = "escalate")]
+    Inconclusive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EconomyCaseStatus {
+    Open,
+    Investigating,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppealDecision {
+    Uphold,
+    Reduce,
+    Revoke,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveOpsAction {
+    Announcement,
+    Maintenance,
+    TypedScheduledEvent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
