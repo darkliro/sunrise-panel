@@ -70,6 +70,18 @@ pub struct SnapshotRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvidenceRecord {
+    pub id: String,
+    pub kind: String,
+    pub server_id: Option<String>,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub media_type: String,
+    pub body: Vec<u8>,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogRecord {
     pub server_id: String,
     pub seq: u64,
@@ -196,7 +208,11 @@ impl Store {
                 token_hash TEXT PRIMARY KEY, session_id TEXT NOT NULL, actor_id TEXT NOT NULL,
                 action_kind TEXT NOT NULL, target_fingerprint TEXT NOT NULL,
                 expected_revision INTEGER, issued_at_ms INTEGER NOT NULL,
-                expires_at_ms INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);",
+                expires_at_ms INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS evidence(
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, server_id TEXT, sha256 TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL, media_type TEXT NOT NULL, body BLOB NOT NULL,
+                created_at_ms INTEGER NOT NULL);",
         )
         .map_err(|e| format!("migrate sqlite: {e}"))?;
         Ok(Self {
@@ -689,6 +705,70 @@ impl Store {
         )
         .map_err(|_| StepUpFailure::Invalid)?;
         Ok(ticket)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_evidence_with_id(
+        &self,
+        id: &str,
+        kind: &str,
+        server_id: Option<&str>,
+        sha256: &str,
+        media_type: &str,
+        body: &[u8],
+        created_at_ms: u64,
+    ) -> Result<(), String> {
+        self.lock()
+            .execute(
+                "INSERT OR REPLACE INTO evidence(id, kind, server_id, sha256, size_bytes, media_type, body, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    id,
+                    kind,
+                    server_id,
+                    sha256,
+                    body.len() as i64,
+                    media_type,
+                    body,
+                    created_at_ms as i64
+                ],
+            )
+            .map_err(|e| format!("store evidence: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_evidence(&self, id: &str) -> Option<EvidenceRecord> {
+        self.lock()
+            .query_row(
+                "SELECT id, kind, server_id, sha256, size_bytes, media_type, body, created_at_ms
+                 FROM evidence WHERE id=?1",
+                params![id],
+                |r| {
+                    Ok(EvidenceRecord {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        server_id: r.get(2)?,
+                        sha256: r.get(3)?,
+                        size_bytes: r.get::<_, i64>(4)? as u64,
+                        media_type: r.get(5)?,
+                        body: r.get(6)?,
+                        created_at_ms: r.get::<_, i64>(7)? as u64,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn verify_evidence(&self, id: &str) -> Result<EvidenceRecord, String> {
+        let record = self
+            .get_evidence(id)
+            .ok_or_else(|| format!("evidence {id} not found"))?;
+        if sha256_hex(&record.body) != record.sha256 {
+            return Err(format!("evidence {id} hash mismatch"));
+        }
+        Ok(record)
     }
 
     pub fn mark_seeded(&self, key: &str) -> bool {

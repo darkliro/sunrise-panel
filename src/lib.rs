@@ -3,12 +3,16 @@
 pub mod alerts;
 pub mod auth;
 pub mod config;
+pub mod config_form;
 pub mod doctor;
+pub mod files;
 pub mod host;
 pub mod html;
 pub mod identity;
 pub mod mutations;
+pub mod permissions;
 pub mod rbac;
+pub mod rollback;
 pub mod routes;
 pub mod state;
 pub mod store;

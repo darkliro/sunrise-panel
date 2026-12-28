@@ -1182,6 +1182,44 @@ async fn e1b_lifecycle_broadcast_cron_backup_announcement_moderation_audit() {
         "reason": "Restore pre-deploy backup after failed deploy",
         "input": {"kind": "backup_restore", "server_id": "smp-main", "backup_id": create_backup_id, "confirm_sha256": manifest}
     });
+    // E1c: unpreviewed backup restore is rejected before step-up.
+    let (status, body) =
+        send_action(&app, "backup.panel/actions/restore", &restore, Some(&admin)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={body}");
+    assert_eq!(body["code"], "invalid_input");
+    // Create a two-phase preview token bound to this backup restore plan.
+    let preview_req = json!({
+        "kind": "backup_restore",
+        "server_id": "smp-main",
+        "backup_id": create_backup_id
+    });
+    let (status, _, text) = send(
+        &app,
+        post_request(
+            "/api/v1/previews",
+            &preview_req,
+            Some(&admin),
+            None,
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let preview: Value = serde_json::from_str(&text).unwrap();
+    let preview_id = preview["preview"]["preview_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let preview_sha = preview["preview"]["preview_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(preview["preview"]["affected_count"], 1);
+    assert!(preview["preview"]["expires_at_ms"].as_u64().unwrap() > 0);
+    let mut restore = restore;
+    restore["input"]["preview_id"] = json!(preview_id);
+    restore["input"]["preview_sha256"] = json!(preview_sha);
     let (status, body) =
         send_action(&app, "backup.panel/actions/restore", &restore, Some(&admin)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "body={body}");
@@ -1198,7 +1236,6 @@ async fn e1b_lifecycle_broadcast_cron_backup_announcement_moderation_audit() {
             180,
         )
         .unwrap();
-    let mut restore = restore;
     restore["step_up_token"] = json!(st);
     let (status, body) =
         send_action(&app, "backup.panel/actions/restore", &restore, Some(&admin)).await;

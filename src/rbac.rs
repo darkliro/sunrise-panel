@@ -471,7 +471,9 @@ pub fn action_permission(kind: ActionKind) -> Option<Permission> {
         }
         ActionKind::RollbackExecute => Permission::PanelRollbackExecute,
         ActionKind::ConfigApply | ActionKind::ConfigUndo => Permission::PanelConfigEdit,
-        ActionKind::PermissionTreeApply => Permission::PanelPermsEdit,
+        ActionKind::PermissionTreeApply | ActionKind::PermissionTreeUndo => {
+            Permission::PanelPermsEdit
+        }
         ActionKind::ProxyBackendAdd
         | ActionKind::ProxyBackendUndrain
         | ActionKind::ProxyMaintenanceSet
@@ -550,7 +552,9 @@ pub fn base_action_policy(kind: ActionKind) -> ActionPolicy {
         }
         ActionKind::RollbackExecute => (DangerLevel::Destructive, true, true),
         ActionKind::ConfigApply | ActionKind::ConfigUndo => (DangerLevel::Destructive, true, true),
-        ActionKind::PermissionTreeApply => (DangerLevel::Destructive, true, true),
+        ActionKind::PermissionTreeApply | ActionKind::PermissionTreeUndo => {
+            (DangerLevel::Destructive, true, true)
+        }
         ActionKind::ProxyBackendAdd
         | ActionKind::ProxyBackendUndrain
         | ActionKind::ProxyMaintenanceSet

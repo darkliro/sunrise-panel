@@ -22,10 +22,14 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::auth::{Principal, resolve_principal, validate_csrf_origin};
+use crate::config_form::ConfigPatch;
+use crate::files::FileJail;
 use crate::host;
 use crate::html;
 use crate::identity::{Identity, IdentitySource};
-use crate::rbac::PluginActionClaim;
+use crate::permissions::PermissionTreePatch;
+use crate::rbac::{Permission, PluginActionClaim, TargetScope};
+use crate::rollback::PreviewRequest;
 use crate::state::{AppState, MAX_SSE_CONNECTIONS};
 use crate::store::{LogRecord, now_ms};
 use crate::wire::{self, ActionRequest, PanelDescriptor};
@@ -42,6 +46,9 @@ pub const ROUTE_TABLE: &[(&str, &str)] = &[
     ("GET", "/servers/{server_id}/chunks"),
     ("GET", "/servers/{server_id}/chunks/{cx}/{cz}"),
     ("GET", "/servers/{server_id}/players/{player_id}"),
+    ("GET", "/servers/{server_id}/config"),
+    ("GET", "/permissions"),
+    ("GET", "/files"),
     ("GET", "/servers/{server_id}/panels"),
     ("GET", "/panels"),
     ("GET", "/panels/{panel_id}"),
@@ -82,6 +89,9 @@ pub fn app(state: Arc<AppState>) -> Router {
             get(chunk_report_page),
         )
         .route("/servers/{server_id}/players/{player_id}", get(player_page))
+        .route("/servers/{server_id}/config", get(config_page))
+        .route("/permissions", get(permissions_page))
+        .route("/files", get(files_page))
         .route("/servers/{server_id}/panels", get(server_panels_page))
         .route("/panels", get(panels_page))
         .route("/panels/{panel_id}", get(panel_detail_page))
@@ -93,6 +103,22 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/api/v1/flight", get(api_flight))
         .route("/api/v1/panels", get(api_panels))
         .route("/api/v1/audit", get(api_audit))
+        .route("/api/v1/previews", post(preview_handler))
+        .route("/api/v1/servers/{server_id}/config", get(api_config_view))
+        .route(
+            "/api/v1/servers/{server_id}/config/preview",
+            post(api_config_preview),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/permissions",
+            get(api_permissions_view),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/permissions/preview",
+            post(api_permissions_preview),
+        )
+        .route("/api/v1/files", get(api_files_list))
+        .route("/api/v1/files/read", get(api_files_read))
         .route(
             "/api/v1/panels/{panel_id}/actions/{action_id}",
             post(action_handler),
@@ -167,11 +193,17 @@ fn is_e1b_mutation_path(path: &str) -> bool {
     path.starts_with("/api/v1/panels/") && path.contains("/actions/")
 }
 
-/// E1b POST actions are the only mutating routes; everything else stays closed.
+fn is_e1c_mutation_path(path: &str) -> bool {
+    path == "/api/v1/previews"
+        || (path.starts_with("/api/v1/servers/")
+            && (path.ends_with("/config/preview") || path.ends_with("/permissions/preview")))
+}
+
+/// E1b/E1c POST actions are the only mutating routes; everything else stays closed.
 async fn method_guard(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    if method == Method::POST && is_e1b_mutation_path(&path) {
+    if method == Method::POST && (is_e1b_mutation_path(&path) || is_e1c_mutation_path(&path)) {
         return next.run(request).await;
     }
     if method != Method::GET && method != Method::HEAD {
@@ -433,6 +465,417 @@ async fn action_handler(
     let outcome = state.execute_mutation_with_plugin(&principal, &request, plugin.as_ref());
     let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(outcome.body)).into_response()
+}
+
+fn require_server_permission(
+    state: &AppState,
+    principal: &Principal,
+    permission: Permission,
+    server_id: &str,
+) -> Result<(), Response> {
+    let target = TargetScope::Server {
+        server_id: server_id.to_string(),
+        node_id: state.server(server_id).map(|s| s.node_id.clone()),
+    };
+    crate::rbac::authorize(&principal.grants, permission, &target)
+        .map(|_| ())
+        .map_err(|reason| {
+            api_error(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                &format!("forbidden: {}", reason.as_str()),
+            )
+        })
+}
+
+fn require_network_permission(
+    principal: &Principal,
+    permission: Permission,
+) -> Result<(), Response> {
+    crate::rbac::authorize(&principal.grants, permission, &TargetScope::Network)
+        .map(|_| ())
+        .map_err(|reason| {
+            api_error(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                &format!("forbidden: {}", reason.as_str()),
+            )
+        })
+}
+
+async fn preview_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    body: Result<Json<PreviewRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(req)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed preview request body",
+        );
+    };
+    match state.create_preview(&principal, &req) {
+        Ok(preview) => (
+            StatusCode::OK,
+            Json(json!({ "schema_version": 1, "preview": preview })),
+        )
+            .into_response(),
+        Err(outcome) => {
+            let status =
+                StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            (status, Json(outcome.body)).into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigPreviewRequest {
+    file: String,
+    patch: ConfigPatch,
+    base_sha256: String,
+}
+
+async fn api_config_preview(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    body: Result<Json<ConfigPreviewRequest>, JsonRejection>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) =
+        require_server_permission(&state, &principal, Permission::PanelConfigRead, &server_id)
+    {
+        return res;
+    }
+    let Ok(Json(req)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed config preview request body",
+        );
+    };
+    match state.preview_config_file(&server_id, &req.file, &req.patch, &req.base_sha256) {
+        Ok(preview) => (
+            StatusCode::OK,
+            Json(json!({ "schema_version": 1, "preview": preview })),
+        )
+            .into_response(),
+        Err(err) => api_error(
+            StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_REQUEST),
+            err.code.as_str(),
+            &err.message,
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PermissionPreviewRequest {
+    tree: PermissionTreePatch,
+}
+
+fn actor_role(principal: &Principal) -> Result<crate::rbac::Role, Response> {
+    principal
+        .grants
+        .iter()
+        .map(|g| g.role)
+        .max_by_key(|r| r.rank())
+        .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "forbidden", "no role grant"))
+}
+
+async fn api_permissions_preview(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    body: Result<Json<PermissionPreviewRequest>, JsonRejection>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) =
+        require_server_permission(&state, &principal, Permission::PanelPermsRead, &server_id)
+    {
+        return res;
+    }
+    let Ok(Json(req)) = body else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "malformed permission preview request body",
+        );
+    };
+    let role = match actor_role(&principal) {
+        Ok(r) => r,
+        Err(res) => return res,
+    };
+    match state.preview_permission_tree(&server_id, role, &req.tree) {
+        Ok(preview) => (
+            StatusCode::OK,
+            Json(json!({ "schema_version": 1, "preview": preview })),
+        )
+            .into_response(),
+        Err(err) => api_error(
+            StatusCode::from_u16(err.status()).unwrap_or(StatusCode::BAD_REQUEST),
+            err.code(),
+            &err.message(),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct ConfigQuery {
+    #[serde(default)]
+    file: Option<String>,
+}
+
+async fn api_config_view(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+    Query(q): Query<ConfigQuery>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) =
+        require_server_permission(&state, &principal, Permission::PanelConfigRead, &server_id)
+    {
+        return res;
+    }
+    let file = q.file.unwrap_or_else(|| "server.toml".into());
+    match state.config_form_view(&server_id, &file) {
+        Ok(view) => (
+            StatusCode::OK,
+            Json(json!({ "schema_version": 1, "view": view })),
+        )
+            .into_response(),
+        Err(err) => api_error(
+            StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_REQUEST),
+            err.code.as_str(),
+            &err.message,
+        ),
+    }
+}
+
+async fn api_permissions_view(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(server_id): Path<String>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) =
+        require_server_permission(&state, &principal, Permission::PanelPermsRead, &server_id)
+    {
+        return res;
+    }
+    let view = state.permission_tree_view(&server_id);
+    (
+        StatusCode::OK,
+        Json(json!({ "schema_version": 1, "view": view })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+async fn api_files_list(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Query(q): Query<FileQuery>,
+) -> Response {
+    if let Err(res) = require_network_permission(&principal, Permission::PanelFilesRead) {
+        return res;
+    }
+    let jail = match FileJail::open(state.server_data_root()) {
+        Ok(j) => j,
+        Err(e) => {
+            return api_error(
+                StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                e.code(),
+                &e.message(),
+            );
+        }
+    };
+    match jail.list(q.path.as_deref().unwrap_or("")) {
+        Ok(listing) => (
+            StatusCode::OK,
+            Json(json!({ "schema_version": 1, "listing": listing })),
+        )
+            .into_response(),
+        Err(e) => api_error(
+            StatusCode::from_u16(e.status()).unwrap_or(StatusCode::BAD_REQUEST),
+            e.code(),
+            &e.message(),
+        ),
+    }
+}
+
+async fn api_files_read(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Query(q): Query<FileQuery>,
+) -> Response {
+    if let Err(res) = require_network_permission(&principal, Permission::PanelFilesRead) {
+        return res;
+    }
+    let path = q.path.unwrap_or_default();
+    let jail = match FileJail::open(state.server_data_root()) {
+        Ok(j) => j,
+        Err(e) => {
+            return api_error(
+                StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                e.code(),
+                &e.message(),
+            );
+        }
+    };
+    match jail.read_text(&path) {
+        Ok(file) => (
+            StatusCode::OK,
+            Json(json!({ "schema_version": 1, "file": file })),
+        )
+            .into_response(),
+        Err(e) => api_error(
+            StatusCode::from_u16(e.status()).unwrap_or(StatusCode::BAD_REQUEST),
+            e.code(),
+            &e.message(),
+        ),
+    }
+}
+
+async fn config_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Path(server_id): Path<String>,
+) -> Response {
+    let content = match state.config_form_view(&server_id, "server.toml") {
+        Ok(view) => {
+            let rows: String = view
+                .fields
+                .iter()
+                .map(|f| {
+                    format!(
+                        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                        html::clean(&f.key, 64),
+                        html::clean(&f.kind, 32),
+                        html::clean(&f.value, 128),
+                        if f.required { "required" } else { "optional" }
+                    )
+                })
+                .collect();
+            format!(
+                "<header class=\"page-head\"><h1>ConfigForm · {}</h1><p class=\"muted\">Schema-validated config editor · revision {} · base SHA-256 <code>{}</code></p></header>\
+<section class=\"card\"><div class=\"card-head\"><h2>server.toml</h2></div>\
+<table class=\"data-table\"><thead><tr><th scope=\"col\">Field</th><th scope=\"col\">Type</th><th scope=\"col\">Value</th><th scope=\"col\">Requirement</th></tr></thead><tbody>{rows}</tbody></table></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Apply / Undo API</h2></div><p class=\"muted\">Use the typed <code>config_apply</code> and <code>config_undo</code> actions with base_sha256, expected_revision, step-up and reason. Pre-edit snapshots are stored as EvidenceRefs.</p></section>",
+                html::esc(&view.server_id),
+                view.revision,
+                html::esc(&view.base_sha256),
+            )
+        }
+        Err(err) => format!(
+            "<header class=\"page-head\"><h1>ConfigForm · {}</h1><p class=\"muted\">No editable config loaded: {}</p></header>\
+<section class=\"card\"><p>{}</p></section>",
+            html::esc(&server_id),
+            html::clean(&err.message, 200),
+            html::clean(&err.message, 400),
+        ),
+    };
+    render(&state, &identity, "ConfigForm", "servers", &content).into_response()
+}
+
+async fn permissions_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+) -> Response {
+    let view = state.permission_tree_view("smp-main");
+    let groups: String = view
+        .tree
+        .groups
+        .values()
+        .map(|g| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html::clean(&g.parents.join(", "), 128),
+                g.weight,
+                html::clean(
+                    &g.permissions.iter().cloned().collect::<Vec<_>>().join(", "),
+                    256
+                ),
+                html::clean(&format!("{:?}", g.contexts), 128),
+                html::clean(&format!("{:?}", g.role), 32),
+            )
+        })
+        .collect();
+    let users: String = view
+        .tree
+        .users
+        .iter()
+        .map(|(name, u)| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html::clean(name, 64),
+                html::clean(&u.groups.join(", "), 128),
+                html::clean(
+                    &u.permissions.iter().cloned().collect::<Vec<_>>().join(", "),
+                    256
+                ),
+                html::clean(&format!("{:?}", u.contexts), 128),
+            )
+        })
+        .collect();
+    let content = format!(
+        "<header class=\"page-head\"><h1>PermissionTree · smp-main</h1><p class=\"muted\">sunrise-perms versioned editor · revision {} · base SHA-256 <code>{}</code></p></header>\
+<section class=\"card\"><div class=\"card-head\"><h2>Groups</h2></div><p class=\"muted\">Use <code>permission_tree_apply</code> or the permissions preview API with base_sha256, expected_revision, step-up and reason. Cycles, unknown groups/nodes and self-escalation are rejected server-side.</p>\
+<table class=\"data-table\"><thead><tr><th scope=\"col\">Parents</th><th scope=\"col\">Weight</th><th scope=\"col\">Permissions</th><th scope=\"col\">Contexts</th><th scope=\"col\">Role</th></tr></thead><tbody>{groups}</tbody></table></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Users</h2></div>\
+<table class=\"data-table\"><thead><tr><th scope=\"col\">User</th><th scope=\"col\">Groups</th><th scope=\"col\">Permissions</th><th scope=\"col\">Contexts</th></tr></thead><tbody>{users}</tbody></table></section>",
+        view.revision,
+        html::esc(&view.base_sha256),
+    );
+    render(&state, &identity, "PermissionTree", "servers", &content).into_response()
+}
+
+async fn files_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+) -> Response {
+    let listing = FileJail::open(state.server_data_root())
+        .and_then(|jail| jail.list(""))
+        .map(|l| l.entries)
+        .unwrap_or_default();
+    let rows: String = listing
+        .iter()
+        .map(|e| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html::clean(&e.name, 128),
+                html::clean(&e.kind, 16),
+                e.size_bytes,
+                if e.extension_allowed {
+                    "allowed"
+                } else {
+                    "restricted"
+                }
+            )
+        })
+        .collect();
+    let content = format!(
+        "<header class=\"page-head\"><h1>File Browser</h1><p class=\"muted\">Sandboxed to the server data root; traversal, symlink escapes, NUL bytes and disallowed extensions are rejected.</p></header>\
+<section class=\"card\"><div class=\"card-head\"><h2>Root listing</h2></div>\
+<table class=\"data-table\"><thead><tr><th scope=\"col\">Name</th><th scope=\"col\">Kind</th><th scope=\"col\">Size</th><th scope=\"col\">Extensions</th></tr></thead><tbody>{rows}</tbody></table></section>"
+    );
+    render(&state, &identity, "File Browser", "servers", &content).into_response()
 }
 
 async fn flight_board(

@@ -308,6 +308,21 @@ impl AppState {
         }
         {
             let mut engine = state.mutations.lock().unwrap_or_else(|p| p.into_inner());
+            let server_root = state
+                .cfg
+                .server_data_root
+                .as_ref()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| Path::new(&state.cfg.data_dir).join("server"));
+            let config_root = state
+                .cfg
+                .config_root
+                .as_ref()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| server_root.join("config"));
+            let _ = std::fs::create_dir_all(&server_root);
+            let _ = std::fs::create_dir_all(&config_root);
+            engine.configure_roots(server_root, config_root);
             for ((server_id, _player), list) in &state.inventories {
                 for (_, grid) in list {
                     let slots = grid.slots.iter().map(|s| s.item.clone()).collect();

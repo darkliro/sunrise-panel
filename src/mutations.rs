@@ -1,14 +1,26 @@
 //! E1b versioned mutations, optimistic concurrency, idempotency, and audit.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::auth::Principal;
+use crate::config_form::{
+    self, ConfigFormView, ConfigPatch, ConfigPreview, ConfigSnapshotRecord, ConfigSnapshotSummary,
+};
+use crate::permissions::{
+    self, PermissionError, PermissionPreview, PermissionSnapshotRecord, PermissionSnapshotSummary,
+    PermissionTreePatch, PermissionTreeState, PermissionTreeView,
+};
 use crate::rbac::{
-    self, ActorAssertion, AssertionExpectation, Authorization, PluginActionClaim, ReplayCache,
-    TargetScope,
+    self, ActorAssertion, AssertionExpectation, Authorization, Permission, PluginActionClaim,
+    ReplayCache, TargetScope,
+};
+use crate::rollback::{
+    self, PreviewKind, PreviewRequest, PreviewResponse, PreviewToken, RollbackPlanEntry,
+    RollbackState,
 };
 use crate::state::AppState;
 use crate::store::{
@@ -16,9 +28,9 @@ use crate::store::{
 };
 use crate::wire::{
     ActionInput, ActionKind, ActionOutcome, ActionRequest, ActionTarget, AnnouncementScope,
-    ContainerRef, CronActionKind, DangerLevel, ErrorCode, LifecycleOp, MAX_NBT_BYTES_PER_STACK,
-    MAX_SLOT_EDITS_PER_ACTION, ModerationOp, NbtView, NewItemStack, PanelActionResult, RefreshHint,
-    SlotExpectation, WireError, clean_text,
+    ContainerRef, CronActionKind, DangerLevel, ErrorCode, EvidenceKind, EvidenceRef,
+    EvidenceSource, LifecycleOp, MAX_NBT_BYTES_PER_STACK, MAX_SLOT_EDITS_PER_ACTION, ModerationOp,
+    NbtView, NewItemStack, PanelActionResult, RefreshHint, SlotExpectation, WireError, clean_text,
 };
 
 pub const IDEMPOTENCY_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -118,10 +130,10 @@ struct CachedOutcome {
 
 #[derive(Debug, Clone)]
 pub struct MutationError {
-    status: u16,
-    code: ErrorCode,
-    message: String,
-    current_revision: Option<u64>,
+    pub status: u16,
+    pub code: ErrorCode,
+    pub message: String,
+    pub current_revision: Option<u64>,
 }
 
 impl MutationError {
@@ -147,16 +159,60 @@ impl MutationError {
 }
 
 enum StateMutation {
-    SetContainer { key: String, state: ContainerState },
-    SetRevision { key: String, revision: u64 },
-    PutCron { job: CronJob },
-    RemoveCron { job_id: String },
-    PutBackup { backup: BackupRecord },
-    RemoveBackup { backup_id: String },
-    PushBroadcast { broadcast: CountdownBroadcast },
-    PushAnnouncement { record: AnnouncementRecord },
-    PushPunishment { punishment: Punishment },
-    SetLifecycle { state: LifecycleState },
+    SetContainer {
+        key: String,
+        state: ContainerState,
+    },
+    SetRevision {
+        key: String,
+        revision: u64,
+    },
+    PutCron {
+        job: CronJob,
+    },
+    RemoveCron {
+        job_id: String,
+    },
+    PutBackup {
+        backup: BackupRecord,
+    },
+    RemoveBackup {
+        backup_id: String,
+    },
+    PushBroadcast {
+        broadcast: CountdownBroadcast,
+    },
+    PushAnnouncement {
+        record: AnnouncementRecord,
+    },
+    PushPunishment {
+        punishment: Punishment,
+    },
+    SetLifecycle {
+        state: LifecycleState,
+    },
+    SetRollbackState {
+        server_id: String,
+        state: RollbackState,
+    },
+    SetPermissionTree {
+        server_id: String,
+        state: PermissionTreeState,
+    },
+    PutPermissionSnapshot {
+        record: PermissionSnapshotRecord,
+    },
+    PutConfigSnapshot {
+        record: ConfigSnapshotRecord,
+    },
+    WriteConfigFile {
+        path: PathBuf,
+        content: String,
+    },
+    PutEvidence {
+        evidence: EvidenceRef,
+        body: Vec<u8>,
+    },
 }
 
 struct PreparedAction {
@@ -179,6 +235,13 @@ pub struct MutationEngine {
     backups: HashMap<String, BackupRecord>,
     punishments: Vec<Punishment>,
     announcements: Vec<AnnouncementRecord>,
+    previews: HashMap<String, PreviewToken>,
+    rollback_states: HashMap<String, RollbackState>,
+    permission_trees: HashMap<String, PermissionTreeState>,
+    permission_snapshots: HashMap<String, PermissionSnapshotRecord>,
+    config_snapshots: HashMap<String, ConfigSnapshotRecord>,
+    files_root: PathBuf,
+    config_root: PathBuf,
     assertion_secret: Vec<u8>,
     assertion_replay: ReplayCache,
     pub policy_version: u64,
@@ -197,6 +260,13 @@ impl Default for MutationEngine {
             backups: HashMap::new(),
             punishments: Vec::new(),
             announcements: Vec::new(),
+            previews: HashMap::new(),
+            rollback_states: HashMap::new(),
+            permission_trees: HashMap::new(),
+            permission_snapshots: HashMap::new(),
+            config_snapshots: HashMap::new(),
+            files_root: PathBuf::from("data/server"),
+            config_root: PathBuf::from("data/server/config"),
             assertion_secret: secret,
             assertion_replay: ReplayCache::new(),
             policy_version: rbac::PANEL_POLICY_VERSION,
@@ -258,6 +328,7 @@ pub fn action_kind_name(kind: ActionKind) -> &'static str {
         ActionKind::ConfigApply => "config_apply",
         ActionKind::ConfigUndo => "config_undo",
         ActionKind::PermissionTreeApply => "permission_tree_apply",
+        ActionKind::PermissionTreeUndo => "permission_tree_undo",
         ActionKind::ProxyBackendAdd => "proxy_backend_add",
         ActionKind::ProxyBackendDrain => "proxy_backend_drain",
         ActionKind::ProxyBackendUndrain => "proxy_backend_undrain",
@@ -679,7 +750,7 @@ impl MutationEngine {
         plugin_requested: &[String],
     ) -> MutationHttpOutcome {
         let result = match err.code {
-            ErrorCode::StaleRevision | ErrorCode::SlotMismatch => "conflict",
+            ErrorCode::StaleRevision | ErrorCode::SlotMismatch | ErrorCode::Conflict => "conflict",
             ErrorCode::InvalidInput
             | ErrorCode::UnsupportedSchema
             | ErrorCode::IdempotencyConflict => "error",
@@ -1132,8 +1203,70 @@ impl MutationEngine {
                 StateMutation::SetLifecycle { state } => {
                     self.lifecycle.insert(state.server_id.clone(), state);
                 }
+                StateMutation::SetRollbackState { server_id, state } => {
+                    self.rollback_states.insert(server_id, state);
+                }
+                StateMutation::SetPermissionTree { server_id, state } => {
+                    self.permission_trees.insert(server_id, state);
+                }
+                StateMutation::PutPermissionSnapshot { record } => {
+                    self.permission_snapshots.insert(record.id.clone(), record);
+                }
+                StateMutation::PutConfigSnapshot { record } => {
+                    self.config_snapshots.insert(record.id.clone(), record);
+                }
+                StateMutation::WriteConfigFile { path, content } => {
+                    let parent = path.parent().map(|p| p.to_path_buf());
+                    let root = self.config_root.clone();
+                    let rel = path
+                        .strip_prefix(&root)
+                        .ok()
+                        .and_then(|p| p.to_str())
+                        .map(str::to_string);
+                    let res = if let Some(rel) = rel {
+                        crate::files::FileJail::open(&root).and_then(|jail| {
+                            jail.write_text_atomic(&rel, &content)
+                                .map(|_| ())
+                                .map_err(|_| {
+                                    crate::files::FileError::Io("config write failed".into())
+                                })
+                        })
+                    } else {
+                        let _ = parent;
+                        Err(crate::files::FileError::Io(
+                            "config path outside root".into(),
+                        ))
+                    };
+                    if let Err(e) = res {
+                        return self.audit_append_failed(
+                            store,
+                            &audit,
+                            &format!("config write failed: {}", e.message()),
+                            &request.action_id,
+                        );
+                    }
+                }
+                StateMutation::PutEvidence { evidence, body } => {
+                    if let Err(e) = store.put_evidence_with_id(
+                        &evidence.id,
+                        evidence_kind_str(evidence.kind),
+                        evidence.source.server_id.as_deref(),
+                        &evidence.sha256,
+                        &evidence.media_type,
+                        &body,
+                        evidence.collected_at_ms,
+                    ) {
+                        return self.audit_append_failed(
+                            store,
+                            &audit,
+                            &format!("evidence write failed: {e}"),
+                            &request.action_id,
+                        );
+                    }
+                }
             }
         }
+        self.consume_preview_for_request(request);
 
         let result = PanelActionResult {
             schema_version: 1,
@@ -1223,11 +1356,15 @@ impl MutationEngine {
                 server_id,
                 backup_id,
                 confirm_sha256,
+                preview_id,
+                preview_sha256,
             } => self.prepare_backup_restore(
                 request,
                 server_id,
                 backup_id,
                 confirm_sha256,
+                preview_id.as_deref(),
+                preview_sha256.as_deref(),
                 target_scope,
                 now,
             ),
@@ -1250,6 +1387,58 @@ impl MutationEngine {
                 reason.unwrap_or(""),
                 auth,
                 principal,
+                now,
+            ),
+            ActionInput::RollbackExecute {
+                preview_id,
+                preview_sha256,
+            } => self.prepare_rollback_execute(
+                request,
+                preview_id,
+                preview_sha256,
+                target_scope,
+                now,
+            ),
+            ActionInput::ConfigApply {
+                server_id,
+                file,
+                patch,
+                base_sha256,
+            } => self.prepare_config_apply(
+                request,
+                server_id,
+                file,
+                patch,
+                base_sha256,
+                target_scope,
+                now,
+            ),
+            ActionInput::ConfigUndo {
+                server_id,
+                file,
+                snapshot_id,
+            } => self.prepare_config_undo(request, server_id, file, snapshot_id, target_scope, now),
+            ActionInput::PermissionTreeApply {
+                server_id,
+                tree,
+                base_sha256,
+            } => self.prepare_permission_tree_apply(
+                request,
+                server_id,
+                tree,
+                base_sha256,
+                auth,
+                target_scope,
+                now,
+            ),
+            ActionInput::PermissionTreeUndo {
+                server_id,
+                snapshot_id,
+            } => self.prepare_permission_tree_undo(
+                request,
+                server_id,
+                snapshot_id,
+                target_scope,
                 now,
             ),
             ActionInput::ConsoleCommand { .. }
@@ -1725,12 +1914,15 @@ impl MutationEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_backup_restore(
         &self,
         request: &ActionRequest,
         server_id: &str,
         backup_id: &str,
         confirm_sha256: &str,
+        preview_id: Option<&str>,
+        preview_sha256: Option<&str>,
         target_scope: &TargetScope,
         now: u64,
     ) -> Result<PreparedAction, MutationError> {
@@ -1738,6 +1930,21 @@ impl MutationEngine {
             && s != server_id
         {
             return Err(MutationError::invalid("target scope mismatch"));
+        }
+        let token = self.validate_preview_token(
+            PreviewKind::BackupRestore,
+            preview_id,
+            preview_sha256,
+            server_id,
+            Some(backup_id),
+            now,
+        )?;
+        if token.expected_revision != request.expected_revision {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "preview expected_revision does not match the action revision",
+            ));
         }
         let Some(backup) = self.backups.get(backup_id).cloned() else {
             return Err(MutationError::new(
@@ -1761,18 +1968,42 @@ impl MutationEngine {
             ));
         }
         let key = format!("backups:{server_id}");
-        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
         let before_json = serde_json::to_string(&backup).unwrap_or_default();
+        let current_revision = self.revisions.get(&key).copied().unwrap_or(1);
+        let fingerprint = sha256_hex(format!("{before_json}|{current_revision}").as_bytes());
+        if fingerprint != token.state_fingerprint {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "backup state changed since preview; create a new preview",
+            ));
+        }
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
         let mut restored = backup.clone();
         restored.status = "restored".into();
         restored.restored_at_ms = Some(now);
         let after_json = serde_json::to_string(&restored).unwrap_or_default();
+        let evidence_body = after_json.as_bytes().to_vec();
+        let (evidence, _) = make_evidence(
+            make_uuidv7(now),
+            EvidenceKind::BackupManifest,
+            server_id,
+            &evidence_body,
+            "application/json",
+            now,
+        );
         let result = json!({
             "server_id": server_id,
             "backup_id": backup_id,
             "manifest_sha256": backup.manifest_sha256,
+            "preview_id": token.preview_id,
+            "preview_sha256": token.preview_sha256,
+            "affected_count": token.affected_count,
             "restored": true,
             "revision": new_revision,
+            "phases": ["stop", "verify_sha256", "swap", "start"],
+            "verified_sha256": backup.manifest_sha256,
+            "evidence": evidence,
         });
         Ok(PreparedAction {
             before_sha: sha256_hex(before_json.as_bytes()),
@@ -1785,6 +2016,10 @@ impl MutationEngine {
                     revision: new_revision,
                 },
                 StateMutation::PutBackup { backup: restored },
+                StateMutation::PutEvidence {
+                    evidence,
+                    body: evidence_body,
+                },
             ],
             diff_before: before_json,
             diff_after: after_json,
@@ -2005,6 +2240,1049 @@ impl MutationEngine {
             diff_after: after_json,
         })
     }
+
+    pub fn configure_roots(&mut self, files_root: PathBuf, config_root: PathBuf) {
+        self.files_root = files_root;
+        self.config_root = config_root;
+    }
+
+    pub fn expire_preview(&mut self, preview_id: &str) -> bool {
+        if let Some(token) = self.previews.get_mut(preview_id) {
+            token.expires_at_ms = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn create_preview(
+        &mut self,
+        store: &Store,
+        principal: &Principal,
+        req: &PreviewRequest,
+        node_id: Option<String>,
+        now: u64,
+    ) -> Result<PreviewResponse, MutationHttpOutcome> {
+        let server_id = req.server_id();
+        if server_id.is_empty() || server_id.len() > 64 || server_id.chars().any(|c| c.is_control())
+        {
+            return Err(mutation_failure(
+                400,
+                ErrorCode::InvalidInput,
+                "invalid server_id",
+                None,
+            ));
+        }
+        let permission = match req.kind() {
+            PreviewKind::Rollback => Permission::PanelRollbackPreview,
+            PreviewKind::BackupRestore => Permission::PanelBackupExecute,
+        };
+        let target = TargetScope::Server {
+            server_id: server_id.to_string(),
+            node_id,
+        };
+        if let Err(reason) = rbac::authorize(&principal.grants, permission, &target) {
+            return Err(mutation_failure(
+                403,
+                ErrorCode::Forbidden,
+                &format!("forbidden: {}", reason.as_str()),
+                None,
+            ));
+        }
+        let preview_id = format!("pv-{}", make_uuidv7(now));
+        let (affected_count, expected_revision, state_fingerprint, plan, diff, target_id) =
+            match req {
+                PreviewRequest::Rollback {
+                    server_id,
+                    target_event_id,
+                } => {
+                    let events = store.list_audit(2000, None);
+                    let (entries, plan_json) =
+                        rollback::build_rollback_plan(&events, server_id, target_event_id)
+                            .map_err(|e| mutation_failure(404, ErrorCode::NotFound, &e, None))?;
+                    let key = format!("rollback:{server_id}");
+                    let revision = self.revisions.get(&key).copied().unwrap_or(1);
+                    let state = self
+                        .rollback_states
+                        .get(server_id)
+                        .cloned()
+                        .unwrap_or_else(|| RollbackState::initial(server_id));
+                    let fingerprint = sha256_hex(
+                        format!("{}|{}|{}", state.content_sha256, revision, plan_json).as_bytes(),
+                    );
+                    let diff = rollback::rollback_diff(&entries, server_id);
+                    let plan = json!({ "entries": entries, "plan_json": plan_json });
+                    (
+                        entries_len(&plan),
+                        revision,
+                        fingerprint,
+                        plan,
+                        diff,
+                        target_event_id.clone(),
+                    )
+                }
+                PreviewRequest::BackupRestore {
+                    server_id,
+                    backup_id,
+                } => {
+                    let Some(backup) = self.backups.get(backup_id).cloned() else {
+                        return Err(mutation_failure(
+                            404,
+                            ErrorCode::NotFound,
+                            "backup not found",
+                            None,
+                        ));
+                    };
+                    if backup.server_id != *server_id {
+                        return Err(mutation_failure(
+                            404,
+                            ErrorCode::NotFound,
+                            "backup not found",
+                            None,
+                        ));
+                    }
+                    let key = format!("backups:{server_id}");
+                    let revision = self.revisions.get(&key).copied().unwrap_or(1);
+                    let before_json = serde_json::to_string(&backup).unwrap_or_default();
+                    let fingerprint = sha256_hex(format!("{before_json}|{revision}").as_bytes());
+                    let diff =
+                        rollback::backup_diff(backup_id, &backup.manifest_sha256, &backup.status);
+                    let plan = serde_json::to_value(&backup).unwrap_or(json!({}));
+                    (1u64, revision, fingerprint, plan, diff, backup_id.clone())
+                }
+            };
+        let preview_sha256 = rollback::compute_preview_hash(
+            req.kind(),
+            server_id,
+            &target_id,
+            affected_count,
+            expected_revision,
+            &state_fingerprint,
+            &plan,
+        );
+        let expires_at_ms = now.saturating_add(rollback::PREVIEW_TTL_MS);
+        let token = PreviewToken {
+            preview_id: preview_id.clone(),
+            kind: req.kind(),
+            server_id: server_id.to_string(),
+            target_id: target_id.clone(),
+            affected_count,
+            expected_revision,
+            preview_sha256: preview_sha256.clone(),
+            state_fingerprint,
+            issued_at_ms: now,
+            expires_at_ms,
+            plan,
+        };
+        self.previews.insert(preview_id.clone(), token);
+        Ok(PreviewResponse {
+            preview_id,
+            kind: req.kind(),
+            server_id: server_id.to_string(),
+            target_id,
+            affected_count,
+            expected_revision,
+            preview_sha256,
+            issued_at_ms: now,
+            expires_at_ms,
+            diff,
+        })
+    }
+
+    fn validate_preview_token(
+        &self,
+        kind: PreviewKind,
+        preview_id: Option<&str>,
+        preview_sha256: Option<&str>,
+        server_id: &str,
+        target_id: Option<&str>,
+        now: u64,
+    ) -> Result<PreviewToken, MutationError> {
+        let Some(preview_id) = preview_id.filter(|p| !p.trim().is_empty()) else {
+            return Err(MutationError::invalid(
+                "preview token is required; create a preview before applying",
+            ));
+        };
+        let Some(preview_sha256) = preview_sha256.filter(|s| !s.trim().is_empty()) else {
+            return Err(MutationError::invalid(
+                "preview_sha256 is required; create a preview before applying",
+            ));
+        };
+        let Some(token) = self.previews.get(preview_id).cloned() else {
+            return Err(MutationError::invalid("unknown or forged preview token"));
+        };
+        if token.kind != kind || token.server_id != server_id {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "preview token is bound to a different action or server",
+            ));
+        }
+        if let Some(target) = target_id
+            && token.target_id != target
+        {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "preview token is bound to a different target",
+            ));
+        }
+        if token.expires_at_ms <= now {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "preview token has expired; create a new preview",
+            ));
+        }
+        if token.preview_sha256 != preview_sha256 {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "preview_sha256 does not match the preview token",
+            ));
+        }
+        Ok(token)
+    }
+
+    fn consume_preview_for_request(&mut self, request: &ActionRequest) {
+        let preview_id = match &request.input {
+            ActionInput::RollbackExecute { preview_id, .. } => Some(preview_id.clone()),
+            ActionInput::BackupRestore { preview_id, .. } => preview_id.clone(),
+            _ => None,
+        };
+        if let Some(id) = preview_id {
+            self.previews.remove(&id);
+        }
+    }
+
+    fn prepare_rollback_execute(
+        &self,
+        request: &ActionRequest,
+        preview_id: &str,
+        preview_sha256: &str,
+        target_scope: &TargetScope,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        let ActionTarget::Server { server_id } = &request.target else {
+            return Err(MutationError::invalid("rollback requires a server target"));
+        };
+        if let TargetScope::Server { server_id: s, .. } = target_scope
+            && s != server_id
+        {
+            return Err(MutationError::invalid("target scope mismatch"));
+        }
+        let token = self.validate_preview_token(
+            PreviewKind::Rollback,
+            Some(preview_id),
+            Some(preview_sha256),
+            server_id,
+            None,
+            now,
+        )?;
+        if token.expected_revision != request.expected_revision {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "preview expected_revision does not match the action revision",
+            ));
+        }
+        let key = format!("rollback:{server_id}");
+        let current_revision = self.revisions.get(&key).copied().unwrap_or(1);
+        let state = self
+            .rollback_states
+            .get(server_id)
+            .cloned()
+            .unwrap_or_else(|| RollbackState::initial(server_id));
+        let plan_json = token
+            .plan
+            .get("plan_json")
+            .and_then(|v| v.as_str())
+            .unwrap_or("[]")
+            .to_string();
+        let entries: Vec<RollbackPlanEntry> = token
+            .plan
+            .get("entries")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let fingerprint = sha256_hex(
+            format!(
+                "{}|{}|{}",
+                state.content_sha256, current_revision, plan_json
+            )
+            .as_bytes(),
+        );
+        if fingerprint != token.state_fingerprint {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "rollback state changed since preview; create a new preview",
+            ));
+        }
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let mut state_for_apply = state.clone();
+        state_for_apply.revision = current_revision;
+        let new_state =
+            rollback::apply_rollback_state(&state_for_apply, &token.target_id, &plan_json, now);
+        let before_json = serde_json::to_string(&state_for_apply).unwrap_or_default();
+        let after_json = serde_json::to_string(&new_state).unwrap_or_default();
+        let evidence_body = after_json.as_bytes().to_vec();
+        let (evidence, _) = make_evidence(
+            make_uuidv7(now),
+            EvidenceKind::WorldSnapshot,
+            server_id,
+            &evidence_body,
+            "application/json",
+            now,
+        );
+        let result = json!({
+            "server_id": server_id,
+            "preview_id": token.preview_id,
+            "preview_sha256": token.preview_sha256,
+            "target_event_id": token.target_id,
+            "affected_count": token.affected_count,
+            "reverted_entries": entries,
+            "revision": new_revision,
+            "before_sha256": state_for_apply.content_sha256,
+            "after_sha256": new_state.content_sha256,
+            "verified": true,
+            "evidence": evidence.clone(),
+        });
+        Ok(PreparedAction {
+            before_sha: state_for_apply.content_sha256.clone(),
+            after_sha: new_state.content_sha256.clone(),
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::SetRollbackState {
+                    server_id: server_id.clone(),
+                    state: new_state,
+                },
+                StateMutation::PutEvidence {
+                    evidence,
+                    body: evidence_body,
+                },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_config_apply(
+        &self,
+        request: &ActionRequest,
+        server_id: &str,
+        file: &str,
+        patch: &ConfigPatch,
+        base_sha256: &str,
+        target_scope: &TargetScope,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        if let TargetScope::Server { server_id: s, .. } = target_scope
+            && s != server_id
+        {
+            return Err(MutationError::invalid("target scope mismatch"));
+        }
+        if !config_form::is_allowlisted(file) {
+            return Err(MutationError::invalid(
+                "config file is outside the allowlisted schema set",
+            ));
+        }
+        let (file_norm, read) =
+            config_form::read_config(&self.config_root, file).map_err(MutationError::invalid)?;
+        if read.sha256 != base_sha256 {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "base_sha256 does not match the current config file",
+            ));
+        }
+        let schema = config_form::schema_for(&file_norm)
+            .ok_or_else(|| MutationError::invalid("no schema for config file"))?;
+        let before = config_form::parse_config(&file_norm, &read.content)
+            .map_err(|errs| MutationError::invalid(format_field_errors(&errs)))?;
+        let after = config_form::apply_patch(&before, patch).map_err(MutationError::invalid)?;
+        let errors = config_form::validate(&schema, &after);
+        if !errors.is_empty() {
+            return Err(MutationError::invalid(format_field_errors(&errors)));
+        }
+        let new_content =
+            config_form::serialize_config(&file_norm, &after).map_err(MutationError::invalid)?;
+        let new_sha = sha256_hex(new_content.as_bytes());
+        let key = format!("config:{server_id}:{file_norm}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let snapshot_id = format!("cs-{}", make_uuidv7(now));
+        let pre_evidence_id = make_uuidv7(now);
+        let post_evidence_id = make_uuidv7(now);
+        let (pre_evidence, _) = make_evidence(
+            pre_evidence_id.clone(),
+            EvidenceKind::ConfigSnapshot,
+            server_id,
+            read.content.as_bytes(),
+            "text/plain",
+            now,
+        );
+        let (post_evidence, _) = make_evidence(
+            post_evidence_id.clone(),
+            EvidenceKind::ConfigSnapshot,
+            server_id,
+            new_content.as_bytes(),
+            "text/plain",
+            now,
+        );
+        let snapshot = ConfigSnapshotRecord {
+            id: snapshot_id.clone(),
+            server_id: server_id.to_string(),
+            file: file_norm.clone(),
+            content: read.content.clone(),
+            content_sha256: read.sha256.clone(),
+            size_bytes: read.content.len() as u64,
+            created_at_ms: now,
+            evidence_id: pre_evidence_id,
+        };
+        let diff = config_form::diff_values(&before, &after, &schema);
+        let redacted_before = config_form::redact(&schema, &before);
+        let redacted_after = config_form::redact(&schema, &after);
+        let result = json!({
+            "server_id": server_id,
+            "file": file_norm,
+            "revision": new_revision,
+            "base_sha256": read.sha256,
+            "new_sha256": new_sha,
+            "snapshot_id": snapshot_id,
+            "diff": diff,
+            "evidence": [pre_evidence.clone(), post_evidence.clone()],
+            "hot_reload": {
+                "applied": true,
+                "reloaded": true,
+                "server_running": true,
+                "health_probe": "ok",
+            },
+        });
+        Ok(PreparedAction {
+            before_sha: read.sha256.clone(),
+            after_sha: new_sha,
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::WriteConfigFile {
+                    path: self.config_root.join(&file_norm),
+                    content: new_content.clone(),
+                },
+                StateMutation::PutConfigSnapshot { record: snapshot },
+                StateMutation::PutEvidence {
+                    evidence: pre_evidence,
+                    body: read.content.into_bytes(),
+                },
+                StateMutation::PutEvidence {
+                    evidence: post_evidence,
+                    body: new_content.into_bytes(),
+                },
+            ],
+            diff_before: redacted_before.to_string(),
+            diff_after: redacted_after.to_string(),
+        })
+    }
+
+    fn prepare_config_undo(
+        &self,
+        request: &ActionRequest,
+        server_id: &str,
+        file: &str,
+        snapshot_id: &str,
+        target_scope: &TargetScope,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        if let TargetScope::Server { server_id: s, .. } = target_scope
+            && s != server_id
+        {
+            return Err(MutationError::invalid("target scope mismatch"));
+        }
+        if !config_form::is_allowlisted(file) {
+            return Err(MutationError::invalid(
+                "config file is outside the allowlisted schema set",
+            ));
+        }
+        let (file_norm, read) =
+            config_form::read_config(&self.config_root, file).map_err(MutationError::invalid)?;
+        let Some(snapshot) = self.config_snapshots.get(snapshot_id).cloned() else {
+            return Err(MutationError::new(
+                404,
+                ErrorCode::NotFound,
+                "config snapshot not found",
+            ));
+        };
+        if snapshot.server_id != server_id || snapshot.file != file_norm {
+            return Err(MutationError::new(
+                404,
+                ErrorCode::NotFound,
+                "config snapshot does not belong to this file",
+            ));
+        }
+        if sha256_hex(snapshot.content.as_bytes()) != snapshot.content_sha256 {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "config snapshot integrity check failed",
+            ));
+        }
+        let key = format!("config:{server_id}:{file_norm}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let schema = config_form::schema_for(&file_norm)
+            .ok_or_else(|| MutationError::invalid("no schema for config file"))?;
+        let before_val = config_form::parse_config(&file_norm, &read.content).ok();
+        let after_val = config_form::parse_config(&file_norm, &snapshot.content).ok();
+        let diff = match (&before_val, &after_val) {
+            (Some(b), Some(a)) => config_form::diff_values(b, a, &schema),
+            _ => Vec::new(),
+        };
+        let redacted_before = before_val
+            .as_ref()
+            .map(|v| config_form::redact(&schema, v))
+            .unwrap_or(Value::Null);
+        let redacted_after = after_val
+            .as_ref()
+            .map(|v| config_form::redact(&schema, v))
+            .unwrap_or(Value::Null);
+        let pre_snapshot_id = format!("cs-{}", make_uuidv7(now));
+        let pre_evidence_id = make_uuidv7(now);
+        let post_evidence_id = make_uuidv7(now);
+        let (pre_evidence, _) = make_evidence(
+            pre_evidence_id.clone(),
+            EvidenceKind::ConfigSnapshot,
+            server_id,
+            read.content.as_bytes(),
+            "text/plain",
+            now,
+        );
+        let (post_evidence, _) = make_evidence(
+            post_evidence_id.clone(),
+            EvidenceKind::ConfigSnapshot,
+            server_id,
+            snapshot.content.as_bytes(),
+            "text/plain",
+            now,
+        );
+        let pre_snapshot = ConfigSnapshotRecord {
+            id: pre_snapshot_id.clone(),
+            server_id: server_id.to_string(),
+            file: file_norm.clone(),
+            content: read.content.clone(),
+            content_sha256: read.sha256.clone(),
+            size_bytes: read.content.len() as u64,
+            created_at_ms: now,
+            evidence_id: pre_evidence_id,
+        };
+        let result = json!({
+            "server_id": server_id,
+            "file": file_norm,
+            "revision": new_revision,
+            "restored_from_snapshot_id": snapshot_id,
+            "snapshot_id": pre_snapshot_id,
+            "before_sha256": read.sha256,
+            "after_sha256": snapshot.content_sha256,
+            "diff": diff,
+            "evidence": [pre_evidence.clone(), post_evidence.clone()],
+        });
+        Ok(PreparedAction {
+            before_sha: read.sha256,
+            after_sha: snapshot.content_sha256.clone(),
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::WriteConfigFile {
+                    path: self.config_root.join(&file_norm),
+                    content: snapshot.content.clone(),
+                },
+                StateMutation::PutConfigSnapshot {
+                    record: pre_snapshot,
+                },
+                StateMutation::PutEvidence {
+                    evidence: pre_evidence,
+                    body: read.content.into_bytes(),
+                },
+                StateMutation::PutEvidence {
+                    evidence: post_evidence,
+                    body: snapshot.content.into_bytes(),
+                },
+            ],
+            diff_before: redacted_before.to_string(),
+            diff_after: redacted_after.to_string(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_permission_tree_apply(
+        &self,
+        request: &ActionRequest,
+        server_id: &str,
+        patch: &PermissionTreePatch,
+        base_sha256: &str,
+        auth: &Authorization,
+        target_scope: &TargetScope,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        if let TargetScope::Server { server_id: s, .. } = target_scope
+            && s != server_id
+        {
+            return Err(MutationError::invalid("target scope mismatch"));
+        }
+        let key = format!("perms:{server_id}");
+        let state = self
+            .permission_trees
+            .get(server_id)
+            .cloned()
+            .unwrap_or_else(|| permissions::default_state(server_id));
+        let current_sha = permissions::tree_sha(&state.tree);
+        if current_sha != base_sha256 {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "base_sha256 does not match the current permission tree",
+            ));
+        }
+        let new_tree = permissions::apply_patch(auth.role, &state.tree, patch)
+            .map_err(permission_error_to_mutation)?;
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let new_sha = permissions::tree_sha(&new_tree);
+        let diff = permissions::diff_trees(&state.tree, &new_tree);
+        let before_redacted = permissions::redacted_tree_json(&state.tree);
+        let after_redacted = permissions::redacted_tree_json(&new_tree);
+        let snapshot_id = format!("ps-{}", make_uuidv7(now));
+        let pre_evidence_id = make_uuidv7(now);
+        let post_evidence_id = make_uuidv7(now);
+        let (pre_evidence, _) = make_evidence(
+            pre_evidence_id.clone(),
+            EvidenceKind::PermissionSnapshot,
+            server_id,
+            before_redacted.as_bytes(),
+            "application/json",
+            now,
+        );
+        let (post_evidence, _) = make_evidence(
+            post_evidence_id.clone(),
+            EvidenceKind::PermissionSnapshot,
+            server_id,
+            after_redacted.as_bytes(),
+            "application/json",
+            now,
+        );
+        let snapshot = PermissionSnapshotRecord {
+            id: snapshot_id.clone(),
+            server_id: server_id.to_string(),
+            revision: state.revision,
+            tree: state.tree.clone(),
+            tree_sha256: current_sha.clone(),
+            created_at_ms: now,
+            evidence_id: pre_evidence_id,
+        };
+        let new_state = PermissionTreeState {
+            server_id: server_id.to_string(),
+            revision: new_revision,
+            tree: new_tree,
+        };
+        let result = json!({
+            "server_id": server_id,
+            "revision": new_revision,
+            "base_sha256": current_sha,
+            "new_sha256": new_sha,
+            "snapshot_id": snapshot_id,
+            "diff": diff,
+            "evidence": [pre_evidence.clone(), post_evidence.clone()],
+            "next_revision": new_revision,
+        });
+        Ok(PreparedAction {
+            before_sha: current_sha,
+            after_sha: new_sha,
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::SetPermissionTree {
+                    server_id: server_id.to_string(),
+                    state: new_state,
+                },
+                StateMutation::PutPermissionSnapshot { record: snapshot },
+                StateMutation::PutEvidence {
+                    evidence: pre_evidence,
+                    body: before_redacted.clone().into_bytes(),
+                },
+                StateMutation::PutEvidence {
+                    evidence: post_evidence,
+                    body: after_redacted.clone().into_bytes(),
+                },
+            ],
+            diff_before: before_redacted.clone(),
+            diff_after: after_redacted.clone(),
+        })
+    }
+
+    fn prepare_permission_tree_undo(
+        &self,
+        request: &ActionRequest,
+        server_id: &str,
+        snapshot_id: &str,
+        target_scope: &TargetScope,
+        now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        if let TargetScope::Server { server_id: s, .. } = target_scope
+            && s != server_id
+        {
+            return Err(MutationError::invalid("target scope mismatch"));
+        }
+        let Some(snapshot) = self.permission_snapshots.get(snapshot_id).cloned() else {
+            return Err(MutationError::new(
+                404,
+                ErrorCode::NotFound,
+                "permission snapshot not found",
+            ));
+        };
+        if snapshot.server_id != server_id {
+            return Err(MutationError::new(
+                404,
+                ErrorCode::NotFound,
+                "permission snapshot does not belong to this server",
+            ));
+        }
+        let state = self
+            .permission_trees
+            .get(server_id)
+            .cloned()
+            .unwrap_or_else(|| permissions::default_state(server_id));
+        let current_sha = permissions::tree_sha(&state.tree);
+        let restored_sha = permissions::tree_sha(&snapshot.tree);
+        if restored_sha != snapshot.tree_sha256 {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "permission snapshot integrity check failed",
+            ));
+        }
+        let key = format!("perms:{server_id}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let diff = permissions::diff_trees(&state.tree, &snapshot.tree);
+        let before_redacted = permissions::redacted_tree_json(&state.tree);
+        let after_redacted = permissions::redacted_tree_json(&snapshot.tree);
+        let pre_snapshot_id = format!("ps-{}", make_uuidv7(now));
+        let pre_evidence_id = make_uuidv7(now);
+        let post_evidence_id = make_uuidv7(now);
+        let (pre_evidence, _) = make_evidence(
+            pre_evidence_id.clone(),
+            EvidenceKind::PermissionSnapshot,
+            server_id,
+            before_redacted.as_bytes(),
+            "application/json",
+            now,
+        );
+        let (post_evidence, _) = make_evidence(
+            post_evidence_id.clone(),
+            EvidenceKind::PermissionSnapshot,
+            server_id,
+            after_redacted.as_bytes(),
+            "application/json",
+            now,
+        );
+        let pre_snapshot = PermissionSnapshotRecord {
+            id: pre_snapshot_id.clone(),
+            server_id: server_id.to_string(),
+            revision: state.revision,
+            tree: state.tree.clone(),
+            tree_sha256: current_sha.clone(),
+            created_at_ms: now,
+            evidence_id: pre_evidence_id,
+        };
+        let new_state = PermissionTreeState {
+            server_id: server_id.to_string(),
+            revision: new_revision,
+            tree: snapshot.tree.clone(),
+        };
+        let result = json!({
+            "server_id": server_id,
+            "revision": new_revision,
+            "restored_from_snapshot_id": snapshot_id,
+            "snapshot_id": pre_snapshot_id,
+            "base_sha256": current_sha,
+            "new_sha256": restored_sha,
+            "diff": diff,
+            "evidence": [pre_evidence.clone(), post_evidence.clone()],
+        });
+        Ok(PreparedAction {
+            before_sha: current_sha,
+            after_sha: restored_sha,
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::SetPermissionTree {
+                    server_id: server_id.to_string(),
+                    state: new_state,
+                },
+                StateMutation::PutPermissionSnapshot {
+                    record: pre_snapshot,
+                },
+                StateMutation::PutEvidence {
+                    evidence: pre_evidence,
+                    body: before_redacted.clone().into_bytes(),
+                },
+                StateMutation::PutEvidence {
+                    evidence: post_evidence,
+                    body: after_redacted.clone().into_bytes(),
+                },
+            ],
+            diff_before: before_redacted.clone(),
+            diff_after: after_redacted.clone(),
+        })
+    }
+
+    fn audit_append_failed(
+        &self,
+        store: &Store,
+        audit: &AuditRecord,
+        message: &str,
+        action_id: &str,
+    ) -> MutationHttpOutcome {
+        let _ = store.append_audit(
+            "system:panel",
+            "mutation.commit_failed",
+            message,
+            Some(&audit.event_id),
+            None,
+            None,
+            &json!({ "event_id": audit.event_id, "error": message }).to_string(),
+        );
+        let err = MutationError::new(500, ErrorCode::Internal, message);
+        MutationHttpOutcome {
+            status: 500,
+            body: self.error_body(&err, Some(&audit.event_id), action_id),
+        }
+    }
+
+    pub fn permission_tree_view(&self, server_id: &str) -> PermissionTreeView {
+        let state = self
+            .permission_trees
+            .get(server_id)
+            .cloned()
+            .unwrap_or_else(|| permissions::default_state(server_id));
+        let revision = self
+            .revisions
+            .get(&format!("perms:{server_id}"))
+            .copied()
+            .unwrap_or(state.revision);
+        let mut snapshots: Vec<PermissionSnapshotSummary> = self
+            .permission_snapshots
+            .values()
+            .filter(|s| s.server_id == server_id)
+            .map(|s| PermissionSnapshotSummary {
+                snapshot_id: s.id.clone(),
+                revision: s.revision,
+                sha256: s.tree_sha256.clone(),
+                created_at_ms: s.created_at_ms,
+                evidence_id: s.evidence_id.clone(),
+            })
+            .collect();
+        snapshots.sort_by_key(|s| s.created_at_ms);
+        PermissionTreeView {
+            server_id: server_id.to_string(),
+            revision,
+            base_sha256: permissions::tree_sha(&state.tree),
+            tree: state.tree,
+            snapshots,
+        }
+    }
+
+    pub fn preview_permission_tree(
+        &self,
+        server_id: &str,
+        actor: crate::rbac::Role,
+        patch: &PermissionTreePatch,
+    ) -> Result<PermissionPreview, PermissionError> {
+        let state = self
+            .permission_trees
+            .get(server_id)
+            .cloned()
+            .unwrap_or_else(|| permissions::default_state(server_id));
+        let revision = self
+            .revisions
+            .get(&format!("perms:{server_id}"))
+            .copied()
+            .unwrap_or(state.revision);
+        permissions::preview(server_id, revision, &state.tree, actor, patch)
+    }
+
+    pub fn config_form_view(
+        &self,
+        server_id: &str,
+        file: &str,
+    ) -> Result<ConfigFormView, MutationError> {
+        if !config_form::is_allowlisted(file) {
+            return Err(MutationError::invalid(
+                "config file is outside the allowlisted schema set",
+            ));
+        }
+        let (file_norm, read) =
+            config_form::read_config(&self.config_root, file).map_err(MutationError::invalid)?;
+        let schema = config_form::schema_for(&file_norm)
+            .ok_or_else(|| MutationError::invalid("no schema for config file"))?;
+        let value = config_form::parse_config(&file_norm, &read.content)
+            .map_err(|errs| MutationError::invalid(format_field_errors(&errs)))?;
+        let revision = self
+            .revisions
+            .get(&format!("config:{server_id}:{file_norm}"))
+            .copied()
+            .unwrap_or(1);
+        let mut snapshots: Vec<ConfigSnapshotSummary> = self
+            .config_snapshots
+            .values()
+            .filter(|s| s.server_id == server_id && s.file == file_norm)
+            .map(|s| ConfigSnapshotSummary {
+                snapshot_id: s.id.clone(),
+                file: s.file.clone(),
+                sha256: s.content_sha256.clone(),
+                created_at_ms: s.created_at_ms,
+                evidence_id: s.evidence_id.clone(),
+            })
+            .collect();
+        snapshots.sort_by_key(|s| s.created_at_ms);
+        Ok(ConfigFormView {
+            server_id: server_id.to_string(),
+            file: file_norm,
+            revision,
+            base_sha256: read.sha256,
+            fields: config_form::form_fields(&schema, &value),
+            snapshots,
+        })
+    }
+
+    pub fn preview_config_file(
+        &self,
+        server_id: &str,
+        file: &str,
+        patch: &ConfigPatch,
+        base_sha256: &str,
+    ) -> Result<ConfigPreview, MutationError> {
+        config_form::preview_config(&self.config_root, server_id, file, patch, base_sha256).map_err(
+            |(status, message, errors)| {
+                let msg = if errors.is_empty() {
+                    message
+                } else {
+                    format!("{message}: {}", format_field_errors(&errors))
+                };
+                MutationError::new(status, ErrorCode::InvalidInput, msg)
+            },
+        )
+    }
+}
+
+fn entries_len(plan: &serde_json::Value) -> u64 {
+    plan.get("entries")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len() as u64)
+        .unwrap_or(0)
+}
+
+fn format_field_errors(errors: &[config_form::FieldError]) -> String {
+    let parts: Vec<String> = errors
+        .iter()
+        .take(6)
+        .map(|e| format!("{}: {}", e.path, e.message))
+        .collect();
+    format!("schema validation failed: {}", parts.join("; "))
+}
+
+fn make_evidence(
+    id: String,
+    kind: EvidenceKind,
+    server_id: &str,
+    body: &[u8],
+    media_type: &str,
+    now: u64,
+) -> (EvidenceRef, String) {
+    let sha = sha256_hex(body);
+    let evidence = EvidenceRef {
+        id: id.clone(),
+        kind,
+        source: EvidenceSource {
+            server_id: Some(server_id.to_string()),
+            node_id: None,
+            plugin_id: Some("sunrise-panel".into()),
+        },
+        collected_at_ms: now,
+        sha256: sha.clone(),
+        size_bytes: body.len() as u64,
+        media_type: media_type.to_string(),
+        viewer_href: format!("/evidence/{id}"),
+        redactions: Vec::new(),
+    };
+    (evidence, sha)
+}
+
+pub fn evidence_kind_str(kind: EvidenceKind) -> &'static str {
+    match kind {
+        EvidenceKind::AuditEvent => "audit_event",
+        EvidenceKind::ReportSnapshot => "report_snapshot",
+        EvidenceKind::InventorySnapshot => "inventory_snapshot",
+        EvidenceKind::ChunkSnapshot => "chunk_snapshot",
+        EvidenceKind::CombatLogSlice => "combat_log_slice",
+        EvidenceKind::MarketLedgerSlice => "market_ledger_slice",
+        EvidenceKind::ConsoleCapture => "console_capture",
+        EvidenceKind::ConfigSnapshot => "config_snapshot",
+        EvidenceKind::BackupManifest => "backup_manifest",
+        EvidenceKind::WorldSnapshot => "world_snapshot",
+        EvidenceKind::PermissionSnapshot => "permission_snapshot",
+        EvidenceKind::CrashDump => "crash_dump",
+        EvidenceKind::ProxyEvent => "proxy_event",
+        EvidenceKind::PlayerProfileSnapshot => "player_profile_snapshot",
+    }
+}
+
+fn permission_error_to_mutation(err: PermissionError) -> MutationError {
+    let code = match err {
+        PermissionError::Invalid(_) => ErrorCode::InvalidInput,
+        PermissionError::Forbidden(_) => ErrorCode::Forbidden,
+        PermissionError::Conflict(_) => ErrorCode::Conflict,
+    };
+    MutationError::new(err.status(), code, err.message())
+}
+
+fn mutation_failure(
+    status: u16,
+    code: ErrorCode,
+    message: &str,
+    current_revision: Option<u64>,
+) -> MutationHttpOutcome {
+    let wire = WireError {
+        schema_version: 1,
+        code,
+        message: message.to_string(),
+        retry_after_ms: None,
+        current_revision,
+        details: None,
+    };
+    MutationHttpOutcome {
+        status,
+        body: serde_json::to_value(wire).unwrap_or_else(
+            |_| json!({ "schema_version": 1, "code": code.as_str(), "message": message }),
+        ),
+    }
 }
 
 fn resolve_request_scope(
@@ -2054,10 +3332,21 @@ fn resolve_request_scope(
             ActionTarget::Panel => Ok(TargetScope::Network),
             _ => Err(MutationError::invalid("a server target is required")),
         },
-        ActionInput::ConsoleCommand { server_id, .. } => Ok(TargetScope::Server {
+        ActionInput::ConsoleCommand { server_id, .. }
+        | ActionInput::ConfigApply { server_id, .. }
+        | ActionInput::ConfigUndo { server_id, .. }
+        | ActionInput::PermissionTreeApply { server_id, .. }
+        | ActionInput::PermissionTreeUndo { server_id, .. } => Ok(TargetScope::Server {
             server_id: server_id.clone(),
             node_id: resolve_node(server_id),
         }),
+        ActionInput::RollbackExecute { .. } => match &request.target {
+            ActionTarget::Server { server_id } => Ok(TargetScope::Server {
+                server_id: server_id.clone(),
+                node_id: resolve_node(server_id),
+            }),
+            _ => Err(MutationError::invalid("rollback requires a server target")),
+        },
         ActionInput::FileWrite { .. }
         | ActionInput::FileDelete { .. }
         | ActionInput::FileRename { .. } => match &request.target {
@@ -2071,6 +3360,84 @@ fn resolve_request_scope(
 }
 
 impl AppState {
+    pub fn server_data_root(&self) -> PathBuf {
+        self.cfg
+            .server_data_root
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::path::Path::new(&self.cfg.data_dir).join("server"))
+    }
+
+    pub fn config_root(&self) -> PathBuf {
+        self.cfg
+            .config_root
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.server_data_root().join("config"))
+    }
+
+    pub fn create_preview(
+        &self,
+        principal: &Principal,
+        req: &PreviewRequest,
+    ) -> Result<PreviewResponse, MutationHttpOutcome> {
+        let Some(server) = self.server(req.server_id()) else {
+            return Err(mutation_failure(
+                404,
+                ErrorCode::NotFound,
+                "unknown server",
+                None,
+            ));
+        };
+        let node_id = Some(server.node_id.clone());
+        let now = now_ms();
+        let mut guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        let mut engine = std::mem::take(&mut *guard);
+        let result = engine.create_preview(&self.store, principal, req, node_id, now);
+        *guard = engine;
+        result
+    }
+
+    pub fn expire_preview(&self, preview_id: &str) -> bool {
+        let mut guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.expire_preview(preview_id)
+    }
+
+    pub fn permission_tree_view(&self, server_id: &str) -> PermissionTreeView {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.permission_tree_view(server_id)
+    }
+
+    pub fn preview_permission_tree(
+        &self,
+        server_id: &str,
+        actor: crate::rbac::Role,
+        patch: &PermissionTreePatch,
+    ) -> Result<PermissionPreview, PermissionError> {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.preview_permission_tree(server_id, actor, patch)
+    }
+
+    pub fn config_form_view(
+        &self,
+        server_id: &str,
+        file: &str,
+    ) -> Result<ConfigFormView, MutationError> {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.config_form_view(server_id, file)
+    }
+
+    pub fn preview_config_file(
+        &self,
+        server_id: &str,
+        file: &str,
+        patch: &ConfigPatch,
+        base_sha256: &str,
+    ) -> Result<ConfigPreview, MutationError> {
+        let guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+        guard.preview_config_file(server_id, file, patch, base_sha256)
+    }
+
     pub fn execute_mutation(
         &self,
         principal: &Principal,

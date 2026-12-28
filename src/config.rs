@@ -15,6 +15,8 @@ pub struct Config {
     pub alert_ntfy_url: Option<String>,
     pub crash_dir: Option<String>,
     pub insecure_bind: bool,
+    pub server_data_root: Option<String>,
+    pub config_root: Option<String>,
 }
 
 impl Default for Config {
@@ -32,6 +34,8 @@ impl Default for Config {
             alert_ntfy_url: None,
             crash_dir: None,
             insecure_bind: false,
+            server_data_root: None,
+            config_root: None,
         }
     }
 }

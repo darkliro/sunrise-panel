@@ -4,6 +4,9 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config_form::ConfigPatch;
+use crate::permissions::PermissionTreePatch;
+
 pub const PANEL_WIRE_VERSION: u16 = 1;
 pub const MAX_WIDGETS_PER_PANEL: usize = 32;
 pub const MAX_ACTIONS_PER_PANEL: usize = 32;
@@ -704,6 +707,7 @@ pub enum ActionKind {
     ConfigApply,
     ConfigUndo,
     PermissionTreeApply,
+    PermissionTreeUndo,
     ProxyBackendAdd,
     ProxyBackendDrain,
     ProxyBackendUndrain,
@@ -1348,6 +1352,10 @@ pub enum ActionInput {
         server_id: String,
         backup_id: String,
         confirm_sha256: String,
+        #[serde(default)]
+        preview_id: Option<String>,
+        #[serde(default)]
+        preview_sha256: Option<String>,
     },
     BackupDelete {
         server_id: String,
@@ -1365,6 +1373,31 @@ pub enum ActionInput {
     },
     CronRunNow {
         job_id: String,
+    },
+    RollbackExecute {
+        #[serde(alias = "plan_id")]
+        preview_id: String,
+        preview_sha256: String,
+    },
+    ConfigApply {
+        server_id: String,
+        file: String,
+        patch: ConfigPatch,
+        base_sha256: String,
+    },
+    ConfigUndo {
+        server_id: String,
+        file: String,
+        snapshot_id: String,
+    },
+    PermissionTreeApply {
+        server_id: String,
+        tree: PermissionTreePatch,
+        base_sha256: String,
+    },
+    PermissionTreeUndo {
+        server_id: String,
+        snapshot_id: String,
     },
 }
 
@@ -1392,6 +1425,11 @@ impl ActionInput {
             Self::CronUpsert { .. } => ActionKind::CronUpsert,
             Self::CronDelete { .. } => ActionKind::CronDelete,
             Self::CronRunNow { .. } => ActionKind::CronRunNow,
+            Self::RollbackExecute { .. } => ActionKind::RollbackExecute,
+            Self::ConfigApply { .. } => ActionKind::ConfigApply,
+            Self::ConfigUndo { .. } => ActionKind::ConfigUndo,
+            Self::PermissionTreeApply { .. } => ActionKind::PermissionTreeApply,
+            Self::PermissionTreeUndo { .. } => ActionKind::PermissionTreeUndo,
         }
     }
 }
