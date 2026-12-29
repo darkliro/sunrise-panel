@@ -1,0 +1,328 @@
+//! Loopback-only client for a configured `sunrise-server` control API.
+//!
+//! The upstream origin is fixed by trusted `panel.toml` config to
+//! `http://127.0.0.1:<port>`; request paths are constrained to `/api/v1/*`,
+//! redirects are never followed, responses are bounded, and the bearer token
+//! loaded from `.sunrise/api.json` is never logged or exposed in errors.
+
+use std::fmt;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::config::{
+    ServerConfig, parse_loopback_api_url, reject_symlink_components, validate_token_file,
+};
+
+pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+pub const MAX_HEADER_BYTES: usize = 32 * 1024;
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+pub struct UpstreamResponse {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+}
+
+pub struct LoopbackClient {
+    addr: SocketAddr,
+    token: String,
+    timeout: Duration,
+    max_bytes: usize,
+}
+
+impl fmt::Debug for LoopbackClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoopbackClient")
+            .field("addr", &self.addr)
+            .field("token", &"[redacted]")
+            .field("timeout", &self.timeout)
+            .field("max_bytes", &self.max_bytes)
+            .finish()
+    }
+}
+
+impl LoopbackClient {
+    pub fn from_server(server: &ServerConfig) -> Result<Self, String> {
+        let url = server
+            .api_url
+            .as_deref()
+            .ok_or_else(|| "server has no configured api_url".to_string())?;
+        let addr = parse_loopback_api_url(url)?;
+        let token_file = server.api_token_file.as_deref().map(PathBuf::from);
+        let token = read_api_token(Path::new(&server.dir), token_file.as_deref())?;
+        Ok(Self {
+            addr,
+            token,
+            timeout: IO_TIMEOUT,
+            max_bytes: MAX_RESPONSE_BYTES,
+        })
+    }
+
+    pub fn from_loopback_token(addr: SocketAddr, token: String) -> Result<Self, String> {
+        if addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) || addr.port() == 0 {
+            return Err("upstream address must be exactly 127.0.0.1:<port>".into());
+        }
+        validate_bearer_token(&token)?;
+        Ok(Self {
+            addr,
+            token,
+            timeout: IO_TIMEOUT,
+            max_bytes: MAX_RESPONSE_BYTES,
+        })
+    }
+
+    pub fn with_limits(mut self, timeout: Duration, max_bytes: usize) -> Self {
+        self.timeout = timeout;
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<UpstreamResponse, String> {
+        let method = method.trim().to_ascii_uppercase();
+        if method != "GET" && method != "POST" {
+            return Err("upstream method must be GET or POST".into());
+        }
+        validate_api_path(path)?;
+        if body.is_some_and(|b| b.len() > self.max_bytes) {
+            return Err("upstream request body exceeds cap".into());
+        }
+        if self.addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
+            return Err("upstream address must be exactly 127.0.0.1".into());
+        }
+        let mut stream = TcpStream::connect_timeout(&self.addr, self.timeout.min(CONNECT_TIMEOUT))
+            .map_err(|e| format!("connect upstream: {e}"))?;
+        stream
+            .set_read_timeout(Some(self.timeout))
+            .map_err(|e| format!("set upstream read timeout: {e}"))?;
+        stream
+            .set_write_timeout(Some(self.timeout))
+            .map_err(|e| format!("set upstream write timeout: {e}"))?;
+        let body = body.unwrap_or(&[]);
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n",
+            self.addr,
+            self.token,
+            body.len()
+        );
+        head.push_str("Content-Type: application/json\r\n\r\n");
+        stream
+            .write_all(head.as_bytes())
+            .and_then(|_| {
+                if body.is_empty() {
+                    Ok(())
+                } else {
+                    stream.write_all(body)
+                }
+            })
+            .and_then(|_| stream.flush())
+            .map_err(|e| format!("write upstream request: {e}"))?;
+
+        let header_cap = self.max_bytes.saturating_add(MAX_HEADER_BYTES);
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut header_end = None;
+        loop {
+            let n = match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("read upstream response: {e}")),
+            };
+            raw.extend_from_slice(&buf[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = find_header_end(&raw) {
+                    header_end = Some(pos);
+                } else if raw.len() > MAX_HEADER_BYTES {
+                    return Err("upstream response headers exceed cap".into());
+                }
+            }
+            if let Some(pos) = header_end {
+                let body_len = raw.len().saturating_sub(pos);
+                if body_len > self.max_bytes {
+                    return Err("upstream response exceeds cap".into());
+                }
+            } else if raw.len() > header_cap {
+                return Err("upstream response exceeds cap".into());
+            }
+        }
+        let Some(pos) = header_end else {
+            return Err("upstream response missing headers".into());
+        };
+        let head_text = String::from_utf8_lossy(&raw[..pos]).into_owned();
+        let mut lines = head_text.split("\r\n");
+        let status_line = lines.next().unwrap_or_default();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| "upstream response has invalid status line".to_string())?;
+        let mut content_type = None;
+        let mut content_length = None;
+        for line in lines {
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match key.as_str() {
+                "content-type" => content_type = Some(val.to_string()),
+                "content-length" => content_length = val.parse::<usize>().ok(),
+                "transfer-encoding" if val.to_ascii_lowercase().contains("chunked") => {
+                    return Err("upstream chunked response is not supported".into());
+                }
+                _ => {}
+            }
+        }
+        if (300..400).contains(&status) {
+            return Err("upstream redirect refused".into());
+        }
+        let body = raw[pos..].to_vec();
+        if let Some(len) = content_length {
+            if len > self.max_bytes {
+                return Err("upstream response exceeds cap".into());
+            }
+            if body.len() < len {
+                return Err("upstream response truncated".into());
+            }
+            if body.len() > len {
+                return Err("upstream response exceeded declared length".into());
+            }
+        }
+        Ok(UpstreamResponse {
+            status,
+            content_type,
+            body,
+        })
+    }
+
+    pub fn request_json(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, String> {
+        let encoded = match body {
+            Some(v) => Some(serde_json::to_vec(v).map_err(|e| format!("encode body: {e}"))?),
+            None => None,
+        };
+        let res = self.request(method, path, encoded.as_deref())?;
+        if res.status != 200 {
+            return Err(format!("upstream returned HTTP {}", res.status));
+        }
+        serde_json::from_slice(&res.body).map_err(|e| format!("decode upstream JSON: {e}"))
+    }
+
+    pub fn status(&self) -> Result<Value, String> {
+        self.request_json("GET", "/api/v1/status", None)
+    }
+}
+
+fn find_header_end(raw: &[u8]) -> Option<usize> {
+    raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
+fn validate_api_path(path: &str) -> Result<(), String> {
+    if !path.starts_with("/api/v1/") {
+        return Err("upstream path must start with /api/v1/".into());
+    }
+    if path.len() > 2048
+        || path.chars().any(|c| !c.is_ascii_graphic() || c == '#')
+        || path.contains("://")
+        || path.contains("..")
+    {
+        return Err("invalid upstream request path".into());
+    }
+    Ok(())
+}
+
+fn validate_bearer_token(token: &str) -> Result<(), String> {
+    if token.is_empty()
+        || token.len() > 512
+        || token
+            .chars()
+            .any(|c| !c.is_ascii_graphic() || c == '"' || c == '\\')
+    {
+        return Err("invalid api token".into());
+    }
+    Ok(())
+}
+
+/// Read the upstream bearer token from `api_token_file` or
+/// `<server_dir>/.sunrise/api.json`. Rejects symlinks, escapes and non-0600
+/// files on Unix; errors never include the token or raw file contents.
+pub fn read_api_token(server_dir: &Path, token_file: Option<&Path>) -> Result<String, String> {
+    if !server_dir.is_absolute() {
+        return Err("server dir must be absolute".into());
+    }
+    reject_symlink_components(server_dir)?;
+    let server_dir_canon =
+        std::fs::canonicalize(server_dir).map_err(|e| format!("canonicalize server dir: {e}"))?;
+    let (path, default_location) = match token_file {
+        Some(p) => (p.to_path_buf(), false),
+        None => (server_dir_canon.join(".sunrise").join("api.json"), true),
+    };
+    if !path.is_absolute() {
+        return Err("token file path must be absolute".into());
+    }
+    let canonical = if default_location {
+        reject_symlink_components(&path)?;
+        let md = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("token file not accessible: {e}"))?;
+        if md.file_type().is_symlink() || !md.is_file() {
+            return Err("refusing symlink or non-regular token file".into());
+        }
+        if md.len() > 64 * 1024 {
+            return Err("token file exceeds 64 KiB cap".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = md.permissions().mode() & 0o777;
+            if mode != 0o600 {
+                return Err(format!("token file mode must be 0600, found {mode:04o}"));
+            }
+        }
+        let canonical =
+            std::fs::canonicalize(&path).map_err(|e| format!("canonicalize token file: {e}"))?;
+        if !canonical.starts_with(&server_dir_canon) {
+            return Err("token file escapes server directory".into());
+        }
+        canonical
+    } else {
+        let raw = path.to_string_lossy();
+        validate_token_file(&raw)?
+    };
+    let raw = std::fs::read(&canonical).map_err(|e| format!("read token file: {e}"))?;
+    let text = String::from_utf8(raw).map_err(|_| "token file is not UTF-8 JSON".to_string())?;
+    let value: Value =
+        serde_json::from_str(&text).map_err(|e| format!("parse token file JSON: {e}"))?;
+    let token = value
+        .get("token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "token file JSON is missing token".to_string())?
+        .to_string();
+    validate_bearer_token(&token)?;
+    Ok(token)
+}
+
+pub fn redact_token(text: &str, token: &str) -> String {
+    if token.is_empty() {
+        return text.to_string();
+    }
+    text.replace(token, "[redacted]")
+}

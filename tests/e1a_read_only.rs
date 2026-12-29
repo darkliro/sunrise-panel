@@ -56,7 +56,11 @@ async fn e1a_route_inventory_read_only() {
                 body.contains("read_only_mode"),
                 "missing read_only_mode body: {body}"
             );
-            assert_eq!(headers.get("x-sunrise-read-only").unwrap(), "E1a");
+            assert_eq!(
+                headers.get("x-sunrise-panel-version").unwrap(),
+                sunrise_panel::VERSION
+            );
+            assert!(headers.get("x-sunrise-read-only").is_none());
         }
     }
 

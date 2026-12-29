@@ -346,6 +346,7 @@ pub struct MutationEngine {
     unmask_records: HashMap<String, UnmaskRecord>,
     files_root: PathBuf,
     config_root: PathBuf,
+    server_dirs: HashMap<String, PathBuf>,
     supervisor: Option<Arc<ProcessSupervisor>>,
     mods: ModsManager,
     catalog: CatalogClient,
@@ -396,6 +397,7 @@ impl Default for MutationEngine {
             unmask_records: HashMap::new(),
             files_root: PathBuf::from("data/server"),
             config_root: PathBuf::from("data/server/config"),
+            server_dirs: HashMap::new(),
             supervisor: None,
             mods: ModsManager::default(),
             catalog: CatalogClient::new(),
@@ -2285,7 +2287,7 @@ impl MutationEngine {
                     path,
                     content,
                 } => {
-                    let root = self.files_root.join(&server_id);
+                    let root = self.server_root_for(&server_id);
                     let res = crate::files::FileJail::open(&root)
                         .and_then(|jail| jail.write_text_atomic(&path, &content).map(|_| ()));
                     if let Err(e) = res {
@@ -2804,7 +2806,7 @@ impl MutationEngine {
         }
         let content = String::from_utf8(bytes)
             .map_err(|_| MutationError::invalid("file content must be valid UTF-8 text"))?;
-        let root = self.files_root.join(server_id);
+        let root = self.server_root_for(server_id);
         let jail = crate::files::FileJail::open(&root).map_err(|e| {
             MutationError::new(e.status(), ErrorCode::InvalidInput, e.message().to_string())
         })?;
@@ -6180,6 +6182,17 @@ impl MutationEngine {
 
     pub fn configure_supervisor(&mut self, supervisor: Arc<ProcessSupervisor>) {
         self.supervisor = Some(supervisor);
+    }
+
+    pub fn configure_server_dirs(&mut self, server_dirs: HashMap<String, PathBuf>) {
+        self.server_dirs = server_dirs;
+    }
+
+    pub fn server_root_for(&self, server_id: &str) -> PathBuf {
+        self.server_dirs
+            .get(server_id)
+            .cloned()
+            .unwrap_or_else(|| self.files_root.join(server_id))
     }
 
     pub fn configure_roots(&mut self, files_root: PathBuf, config_root: PathBuf) {

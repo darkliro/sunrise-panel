@@ -20,7 +20,7 @@ use crate::wire::LifecycleOp;
 
 pub const MAX_CONSOLE_LINES: usize = 500;
 pub const MAX_CONSOLE_LINE_BYTES: usize = 2048;
-pub const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -146,13 +146,35 @@ pub struct ProcessSupervisor {
     fixtures: bool,
     server_root: PathBuf,
     allowlist: Vec<PathBuf>,
+    roots: Vec<PathBuf>,
     binaries: BTreeMap<String, String>,
+    configured_servers: HashMap<String, crate::config::ServerConfig>,
+    stop_timeout: Duration,
     store: Arc<Store>,
     slots: Mutex<HashMap<String, Arc<Mutex<ServerSlot>>>>,
 }
 
 impl ProcessSupervisor {
     pub fn new(cfg: &Config, server_root: PathBuf, store: Arc<Store>) -> Self {
+        let timeout = Duration::from_secs(cfg.stop_timeout_secs.max(1));
+        Self::with_stop_timeout(cfg, server_root, store, timeout)
+    }
+
+    pub fn with_stop_timeout(
+        cfg: &Config,
+        server_root: PathBuf,
+        store: Arc<Store>,
+        stop_timeout: Duration,
+    ) -> Self {
+        let mut roots = vec![server_root.clone()];
+        for raw in [cfg.server_data_root.as_deref(), cfg.config_root.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if !raw.trim().is_empty() {
+                roots.push(PathBuf::from(raw));
+            }
+        }
         Self {
             fixtures: cfg.fixtures,
             server_root,
@@ -161,10 +183,21 @@ impl ProcessSupervisor {
                 .iter()
                 .map(PathBuf::from)
                 .collect(),
+            roots,
             binaries: cfg.server_binaries.clone(),
+            configured_servers: cfg
+                .servers
+                .iter()
+                .map(|s| (s.id.clone(), s.clone()))
+                .collect(),
+            stop_timeout,
             store,
             slots: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn stop_timeout(&self) -> Duration {
+        self.stop_timeout
     }
 
     pub fn fixtures_enabled(&self) -> bool {
@@ -251,7 +284,9 @@ impl ProcessSupervisor {
         let root = self.canonical_server_root()?;
         let mut allowed = canonical.starts_with(&root);
         if !allowed {
-            for entry in &self.allowlist {
+            let mut extra: Vec<PathBuf> = self.allowlist.clone();
+            extra.extend(self.roots.iter().cloned());
+            for entry in &extra {
                 let resolved = match std::fs::canonicalize(entry) {
                     Ok(p) => p,
                     Err(_) => continue,
@@ -274,16 +309,54 @@ impl ProcessSupervisor {
     }
 
     fn resolve_binary(&self, server_id: &str) -> Result<PathBuf, SupervisorError> {
-        let Some(raw) = self.configured_binary(server_id) else {
-            return Err(SupervisorError::invalid(format!(
-                "no local server binary configured for {server_id}; failing closed"
-            )));
-        };
-        self.validate_binary_path(Path::new(raw))
+        if let Some(configured) = self.configured_servers.get(server_id)
+            && let Some(raw) = configured.binary.as_deref()
+            && !raw.trim().is_empty()
+        {
+            return self.validate_binary_path(Path::new(raw));
+        }
+        if let Some(raw) = self.configured_binary(server_id) {
+            return self.validate_binary_path(Path::new(raw));
+        }
+        if let Some(configured) = self.configured_servers.get(server_id) {
+            let exe = if cfg!(windows) {
+                "sunrise-server.exe"
+            } else {
+                "sunrise-server"
+            };
+            return self.validate_binary_path(&Path::new(&configured.dir).join(exe));
+        }
+        Err(SupervisorError::invalid(format!(
+            "no local server binary configured for {server_id}; failing closed"
+        )))
     }
 
     fn canonical_cwd(&self, server_id: &str) -> Result<PathBuf, SupervisorError> {
         Self::validate_safe_id(server_id)?;
+        if let Some(configured) = self.configured_servers.get(server_id) {
+            let raw_dir = Path::new(&configured.dir);
+            reject_symlink_components(raw_dir)?;
+            let md = std::fs::symlink_metadata(raw_dir)
+                .map_err(|e| SupervisorError::io(format!("stat server directory: {e}")))?;
+            if md.file_type().is_symlink() || is_reparse(&md) || !md.is_dir() {
+                return Err(SupervisorError::invalid(
+                    "server working directory must be a real directory",
+                ));
+            }
+            let canonical = std::fs::canonicalize(raw_dir)
+                .map_err(|e| SupervisorError::io(format!("canonicalize cwd: {e}")))?;
+            let allowed = self.roots.iter().chain(self.allowlist.iter()).any(|root| {
+                std::fs::canonicalize(root)
+                    .map(|r| canonical.starts_with(&r))
+                    .unwrap_or(false)
+            });
+            if !allowed {
+                return Err(SupervisorError::invalid(
+                    "server working directory escapes configured roots",
+                ));
+            }
+            return Ok(canonical);
+        }
         let root = self.canonical_server_root()?;
         let raw_dir = self.server_root.join(server_id);
         std::fs::create_dir_all(&raw_dir)
@@ -522,7 +595,7 @@ impl ProcessSupervisor {
         }
         guard.stdin = None;
         let exited = match guard.child.as_mut() {
-            Some(child) => wait_bounded(child, STOP_TIMEOUT),
+            Some(child) => wait_bounded(child, self.stop_timeout),
             None => true,
         };
         if !exited {
@@ -677,6 +750,7 @@ fn write_stdin_line(slot: &mut ServerSlot, line: &str) -> Result<(), SupervisorE
 fn build_command(binary: &Path, cwd: &Path) -> Command {
     let mut cmd = Command::new(binary);
     // Fixed argv only: no shell, no user-supplied arguments.
+    cmd.arg("--dir").arg(cwd).arg("run");
     cmd.current_dir(cwd);
     cmd.env_clear();
     cmd.env("PATH", "/usr/bin:/bin");

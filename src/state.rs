@@ -85,6 +85,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(cfg: Config, build_hash: &str) -> Result<Arc<Self>, String> {
+        cfg.validate()?;
         let db_path = Path::new(&cfg.data_dir).join("panel.sqlite");
         let store = Arc::new(Store::open(&db_path)?);
         let now = now_ms();
@@ -127,7 +128,7 @@ impl AppState {
                 tailnet_ip: "-".into(),
             }]
         };
-        let servers = if fixtures {
+        let mut servers = if fixtures {
             vec![
                 ServerInfo {
                     server_id: "smp-main".into(),
@@ -160,6 +161,24 @@ impl AppState {
         } else {
             Vec::new()
         };
+        for configured in &cfg.servers {
+            if servers.iter().any(|s| s.server_id == configured.id) {
+                continue;
+            }
+            servers.push(ServerInfo {
+                server_id: configured.id.clone(),
+                node_id: if fixtures {
+                    "pc-fixe".into()
+                } else {
+                    "local".into()
+                },
+                label: configured.name.clone(),
+                status: "stopped".into(),
+                version: "sunrise-server".into(),
+                online_players: 0,
+                max_players: 0,
+            });
+        }
 
         let collector = HostCollector::default();
         let runtime = Runtime {
@@ -351,6 +370,13 @@ impl AppState {
             let _ = std::fs::create_dir_all(&server_root);
             let _ = std::fs::create_dir_all(&config_root);
             engine.configure_roots(server_root, config_root);
+            let mut server_dirs = HashMap::new();
+            for configured in &state.cfg.servers {
+                if let Ok(canon) = std::fs::canonicalize(&configured.dir) {
+                    server_dirs.insert(configured.id.clone(), canon);
+                }
+            }
+            engine.configure_server_dirs(server_dirs);
             engine.configure_supervisor(state.supervisor.clone());
             engine.configure_catalog(state.catalog.clone());
             let mut rp_hosts: Vec<String> = Vec::new();
@@ -645,6 +671,24 @@ impl AppState {
 
     pub fn server(&self, id: &str) -> Option<&ServerInfo> {
         self.servers.iter().find(|s| s.server_id == id)
+    }
+
+    pub fn configured_server(&self, id: &str) -> Option<&crate::config::ServerConfig> {
+        self.cfg.servers.iter().find(|s| s.id == id)
+    }
+
+    pub fn server_dir(&self, id: &str) -> std::path::PathBuf {
+        if let Some(configured) = self.configured_server(id) {
+            return std::path::PathBuf::from(&configured.dir);
+        }
+        self.server_data_root().join(id)
+    }
+
+    pub fn server_config_root(&self, id: &str) -> std::path::PathBuf {
+        if let Some(configured) = self.configured_server(id) {
+            return std::path::PathBuf::from(&configured.dir);
+        }
+        self.config_root()
     }
 
     pub fn node(&self, id: &str) -> Option<&NodeInfo> {

@@ -1004,11 +1004,11 @@ async fn g1_offline_smod_verified_and_atomic_provision_with_scoped_admin_token()
 
     // All expected files exist with safe modes.
     for rel in [
-        "sunrise-server.toml",
+        "server.toml",
         "server.properties",
         "panel.toml",
         "data/panel.sqlite",
-        "plugins/test-mod.smod",
+        "sunrise-mods/test-mod.smod",
         "start-sunrise.sh",
         "start-sunrise.bat",
     ] {
@@ -1086,7 +1086,7 @@ async fn g1_offline_smod_verified_and_atomic_provision_with_scoped_admin_token()
     }
     assert!(!scan_plaintext(&target, &admin_token));
     assert_eq!(
-        std::fs::read(target.join("plugins/test-mod.smod")).unwrap(),
+        std::fs::read(target.join("sunrise-mods/test-mod.smod")).unwrap(),
         artifact
     );
 
@@ -1096,16 +1096,29 @@ async fn g1_offline_smod_verified_and_atomic_provision_with_scoped_admin_token()
     assert!(props.contains("max-players=15"));
     assert!(props.contains("level-name=overworld"));
     assert!(props.contains("level-seed=12345"));
-    let sunrise_toml: toml::Value =
-        toml::from_str(&std::fs::read_to_string(target.join("sunrise-server.toml")).unwrap())
-            .unwrap();
-    let plugins = sunrise_toml["plugins"].as_array().unwrap();
-    assert_eq!(plugins.len(), 1);
-    assert_eq!(plugins[0]["id"].as_str(), Some("test-mod"));
+    let server_toml: toml::Value =
+        toml::from_str(&std::fs::read_to_string(target.join("server.toml")).unwrap()).unwrap();
+    assert_eq!(
+        server_toml["server"]["motd"].as_str(),
+        Some("My Sunrise Server")
+    );
+    assert_eq!(server_toml["server"]["port"].as_integer(), Some(25565));
+    assert_eq!(server_toml["world"]["name"].as_str(), Some("overworld"));
+    assert_eq!(server_toml["world"]["seed"].as_str(), Some("12345"));
+    assert!(server_toml["properties"].is_table());
+    assert!(server_toml["engine"].is_table());
     let panel_toml: toml::Value =
         toml::from_str(&std::fs::read_to_string(target.join("panel.toml")).unwrap()).unwrap();
     assert_eq!(panel_toml["bind"].as_str(), Some("127.0.0.1:8130"));
     assert_eq!(panel_toml["dev_mode"].as_bool(), Some(false));
+    let configured_servers = panel_toml["servers"].as_array().unwrap();
+    assert_eq!(configured_servers.len(), 1);
+    assert_eq!(
+        configured_servers[0]["id"].as_str(),
+        Some("my-sunrise-server")
+    );
+    assert_eq!(configured_servers[0]["dir"].as_str(), Some("."));
+    assert_eq!(configured_servers[0]["port"].as_integer(), Some(25565));
 
     let sh = std::fs::read_to_string(target.join("start-sunrise.sh")).unwrap();
     let bat = std::fs::read_to_string(target.join("start-sunrise.bat")).unwrap();
@@ -1142,7 +1155,7 @@ async fn g1_offline_smod_verified_and_atomic_provision_with_scoped_admin_token()
         std::fs::read(existing.join("sentinel.txt")).unwrap(),
         b"keep me"
     );
-    assert!(!existing.join("sunrise-server.toml").exists());
+    assert!(!existing.join("server.toml").exists());
 }
 
 #[tokio::test]
@@ -1386,7 +1399,7 @@ fn g1_atomic_provision_deterministic_rollback_and_no_overwrite() {
     let dir = TempDir::new("g1-atomic");
     let files = vec![
         ProvisionFile {
-            path: "sunrise-server.toml".into(),
+            path: "server.toml".into(),
             bytes: b"schema = 1\n".to_vec(),
             mode: 0o644,
         },
@@ -1680,7 +1693,7 @@ async fn g1_parent_dir_folder_name_join_validation_and_existing_error() {
     .await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["target_dir"], empty.display().to_string());
-    assert!(empty.join("sunrise-server.toml").is_file());
+    assert!(empty.join("server.toml").is_file());
     assert!(empty.join("data").join("panel.sqlite").is_file());
 }
 
@@ -1899,6 +1912,7 @@ fn g1_start_script_missing_server_guides_and_falls_back_to_panel() {
     assert!(sh.contains("sunrise-server"));
     assert!(sh.contains("sunrise-starter"));
     assert!(sh.contains("sunrise-panel serve --data-dir"));
+    assert!(sh.contains("--dir \"$DIR\" run"));
     assert!(bat.contains("Sunrise server binary was not found"));
     assert!(bat.contains("sunrise-starter"));
     assert!(bat.contains("sunrise-panel.exe serve"));
@@ -1945,7 +1959,7 @@ fn g1_start_script_missing_server_guides_and_falls_back_to_panel() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("Found sunrise-panel"), "{stdout}");
     assert!(stdout.contains("serve --data-dir"), "{stdout}");
-    assert!(stdout.contains("127.0.0.1:8787"), "{stdout}");
+    assert!(stdout.contains("127.0.0.1:8130"), "{stdout}");
 
     // A server binary next to the script launches the server with a panel hint.
     let server_dir = dir.0.join("server-present");
@@ -1970,7 +1984,7 @@ fn g1_start_script_missing_server_guides_and_falls_back_to_panel() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("Launch the panel separately"), "{stdout}");
     assert!(
-        stdout.contains("server args: --config sunrise-server.toml"),
+        stdout.contains(&format!("server args: --dir {} run", server_dir.display())),
         "{stdout}"
     );
 }

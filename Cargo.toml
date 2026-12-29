@@ -1,9 +1,9 @@
 [package]
 name = "sunrise-panel"
-version = "0.1.1"
+version = "0.2.3"
 edition = "2024"
 license = "PolyForm-Shield-1.0.0"
-description = "Read-only control-plane observability panel for self-hosted Sunrise Minecraft networks"
+description = "Control-plane panel for self-hosted Sunrise Minecraft networks"
 publish = false
 
 [[bin]]

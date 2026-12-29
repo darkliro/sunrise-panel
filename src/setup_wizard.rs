@@ -24,7 +24,7 @@ use subtle::ConstantTimeEq;
 
 use crate::archive::{self, ArchiveError};
 use crate::catalog::{CatalogClient, OfficialCatalog};
-use crate::config::Config;
+use crate::config::{Config, ServerConfig};
 use crate::files::FileJail;
 use crate::html::esc;
 use crate::mods::{self, CatalogPlugin, PinnedCatalog, is_sha256_hex};
@@ -3220,7 +3220,7 @@ fn render_summary_html(result: &ProvisionResult) -> String {
         .join("");
     let launch_command = match result.panel_url.as_deref() {
         Some(_) => format!(
-            "Start the panel with <code>cd {target_esc} &amp;&amp; sunrise-panel serve --data-dir \"{target_esc}/data\" --bind 127.0.0.1:8787</code> (or your configured panel port) and sign in with the owner token."
+            "Start the panel with <code>cd {target_esc} &amp;&amp; sunrise-panel serve --config \"{target_esc}/panel.toml\"</code> and sign in with the owner token."
         ),
         None => format!(
             "Place the <code>sunrise-server</code> binary in <code>{target_esc}</code> (or install it on PATH), then run <code>./start-sunrise.sh</code>."
@@ -3238,7 +3238,7 @@ fn render_summary_html(result: &ProvisionResult) -> String {
          <div class=\"summary-grid\">{launch_card}{admin_card}</div>\
          <section class=\"card next-steps\"><h2>Next Steps</h2><ol>\
          <li>{launch_command}</li>\
-         <li>Open <code>sunrise-server.toml</code> and <code>server.properties</code> in <code>{target_esc}</code> to review the generated configuration.</li>\
+         <li>Open <code>server.toml</code> and <code>server.properties</code> in <code>{target_esc}</code> to review the generated configuration.</li>\
          <li>Launch the server with <code>./start-sunrise.sh</code> or <code>start-sunrise.bat</code>; if the server binary is missing, the script explains how to add it or starts the panel instead.</li>\
          </ol></section>\
          <section class=\"card\"><details class=\"files-details\"><summary>Provisioned files ({file_count})</summary>\
@@ -3520,7 +3520,33 @@ fn build_server_properties(world: &StoredWorld, cfg: &Step4Config) -> Result<Str
     Ok(doc.apply_changes(&changes).render())
 }
 
+fn server_id_from_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        out.push_str("server");
+    }
+    out.truncate(64);
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
 fn build_panel_toml(cfg: &Step4Config, tailscale_socket: &str) -> Result<String, WizardError> {
+    let server_id = server_id_from_name(&cfg.server_name);
     let config = Config {
         bind: format!("127.0.0.1:{}", cfg.panel_port),
         data_dir: "data".into(),
@@ -3541,35 +3567,151 @@ fn build_panel_toml(cfg: &Step4Config, tailscale_socket: &str) -> Result<String,
         resourcepack_external_hosts: Vec::new(),
         catalog_online: true,
         server_binaries: std::collections::BTreeMap::new(),
-        server_binary_allowlist: Vec::new(),
+        server_binary_allowlist: vec![".".into()],
+        stop_timeout_secs: 120,
+        servers: vec![ServerConfig {
+            id: server_id,
+            name: cfg.server_name.clone(),
+            dir: ".".into(),
+            binary: None,
+            api_url: None,
+            api_token_file: None,
+            port: Some(cfg.port),
+        }],
     };
     toml::to_string(&config)
         .map_err(|e| WizardError::internal(format!("serialize panel.toml: {e}")))
 }
 
-fn build_sunrise_server_toml(cfg: &Step4Config, plugins: &[CatalogPlugin]) -> String {
-    let mut out = String::new();
-    out.push_str("schema = 1\n\n[server]\nversion = \"v0.9.0\"\nchannel = \"pinned\"\ncommit = \"608da278572b173ce8ad16035da8e1691347cd08\"\nminecraft = \"26.3\"\ntarget = \"x86_64-unknown-linux-gnu\"\nprofile = \"server\"\ngame_files = \"owner-supplied\"\n\n");
-    out.push_str("[bridge]\nversion = \"0.9.1\"\nsdk = \"8.2.0\"\nsource = \"release\"\ncommit = \"\"\nsha256 = \"9063597b7b9c19582f4d2bbc321062c6ef896b8128df78af523c2014dc0327ad\"\nenabled = true\n\n");
-    for plugin in plugins {
-        out.push_str(&format!(
-            "[[plugins]]\nid = \"{}\"\nversion = \"{}\"\nsource = \"catalog\"\nsha256 = \"{}\"\ncommit = \"\"\nenabled = true\n\n",
-            plugin.manifest_id(), plugin.version, plugin.sha256
-        ));
-    }
-    out.push_str("[panel]\n");
-    out.push_str(&format!("include = {}\n", cfg.panel_enabled));
-    out.push_str(&format!(
-        "version = \"{VERSION}\"\nprofile = \"web+pwa\"\nbind = \"127.0.0.1:{}\"\ntls = \"{}\"\nallow_public = false\n\n",
-        cfg.panel_port,
-        if cfg.panel_auth_mode == PanelAuthMode::Tailscale {
-            "tailscale"
-        } else {
-            "loopback"
+fn build_server_toml(world: &StoredWorld, cfg: &Step4Config) -> Result<String, WizardError> {
+    let base = world.base_properties().unwrap_or(DEFAULT_SERVER_PROPERTIES);
+    let doc = PropertiesDoc::parse(base);
+    let level_name = world.level_name();
+    validate_display_name(level_name, "world name")?;
+    validate_display_name(&cfg.server_name, "server name")?;
+    let prop_bool = |key: &str, default: bool| {
+        doc.get(key)
+            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(default)
+    };
+    let prop_u32 = |key: &str, default: u32| {
+        doc.get(key)
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(default)
+    };
+    let prop_string = |key: &str, default: &str| {
+        doc.get(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| default.to_string())
+    };
+    let (seed, game_mode, difficulty) = match world {
+        StoredWorld::New {
+            seed,
+            gamemode,
+            difficulty,
+            ..
+        } => (seed.clone(), gamemode.clone(), difficulty.clone()),
+        _ => (
+            doc.get("level-seed").unwrap_or_default(),
+            prop_string("gamemode", "survival"),
+            prop_string("difficulty", "normal"),
+        ),
+    };
+    let mut server = toml::map::Map::new();
+    server.insert("motd".into(), toml::Value::String(cfg.server_name.clone()));
+    server.insert("port".into(), toml::Value::Integer(cfg.port as i64));
+    server.insert(
+        "max_players".into(),
+        toml::Value::Integer(cfg.max_players as i64),
+    );
+    server.insert("online_mode".into(), toml::Value::Boolean(cfg.online_mode));
+    server.insert(
+        "whitelist".into(),
+        toml::Value::Boolean(prop_bool("white-list", false)),
+    );
+    server.insert(
+        "enforce_whitelist".into(),
+        toml::Value::Boolean(prop_bool("enforce-whitelist", false)),
+    );
+    server.insert(
+        "view_distance".into(),
+        toml::Value::Integer(prop_u32("view-distance", 10) as i64),
+    );
+    server.insert(
+        "simulation_distance".into(),
+        toml::Value::Integer(prop_u32("simulation-distance", 10) as i64),
+    );
+    let bind = doc
+        .get("server-ip")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    server.insert("bind".into(), toml::Value::String(bind));
+
+    let mut world_tbl = toml::map::Map::new();
+    world_tbl.insert("name".into(), toml::Value::String(level_name.to_string()));
+    world_tbl.insert("seed".into(), toml::Value::String(seed));
+    world_tbl.insert("game_mode".into(), toml::Value::String(game_mode));
+    world_tbl.insert("difficulty".into(), toml::Value::String(difficulty));
+    world_tbl.insert(
+        "hardcore".into(),
+        toml::Value::Boolean(prop_bool("hardcore", false)),
+    );
+
+    let typed = [
+        "motd",
+        "server-port",
+        "server-ip",
+        "max-players",
+        "online-mode",
+        "white-list",
+        "enforce-whitelist",
+        "view-distance",
+        "simulation-distance",
+        "level-name",
+        "level-seed",
+        "gamemode",
+        "difficulty",
+        "hardcore",
+    ];
+    let mut props = toml::map::Map::new();
+    for line in base.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+            continue;
         }
-    ));
-    out.push_str("[security]\nrequire_signatures = true\nrequire_sha256 = true\nallow_wasm = false\nprovenance = \"github-oidc\"\nsbom = true\nsigners = [\"ed25519:REPLACE_WITH_TRUSTED_RELEASE_SIGNER\"]\noffline = false\n");
-    out
+        let Some((key, value)) = trimmed.split_once('=').or_else(|| trimmed.split_once(':')) else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty() || typed.contains(&key) || props.contains_key(key) {
+            continue;
+        }
+        let parsed = if value.eq_ignore_ascii_case("true") {
+            toml::Value::Boolean(true)
+        } else if value.eq_ignore_ascii_case("false") {
+            toml::Value::Boolean(false)
+        } else if let Ok(n) = value.parse::<i64>() {
+            toml::Value::Integer(n)
+        } else {
+            toml::Value::String(value.to_string())
+        };
+        props.insert(key.to_string(), parsed);
+    }
+
+    let mut engine = toml::map::Map::new();
+    engine.insert("path".into(), toml::Value::String(String::new()));
+    engine.insert("resources".into(), toml::Value::String(String::new()));
+    engine.insert("restart_on_crash".into(), toml::Value::Boolean(true));
+
+    let mut root = toml::map::Map::new();
+    root.insert("server".into(), toml::Value::Table(server));
+    root.insert("world".into(), toml::Value::Table(world_tbl));
+    root.insert("properties".into(), toml::Value::Table(props));
+    root.insert("engine".into(), toml::Value::Table(engine));
+    toml::to_string(&toml::Value::Table(root))
+        .map_err(|e| WizardError::internal(format!("serialize server.toml: {e}")))
 }
 
 pub fn render_start_scripts(
@@ -3577,41 +3719,63 @@ pub fn render_start_scripts(
     server_name: &str,
     world_name: &str,
 ) -> Result<(String, String), WizardError> {
+    render_start_scripts_with_port(target, server_name, world_name, 8130)
+}
+
+pub fn render_start_scripts_with_port(
+    target: &Path,
+    server_name: &str,
+    world_name: &str,
+    panel_port: u16,
+) -> Result<(String, String), WizardError> {
+    if panel_port == 0 {
+        return Err(WizardError::bad_request(
+            "invalid_value",
+            "panel port must be 1..=65535",
+        ));
+    }
     let target_str = target
         .to_str()
         .ok_or_else(|| WizardError::bad_request("invalid_target", "target path is not UTF-8"))?;
     validate_script_safe(target_str, "target directory")?;
     validate_display_name(server_name, "server name")?;
     validate_display_name(world_name, "world name")?;
+    let panel_port_str = panel_port.to_string();
     let sh_template = r##"#!/usr/bin/env bash
 set -euo pipefail
 cd "__TARGET__"
 DIR="$(pwd)"
-WORLD="__WORLD__"
-SERVER_NAME="__NAME__"
 panel_note() {
   if [ -f "$DIR/panel.toml" ]; then
-    echo "Launch the panel separately (if installed): sunrise-panel serve --data-dir \"$DIR/data\" --bind 127.0.0.1:8787"
+    echo "Launch the panel separately (if installed): sunrise-panel serve --config \"$DIR/panel.toml\""
   fi
 }
 if [ -x "$DIR/sunrise-server" ]; then
   panel_note
-  exec "$DIR/sunrise-server" --config "sunrise-server.toml" --data-dir "data" --world "$WORLD" --name "$SERVER_NAME"
+  exec "$DIR/sunrise-server" --dir "$DIR" run
 fi
 if command -v sunrise-server >/dev/null 2>&1; then
   panel_note
-  exec sunrise-server --config "sunrise-server.toml" --data-dir "data" --world "$WORLD" --name "$SERVER_NAME"
+  exec sunrise-server --dir "$DIR" run
 fi
 echo "Sunrise server binary was not found."
 echo "Expected: $DIR/sunrise-server (or sunrise-server on PATH)."
 echo "Place the sunrise-server binary in $DIR, or build/install it with sunrise-starter."
 if [ -x "$DIR/sunrise-panel" ]; then
-  echo "Found sunrise-panel; starting it instead: $DIR/sunrise-panel serve --data-dir \"$DIR/data\" --bind 127.0.0.1:8787"
-  exec "$DIR/sunrise-panel" serve --data-dir "$DIR/data" --bind 127.0.0.1:8787
+  if [ -f "$DIR/panel.toml" ]; then
+    echo "Found sunrise-panel; starting it instead: $DIR/sunrise-panel serve --config \"$DIR/panel.toml\""
+    exec "$DIR/sunrise-panel" serve --config "$DIR/panel.toml"
+  fi
+  echo "Found sunrise-panel; starting it instead: $DIR/sunrise-panel serve --data-dir \"$DIR/data\" --bind 127.0.0.1:__PANEL_PORT__"
+  exec "$DIR/sunrise-panel" serve --data-dir "$DIR/data" --bind "127.0.0.1:__PANEL_PORT__"
 fi
 if command -v sunrise-panel >/dev/null 2>&1; then
-  echo "Found sunrise-panel on PATH; starting it instead: sunrise-panel serve --data-dir \"$DIR/data\" --bind 127.0.0.1:8787"
-  exec sunrise-panel serve --data-dir "$DIR/data" --bind 127.0.0.1:8787
+  if [ -f "$DIR/panel.toml" ]; then
+    echo "Found sunrise-panel on PATH; starting it instead: sunrise-panel serve --config \"$DIR/panel.toml\""
+    exec sunrise-panel serve --config "$DIR/panel.toml"
+  fi
+  echo "Found sunrise-panel on PATH; starting it instead: sunrise-panel serve --data-dir \"$DIR/data\" --bind 127.0.0.1:__PANEL_PORT__"
+  exec sunrise-panel serve --data-dir "$DIR/data" --bind "127.0.0.1:__PANEL_PORT__"
 fi
 echo "sunrise-panel was not found either. Install sunrise-panel or place it next to this script."
 exit 1
@@ -3622,43 +3786,51 @@ cd /d "__TARGET__"
 set "DIR=%~dp0"
 if exist "%DIR%sunrise-server.exe" (
   call :panel_note
-  "%DIR%sunrise-server.exe" --config "sunrise-server.toml" --data-dir "data" --world "__WORLD__" --name "__NAME__"
+  "%DIR%sunrise-server.exe" --dir "%DIR%" run
   exit /b %errorlevel%
 )
 where sunrise-server.exe >nul 2>nul
 if not errorlevel 1 (
   call :panel_note
-  sunrise-server.exe --config "sunrise-server.toml" --data-dir "data" --world "__WORLD__" --name "__NAME__"
+  sunrise-server.exe --dir "%DIR%" run
   exit /b %errorlevel%
 )
 echo Sunrise server binary was not found.
 echo Expected: "%DIR%sunrise-server.exe" (or sunrise-server.exe on PATH).
 echo Place the sunrise-server.exe binary in "%DIR%", or build/install it with sunrise-starter.
 if exist "%DIR%sunrise-panel.exe" (
+  if exist "%DIR%panel.toml" (
+    echo Found sunrise-panel; starting it instead...
+    "%DIR%sunrise-panel.exe" serve --config "%DIR%panel.toml"
+    exit /b %errorlevel%
+  )
   echo Found sunrise-panel; starting it instead...
-  "%DIR%sunrise-panel.exe" serve --data-dir "%DIR%data" --bind 127.0.0.1:8787
+  "%DIR%sunrise-panel.exe" serve --data-dir "%DIR%data" --bind "127.0.0.1:__PANEL_PORT__"
   exit /b %errorlevel%
 )
 where sunrise-panel.exe >nul 2>nul
 if not errorlevel 1 (
+  if exist "%DIR%panel.toml" (
+    echo Found sunrise-panel on PATH; starting it instead...
+    sunrise-panel.exe serve --config "%DIR%panel.toml"
+    exit /b %errorlevel%
+  )
   echo Found sunrise-panel on PATH; starting it instead...
-  sunrise-panel.exe serve --data-dir "%DIR%data" --bind 127.0.0.1:8787
+  sunrise-panel.exe serve --data-dir "%DIR%data" --bind "127.0.0.1:__PANEL_PORT__"
   exit /b %errorlevel%
 )
 echo sunrise-panel was not found either. Install sunrise-panel or place it next to this script.
 exit /b 1
 :panel_note
-if exist "%DIR%panel.toml" echo Launch the panel separately (if installed): sunrise-panel serve --data-dir "%DIR%data" --bind 127.0.0.1:8787
+if exist "%DIR%panel.toml" echo Launch the panel separately (if installed): sunrise-panel serve --config "%DIR%panel.toml"
 exit /b 0
 "#;
     let sh = sh_template
         .replace("__TARGET__", target_str)
-        .replace("__WORLD__", world_name)
-        .replace("__NAME__", server_name);
+        .replace("__PANEL_PORT__", &panel_port_str);
     let bat = bat_template
         .replace("__TARGET__", target_str)
-        .replace("__WORLD__", world_name)
-        .replace("__NAME__", server_name)
+        .replace("__PANEL_PORT__", &panel_port_str)
         .replace('\n', "\r\n");
     Ok((sh, bat))
 }
@@ -4165,12 +4337,13 @@ fn provision_with_progress(
         let bytes = load_smod_artifact(w, plugin, &mut |phase| {
             progress(pct, counter, phase);
         })?;
-        smod_files.push((format!("plugins/{}.smod", plugin.manifest_id()), bytes));
+        smod_files.push((format!("sunrise-mods/{}.smod", plugin.manifest_id()), bytes));
     }
     progress(60, None, "Rendering configuration files...");
     let properties = build_server_properties(world, cfg)?;
-    let sunrise_toml = build_sunrise_server_toml(cfg, &selected_plugins);
-    let (sh, bat) = render_start_scripts(target, &cfg.server_name, level_name)?;
+    let server_toml = build_server_toml(world, cfg)?;
+    let (sh, bat) =
+        render_start_scripts_with_port(target, &cfg.server_name, level_name, cfg.panel_port)?;
     let panel_toml = if cfg.panel_enabled {
         Some(build_panel_toml(cfg, &w.options.tailscale_socket)?)
     } else {
@@ -4179,8 +4352,8 @@ fn provision_with_progress(
 
     let mut files: Vec<ProvisionFile> = Vec::new();
     files.push(ProvisionFile {
-        path: "sunrise-server.toml".into(),
-        bytes: sunrise_toml.into_bytes(),
+        path: "server.toml".into(),
+        bytes: server_toml.into_bytes(),
         mode: 0o644,
     });
     files.push(ProvisionFile {

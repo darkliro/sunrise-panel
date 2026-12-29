@@ -248,6 +248,7 @@ fn j2_supervisor_start_stdin_ring_stdout_graceful_stop_kill_and_double_start_gua
     let mut cfg2 = cfg.clone();
     cfg2.server_binaries
         .insert("smp-main".into(), stubborn.display().to_string());
+    cfg2.stop_timeout_secs = 1;
     let (_s2, sup2) = supervisor(&cfg2, &dir);
     sup2.start("smp-main").unwrap();
     assert!(wait_until(Duration::from_secs(3), || {

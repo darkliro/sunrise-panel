@@ -104,7 +104,7 @@ pub const ROUTE_TABLE: &[(&str, &str)] = &[
     ("GET", "/static/icon.svg"),
 ];
 
-/// Guard proving the E1a read-only build has no mutation service reachable.
+/// Guard code returned when the generic HTTP surface rejects non-typed mutations.
 pub fn mutation_surface_closed() -> &'static str {
     "read_only_mode"
 }
@@ -359,7 +359,10 @@ async fn security_headers(
         HeaderValue::from_static("same-origin"),
     );
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));
-    h.insert("x-sunrise-read-only", HeaderValue::from_static("E1a"));
+    h.insert(
+        "x-sunrise-panel-version",
+        HeaderValue::from_static(crate::VERSION),
+    );
     if !h.contains_key(CACHE_CONTROL) {
         h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
@@ -1744,7 +1747,7 @@ async fn api_server_files_list(
     {
         return res;
     }
-    let root = state.server_data_root().join(&server_id);
+    let root = state.server_dir(&server_id);
     let _ = std::fs::create_dir_all(&root);
     let jail = match FileJail::open(&root) {
         Ok(j) => j,
@@ -1788,7 +1791,7 @@ async fn api_server_files_read(
     {
         return res;
     }
-    let root = state.server_data_root().join(&server_id);
+    let root = state.server_dir(&server_id);
     let _ = std::fs::create_dir_all(&root);
     let jail = match FileJail::open(&root) {
         Ok(j) => j,
@@ -2551,7 +2554,7 @@ fn files_content_at(root: &std::path::Path) -> String {
 }
 
 fn legacy_files_root(state: &AppState) -> std::path::PathBuf {
-    state.server_data_root().join("smp-main")
+    state.server_dir("smp-main")
 }
 
 fn files_content(state: &AppState) -> String {
@@ -2595,7 +2598,7 @@ async fn server_files_page(
     if !can_at_server(&state, &principal, Permission::PanelFilesRead, &server_id) {
         return forbidden_page(&state, &identity, "panel.files.read is required");
     }
-    let root = state.server_data_root().join(&server_id);
+    let root = state.server_dir(&server_id);
     let _ = std::fs::create_dir_all(&root);
     let rows = files_content_at(&root);
     let can_write = can_at_server(&state, &principal, Permission::PanelFilesWrite, &server_id);
@@ -6100,10 +6103,7 @@ fn detect_lan_ipv4() -> Option<Ipv4Addr> {
 }
 
 fn server_port_from_properties(state: &AppState, server_id: &str) -> u16 {
-    let path = state
-        .server_data_root()
-        .join(server_id)
-        .join("server.properties");
+    let path = state.server_dir(server_id).join("server.properties");
     let Ok(meta) = std::fs::symlink_metadata(&path) else {
         return 25565;
     };

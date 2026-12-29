@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sunrise_panel::alerts::{AlertPayload, deliver_all};
-use sunrise_panel::config::{Config, validate_bind};
+use sunrise_panel::config::{Config, ServerConfig, validate_bind, validate_server_id};
 use sunrise_panel::rbac::Role;
 use sunrise_panel::routes;
 use sunrise_panel::state::AppState;
@@ -29,11 +29,15 @@ USAGE:
   sunrise-panel alert test [--data-dir DIR] [--config FILE]
   sunrise-panel import-panel --file FILE [--data-dir DIR] [--config FILE]
   sunrise-panel doctor [--data-dir DIR] [--config FILE]
+  sunrise-panel server add --config FILE --id ID --name NAME --dir DIR
+                           [--binary PATH] [--api-url URL] [--api-token-file PATH]
+                           [--port PORT]
   sunrise-panel setup [--bind 127.0.0.1:PORT] [--work-dir DIR] [--output DIR]
                       [--offline-catalog DIR] [--catalog FILE] [--offline]
   sunrise-panel version
 
-All HTTP routes are GET/HEAD only; every POST/PUT/PATCH/DELETE fails closed.
+Mutations are limited to typed authenticated, RBAC, CSRF and step-up checked routes.
+Configured [[servers]] in panel.toml are loaded without --fixtures.
 "
 }
 
@@ -147,8 +151,8 @@ fn run(raw: Vec<String>) -> Result<(), String> {
     }
     // Allow --config to appear before or after the command.
     let pre_config = take_opt(&mut args, "--config");
-    let mut cfg = match pre_config {
-        Some(p) => Config::load(&p)?,
+    let mut cfg = match pre_config.as_deref() {
+        Some(p) => Config::load(p)?,
         None if std::path::Path::new("panel.toml").exists() => Config::load("panel.toml")?,
         None => Config::default(),
     };
@@ -329,8 +333,7 @@ fn run(raw: Vec<String>) -> Result<(), String> {
             ensure_no_extra(&args)?;
             let payload = AlertPayload {
                 title: "Sunrise panel alert test".into(),
-                body: "Test notification from sunrise-panel (read-only). No secrets are included."
-                    .into(),
+                body: "Test notification from sunrise-panel. No secrets are included.".into(),
                 severity: "warn".into(),
                 source: "sunrise-panel alert test".into(),
                 ts_ms: now_ms(),
@@ -386,6 +389,44 @@ fn run(raw: Vec<String>) -> Result<(), String> {
             );
             Ok(())
         }
+        "server" => {
+            if args.is_empty() {
+                return Err("server subcommand required: add".into());
+            }
+            let sub = args.remove(0);
+            match sub.as_str() {
+                "add" => {
+                    let id = take_opt(&mut args, "--id").ok_or("--id ID is required")?;
+                    let name = take_opt(&mut args, "--name").ok_or("--name NAME is required")?;
+                    let dir = take_opt(&mut args, "--dir").ok_or("--dir DIR is required")?;
+                    let binary = take_opt(&mut args, "--binary");
+                    let api_url = take_opt(&mut args, "--api-url");
+                    let api_token_file = take_opt(&mut args, "--api-token-file");
+                    let port = match take_opt(&mut args, "--port") {
+                        Some(raw) => Some(
+                            raw.parse::<u16>()
+                                .map_err(|_| "--port must be 1..=65535".to_string())?,
+                        ),
+                        None => None,
+                    };
+                    ensure_no_extra(&args)?;
+                    cli_server_add(
+                        pre_config.as_deref(),
+                        ServerConfig {
+                            id,
+                            name,
+                            dir,
+                            binary,
+                            api_url,
+                            api_token_file,
+                            port,
+                        },
+                    )?;
+                    Ok(())
+                }
+                other => Err(format!("unknown server subcommand {other}")),
+            }
+        }
         "doctor" => {
             apply_common(&mut args, &mut cfg);
             ensure_no_extra(&args)?;
@@ -393,30 +434,163 @@ fn run(raw: Vec<String>) -> Result<(), String> {
             let tokens = store.list_tokens().len();
             let snaps = store.list_snapshots().len();
             let chain = store.verify_audit_chain();
-            println!(
-                "sunrise-panel {VERSION} read-only doctor (build {})",
-                build_hash()
-            );
+            println!("sunrise-panel {VERSION} doctor (build {})", build_hash());
             println!("data dir: {}", cfg.data_dir);
             println!("storage: {} (SQLite WAL, page cache 8 MiB)", store.path());
-            println!("read-only tokens: {tokens}");
+            println!("tokens: {tokens}");
             println!("panel snapshots: {snaps}");
             match chain {
                 Ok(n) => println!("audit chain: ok ({n} events verified)"),
                 Err(e) => println!("audit chain: BROKEN ({e})"),
             }
-            println!(
-                "routes: {} GET-only entries; mutating methods: 0",
-                routes::ROUTE_TABLE.len()
-            );
+            println!("route inventory entries: {}", routes::ROUTE_TABLE.len());
             println!(
                 "bind: {} (dev_mode={}, fixtures={})",
                 cfg.bind, cfg.dev_mode, cfg.fixtures
             );
+            println!("configured servers: {}", cfg.servers.len());
+            cfg.validate_servers()?;
+            for server in &cfg.servers {
+                let binary = server
+                    .binary
+                    .as_deref()
+                    .map(|b| format!("binary={b}"))
+                    .unwrap_or_else(|| "binary=auto".into());
+                let api = server
+                    .api_url
+                    .as_deref()
+                    .map(|u| format!(" api_url={u}"))
+                    .unwrap_or_default();
+                let token = server
+                    .api_token_file
+                    .as_deref()
+                    .map(|t| format!(" api_token_file={t}"))
+                    .unwrap_or_default();
+                println!(
+                    "server {}: ok name={} dir={} {binary}{api}{token}",
+                    server.id, server.name, server.dir
+                );
+            }
             Ok(())
         }
         other => Err(format!("unknown command {other}; see sunrise-panel --help")),
     }
+}
+
+fn cli_server_add(config_path: Option<&str>, entry: ServerConfig) -> Result<(), String> {
+    let config_path = config_path.ok_or("--config FILE is required for server add")?;
+    validate_server_id(&entry.id)?;
+    let name = entry.name.trim().to_string();
+    if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+        return Err("--name must be 1..=128 printable characters".into());
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
+    let resolve_cli_path = |raw: &str| -> Result<String, String> {
+        let p = std::path::Path::new(raw);
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        };
+        let canon = std::fs::canonicalize(&abs)
+            .map_err(|e| format!("path {} not accessible: {e}", abs.display()))?;
+        Ok(canon.to_string_lossy().into_owned())
+    };
+    let dir = resolve_cli_path(&entry.dir)?;
+    let binary = match entry.binary.as_deref() {
+        Some(raw) => Some(resolve_cli_path(raw)?),
+        None => None,
+    };
+    let api_token_file = match entry.api_token_file.as_deref() {
+        Some(raw) => Some(resolve_cli_path(raw)?),
+        None => None,
+    };
+    if let Some(port) = entry.port
+        && port == 0
+    {
+        return Err("--port must be 1..=65535".into());
+    }
+    let raw = match std::fs::read_to_string(config_path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("read config {config_path}: {e}")),
+    };
+    let mut doc: toml::Value = if raw.trim().is_empty() {
+        toml::Value::Table(toml::map::Map::new())
+    } else {
+        toml::from_str(&raw).map_err(|e| format!("parse config {config_path}: {e}"))?
+    };
+    let table = doc
+        .as_table_mut()
+        .ok_or("panel config root must be a TOML table")?;
+    if !table.contains_key("servers") {
+        table.insert("servers".into(), toml::Value::Array(Vec::new()));
+    }
+    let servers = table
+        .get_mut("servers")
+        .and_then(toml::Value::as_array_mut)
+        .ok_or("panel config [[servers]] must be an array of tables")?;
+    if servers.iter().any(|v| {
+        v.get("id")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|id| id == entry.id)
+    }) {
+        return Err(format!("server id {:?} already exists", entry.id));
+    }
+    let added_id = entry.id.clone();
+    let new_entry = ServerConfig {
+        id: entry.id,
+        name,
+        dir,
+        binary,
+        api_url: entry.api_url,
+        api_token_file,
+        port: entry.port,
+    };
+    let value =
+        toml::Value::try_from(&new_entry).map_err(|e| format!("serialize server entry: {e}"))?;
+    servers.push(value);
+    let rendered =
+        toml::to_string(&doc).map_err(|e| format!("serialize config {config_path}: {e}"))?;
+    let mut parsed: Config =
+        toml::from_str(&rendered).map_err(|e| format!("validate config {config_path}: {e}"))?;
+    parsed.resolve_for_config_path(config_path);
+    parsed
+        .validate()
+        .map_err(|e| format!("validate config {config_path}: {e}"))?;
+
+    let path = std::path::Path::new(config_path);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
+    let tmp = parent.join(format!(
+        ".panel.toml.tmp-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::write(&tmp, rendered).map_err(|e| format!("write temp config: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(path)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o777)
+            .filter(|m| *m != 0)
+            .unwrap_or(0o600);
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod temp config: {e}"))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename config: {e}"))?;
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    println!("added server id={added_id} to {config_path}");
+    Ok(())
 }
 
 fn serve(state: Arc<AppState>, bind_addr: SocketAddr) -> Result<(), String> {
@@ -442,8 +616,10 @@ fn serve(state: Arc<AppState>, bind_addr: SocketAddr) -> Result<(), String> {
         });
         let router = routes::app(state.clone());
         println!(
-            "sunrise-panel {VERSION} listening on http://{local} (strictly read-only, dev_mode={}, fixtures={})",
-            state.cfg.dev_mode, state.cfg.fixtures
+            "sunrise-panel {VERSION} listening on http://{local} (dev_mode={}, fixtures={}, servers={})",
+            state.cfg.dev_mode,
+            state.cfg.fixtures,
+            state.cfg.servers.len()
         );
         let _ = std::io::stdout().flush();
         let shutdown = async {
