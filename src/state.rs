@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::FailureLimiter;
+use crate::catalog::CatalogClient;
 use crate::config::Config;
 use crate::doctor::{self, Incident, TimelineHint};
 use crate::fleet::{
@@ -75,6 +76,7 @@ pub struct AppState {
     pub sse_active: AtomicUsize,
     pub tick_seq: AtomicU64,
     pub mutations: Mutex<MutationEngine>,
+    pub catalog: CatalogClient,
     pub auth_limiter: Mutex<FailureLimiter>,
     pub backup_locks: Mutex<HashSet<String>>,
 }
@@ -162,6 +164,11 @@ impl AppState {
             metrics: Mutex::new(HashMap::new()),
             host: Mutex::new(HashMap::new()),
         };
+        let catalog = if cfg.catalog_online {
+            CatalogClient::new()
+        } else {
+            CatalogClient::offline()
+        };
         let mut state = Arc::new(Self {
             cfg,
             store,
@@ -178,6 +185,7 @@ impl AppState {
             sse_active: AtomicUsize::new(0),
             tick_seq: AtomicU64::new(0),
             mutations: Mutex::new(MutationEngine::default()),
+            catalog,
             auth_limiter: Mutex::new(FailureLimiter::new()),
             backup_locks: Mutex::new(HashSet::new()),
         });
@@ -334,6 +342,7 @@ impl AppState {
             let _ = std::fs::create_dir_all(&server_root);
             let _ = std::fs::create_dir_all(&config_root);
             engine.configure_roots(server_root, config_root);
+            engine.configure_catalog(state.catalog.clone());
             let mut rp_hosts: Vec<String> = Vec::new();
             for h in state
                 .cfg

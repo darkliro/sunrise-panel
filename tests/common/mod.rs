@@ -42,6 +42,7 @@ pub fn test_config(dir: &TempDir, dev_mode: bool) -> Config {
         dev_mode,
         fixtures: true,
         tailscale_socket: dir.0.join("no-tailscaled.sock").display().to_string(),
+        catalog_online: false,
         ..Default::default()
     }
 }

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::Principal;
+use crate::catalog::CatalogClient;
 use crate::config_form::{
     self, ConfigFormView, ConfigPatch, ConfigPreview, ConfigSnapshotRecord, ConfigSnapshotSummary,
 };
@@ -336,6 +337,7 @@ pub struct MutationEngine {
     files_root: PathBuf,
     config_root: PathBuf,
     mods: ModsManager,
+    catalog: CatalogClient,
     datapacks: DatapacksManager,
     resourcepacks: ResourcepacksManager,
     assertion_secret: Vec<u8>,
@@ -384,6 +386,7 @@ impl Default for MutationEngine {
             files_root: PathBuf::from("data/server"),
             config_root: PathBuf::from("data/server/config"),
             mods: ModsManager::default(),
+            catalog: CatalogClient::new(),
             datapacks: DatapacksManager::default(),
             resourcepacks: ResourcepacksManager::default(),
             assertion_secret: secret,
@@ -2990,19 +2993,37 @@ impl MutationEngine {
         sha256: &str,
         provided: Option<Vec<u8>>,
     ) -> Result<mods::ModPackage, MutationError> {
-        let plugin = self
-            .mods
-            .verify_catalog_entry(mod_id, sha256)
-            .map_err(mods_error)?;
+        if let Some(pinned) = self.mods.catalog_plugin(mod_id) {
+            let plugin = self
+                .mods
+                .verify_catalog_entry(&pinned.id, sha256)
+                .map_err(mods_error)?;
+            let bytes = self
+                .mods
+                .load_catalog_artifact(&plugin, sha256, provided.as_deref())
+                .map_err(mods_error)?;
+            let (_validated, package) =
+                build_package(bytes, ModProvenance::Catalog).map_err(mods_error)?;
+            if package.mod_id != plugin.canonical_id {
+                return Err(MutationError::invalid(
+                    "artifact manifest id does not match pinned catalog entry",
+                ));
+            }
+            return Ok(package);
+        }
+        let (project, release) = self
+            .catalog
+            .find_release(mod_id, sha256)
+            .map_err(catalog_error)?;
         let bytes = self
-            .mods
-            .load_catalog_artifact(&plugin, sha256, provided.as_deref())
-            .map_err(mods_error)?;
+            .catalog
+            .fetch_release_artifact(&release, provided.as_deref())
+            .map_err(catalog_error)?;
         let (_validated, package) =
             build_package(bytes, ModProvenance::Catalog).map_err(mods_error)?;
-        if package.mod_id != plugin.canonical_id {
+        if mods::canonical_mod_id(&package.mod_id) != mods::canonical_mod_id(&project.mod_id) {
             return Err(MutationError::invalid(
-                "artifact manifest id does not match pinned catalog entry",
+                "artifact manifest id does not match official catalog project",
             ));
         }
         Ok(package)
@@ -5929,6 +5950,10 @@ impl MutationEngine {
         }
     }
 
+    pub fn configure_catalog(&mut self, catalog: CatalogClient) {
+        self.catalog = catalog;
+    }
+
     pub fn set_mod_catalog_path(&mut self, path: Option<PathBuf>) {
         self.mods.set_catalog_path(path);
     }
@@ -8207,6 +8232,18 @@ fn mutation_failure(
             |_| json!({ "schema_version": 1, "code": code.as_str(), "message": message }),
         ),
     }
+}
+
+fn catalog_error(e: crate::catalog::CatalogError) -> MutationError {
+    let code = match e.status {
+        404 => ErrorCode::NotFound,
+        413 => ErrorCode::PayloadTooLarge,
+        409 => ErrorCode::Conflict,
+        429 => ErrorCode::RateLimited,
+        502 => ErrorCode::Internal,
+        _ => ErrorCode::InvalidInput,
+    };
+    MutationError::new(e.status, code, e.message)
 }
 
 fn mods_error(e: ModsError) -> MutationError {

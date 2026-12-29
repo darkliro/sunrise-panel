@@ -383,3 +383,12 @@ button:disabled, .btn:disabled { opacity: .5; cursor: not-allowed; filter: none;
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
 }
+
+.mod-cell { display: flex; align-items: center; gap: 10px; min-width: 180px; }
+.mod-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.mod-icon { width: 32px; height: 32px; border-radius: 8px; flex-shrink: 0; object-fit: cover; background: var(--panel-2); border: 1px solid var(--line); }
+.mod-icon-fallback { display: inline-grid; place-items: center; color: var(--accent-2); font-size: 1rem; }
+.catalog-filter { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 4px 0 10px; }
+.catalog-filter input[type="search"] { flex: 1 1 220px; min-width: 0; }
+.catalog-filter select { flex: 0 1 auto; }
+.catalog-filter button { margin: 0; }

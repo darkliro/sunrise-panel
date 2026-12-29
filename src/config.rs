@@ -20,6 +20,7 @@ pub struct Config {
     pub plugin_catalog_path: Option<String>,
     pub resourcepack_external_fetch: bool,
     pub resourcepack_external_hosts: Vec<String>,
+    pub catalog_online: bool,
 }
 
 impl Default for Config {
@@ -42,6 +43,7 @@ impl Default for Config {
             plugin_catalog_path: None,
             resourcepack_external_fetch: false,
             resourcepack_external_hosts: Vec::new(),
+            catalog_online: true,
         }
     }
 }

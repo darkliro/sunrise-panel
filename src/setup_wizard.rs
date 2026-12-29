@@ -11,8 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, OriginalUri, Query, Request, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, OriginalUri, Path as AxumPath, Query, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, REFERER, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
 use crate::archive::{self, ArchiveError};
+use crate::catalog::{CatalogClient, CatalogSource, OfficialCatalog};
 use crate::config::Config;
 use crate::files::FileJail;
 use crate::html::esc;
@@ -464,6 +465,7 @@ pub struct SetupOptions {
     pub work_root: PathBuf,
     pub default_output_dir: Option<PathBuf>,
     pub catalog: PinnedCatalog,
+    pub catalog_client: CatalogClient,
     pub offline_catalog_dir: Option<PathBuf>,
     pub online_fetch: bool,
     pub session_ttl_ms: u64,
@@ -477,6 +479,7 @@ impl SetupOptions {
             work_root: work_root.into(),
             default_output_dir: None,
             catalog: PinnedCatalog::builtin(),
+            catalog_client: CatalogClient::offline(),
             offline_catalog_dir: None,
             online_fetch: false,
             session_ttl_ms: SESSION_TTL_MS,
@@ -583,6 +586,7 @@ impl SetupWizard {
             .route("/wizard/step/4", post(step4_handler))
             .route("/wizard/step/5", post(step5_handler))
             .route("/wizard/cancel", post(cancel_handler))
+            .route("/wizard/icon/{project_id}", get(wizard_icon_handler))
             .route("/setup.css", get(setup_css))
             .route("/setup.js", get(setup_js))
             .route("/api/setup/bootstrap", post(bootstrap_handler))
@@ -1477,6 +1481,9 @@ button:hover{filter:brightness(1.08)}\
 .plugin-meta{display:flex;flex-direction:column;gap:.15rem;min-width:0;overflow:hidden}\
 .plugin-name{font-weight:600;font-size:.9rem;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
 .plugin-ver{font-size:.76rem;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
+.plugin-icon{width:24px;height:24px;border-radius:6px;flex-shrink:0;object-fit:cover;background:var(--surface)}\
+.plugin-icon-fallback{display:inline-grid;place-items:center;font-size:.8rem;color:var(--accent-2);border:1px solid var(--border)}\
+.plugin-summary{font-size:.74rem;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\
 .muted{color:var(--muted);font-size:.82rem}\
 .toggle-row{display:flex;gap:1.25rem;flex-wrap:wrap;margin:.75rem 0 .25rem}\
 .toggle-row label{display:inline-flex;align-items:center;gap:.45rem;margin:0;cursor:pointer}\
@@ -1561,14 +1568,29 @@ fn wizard_page_inner(w: &SetupWizard, headers: &HeaderMap) -> Result<Response, W
                         ""
                     };
                     let short_sha: String = p.sha256.chars().take(8).collect();
+                    let icon = if !p.icon.is_empty() && !p.id.is_empty() {
+                        format!(
+                            "<img class=\"plugin-icon\" src=\"/wizard/icon/{}\" alt=\"\" width=\"24\" height=\"24\" loading=\"lazy\">",
+                            esc(&p.id)
+                        )
+                    } else {
+                        "<span class=\"plugin-icon plugin-icon-fallback\" aria-hidden=\"true\">☀</span>".to_string()
+                    };
+                    let summary = if p.summary.is_empty() {
+                        String::new()
+                    } else {
+                        format!("<span class=\"plugin-summary\">{}</span>", esc(&p.summary))
+                    };
                     format!(
-                        "<label class=\"plugin-card\" title=\"SHA-256: {}\"><input type=\"checkbox\" name=\"plugins\" value=\"{}\"{}><span class=\"plugin-meta\"><span class=\"plugin-name\">{}</span><span class=\"plugin-ver\">v{} · {}…</span></span></label>",
+                        "<label class=\"plugin-card\" title=\"SHA-256: {}\"><input type=\"checkbox\" name=\"plugins\" value=\"{}\"{}>{}<span class=\"plugin-meta\"><span class=\"plugin-name\">{}</span><span class=\"plugin-ver\">v{} · {}…</span>{}</span></label>",
                         esc(&p.sha256),
                         esc(&p.id),
                         checked,
+                        icon,
                         esc(&p.name),
                         esc(&p.version),
-                        esc(&short_sha)
+                        esc(&short_sha),
+                        summary
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1707,6 +1729,45 @@ fn wizard_page_inner(w: &SetupWizard, headers: &HeaderMap) -> Result<Response, W
     Ok(Html(html).into_response())
 }
 
+async fn wizard_icon_handler(
+    State(w): State<Arc<SetupWizard>>,
+    headers: HeaderMap,
+    AxumPath(project_id): AxumPath<String>,
+) -> Response {
+    let result = (|| -> Result<Response, WizardError> {
+        let _ = lookup_session_get(&w, &headers)?;
+        let plugin = w
+            .options
+            .catalog
+            .plugins
+            .iter()
+            .find(|p| p.id == project_id)
+            .ok_or_else(|| WizardError::new(404, "not_found", "unknown catalog icon"))?;
+        if plugin.icon.is_empty() {
+            return Err(WizardError::new(
+                404,
+                "not_found",
+                "catalog plugin has no icon",
+            ));
+        }
+        let icon = w
+            .options
+            .catalog_client
+            .resolve_icon_path(&plugin.id, &plugin.icon)
+            .map_err(|e| WizardError::new(e.status, "icon_unavailable", e.message))?;
+        let mut res = Response::new(Body::from(icon.bytes));
+        *res.status_mut() = StatusCode::OK;
+        res.headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static(icon.content_type));
+        res.headers_mut().insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=86400"),
+        );
+        Ok(res)
+    })();
+    result.unwrap_or_else(|e| e.into_response())
+}
+
 async fn api_state_handler(State(w): State<Arc<SetupWizard>>, headers: HeaderMap) -> Response {
     match lookup_session_get(&w, &headers) {
         Ok((_key, session)) => Json(state_view(&session.state, &session.csrf)).into_response(),
@@ -1728,6 +1789,9 @@ async fn api_catalog_handler(State(w): State<Arc<SetupWizard>>, headers: HeaderM
                         "version": p.version,
                         "sha256": p.sha256,
                         "api": p.api,
+                        "summary": p.summary,
+                        "official": p.official,
+                        "icon_url": (!p.icon.is_empty()).then(|| format!("/wizard/icon/{}", p.id)),
                     })
                 })
                 .collect();
@@ -2604,6 +2668,7 @@ fn build_panel_toml(cfg: &Step4Config, tailscale_socket: &str) -> Result<String,
         plugin_catalog_path: None,
         resourcepack_external_fetch: false,
         resourcepack_external_hosts: Vec::new(),
+        catalog_online: true,
     };
     toml::to_string(&config)
         .map_err(|e| WizardError::internal(format!("serialize panel.toml: {e}")))
@@ -2616,7 +2681,7 @@ fn build_sunrise_server_toml(cfg: &Step4Config, plugins: &[CatalogPlugin]) -> St
     for plugin in plugins {
         out.push_str(&format!(
             "[[plugins]]\nid = \"{}\"\nversion = \"{}\"\nsource = \"catalog\"\nsha256 = \"{}\"\ncommit = \"\"\nenabled = true\n\n",
-            plugin.id, plugin.version, plugin.sha256
+            plugin.manifest_id(), plugin.version, plugin.sha256
         ));
     }
     out.push_str("[panel]\n");
@@ -2827,6 +2892,7 @@ pub fn atomic_provision_dir(
 fn load_smod_artifact(w: &SetupWizard, plugin: &CatalogPlugin) -> Result<Vec<u8>, WizardError> {
     validate_catalog_id(&plugin.id)?;
     validate_catalog_id(&plugin.canonical_id)?;
+    validate_catalog_id(plugin.manifest_id())?;
     if !is_sha256_hex(&plugin.sha256) {
         return Err(WizardError::bad_request(
             "invalid_catalog_sha256",
@@ -2854,12 +2920,15 @@ fn load_smod_artifact(w: &SetupWizard, plugin: &CatalogPlugin) -> Result<Vec<u8>
         }
         let canonical = fs::canonicalize(dir)
             .map_err(|e| WizardError::bad_request("offline_catalog_unreadable", e.to_string()))?;
+        let manifest_id = plugin.manifest_id();
         let candidates = [
             format!("{}.smod", plugin.id),
             format!("{}-{}.smod", plugin.id, plugin.version),
             format!("{}.smod", plugin.sha256),
             format!("{}.smod", plugin.canonical_id),
             format!("{}-{}.smod", plugin.canonical_id, plugin.version),
+            format!("{}.smod", manifest_id),
+            format!("{}-{}.smod", manifest_id, plugin.version),
         ];
         let mut last_err: Option<WizardError> = None;
         for name in &candidates {
@@ -2934,20 +3003,23 @@ fn load_smod_artifact(w: &SetupWizard, plugin: &CatalogPlugin) -> Result<Vec<u8>
             format!("plugin {} has an unsafe version", plugin.id),
         ));
     }
-    let candidate_urls = [
-        format!(
-            "https://github.com/darkliro/{}/releases/download/v{}/{}-v{}.smod",
-            plugin.id, plugin.version, plugin.id, plugin.version
-        ),
-        format!(
-            "https://github.com/darkliro/{}/releases/download/v{}/{}.smod",
-            plugin.id, plugin.version, plugin.id
-        ),
-        format!(
-            "https://github.com/darkliro/{}/releases/download/v{}/{}-{}.smod",
-            plugin.id, plugin.version, plugin.id, plugin.version
-        ),
-    ];
+    let candidate_urls = match plugin.download_url.as_deref() {
+        Some(url) if !url.trim().is_empty() => vec![url.trim().to_string()],
+        _ => vec![
+            format!(
+                "https://github.com/darkliro/{}/releases/download/v{}/{}-v{}.smod",
+                plugin.id, plugin.version, plugin.id, plugin.version
+            ),
+            format!(
+                "https://github.com/darkliro/{}/releases/download/v{}/{}.smod",
+                plugin.id, plugin.version, plugin.id
+            ),
+            format!(
+                "https://github.com/darkliro/{}/releases/download/v{}/{}-{}.smod",
+                plugin.id, plugin.version, plugin.id, plugin.version
+            ),
+        ],
+    };
     let allowlist: Vec<String> = ALLOWED_SMOD_HOSTS
         .iter()
         .map(|h| (*h).to_string())
@@ -3075,7 +3147,7 @@ fn provision(
     let mut smod_files: Vec<(String, Vec<u8>)> = Vec::new();
     for plugin in &selected_plugins {
         let bytes = load_smod_artifact(w, plugin)?;
-        smod_files.push((format!("plugins/{}.smod", plugin.id), bytes));
+        smod_files.push((format!("plugins/{}.smod", plugin.manifest_id()), bytes));
     }
 
     let properties = build_server_properties(world, cfg)?;
@@ -3232,6 +3304,74 @@ async fn guard_middleware(
     res
 }
 
+pub fn merge_official_catalog(catalog: &mut PinnedCatalog, official: &OfficialCatalog) {
+    let mut seen: HashSet<String> = catalog
+        .plugins
+        .iter()
+        .flat_map(|p| {
+            [
+                mods::canonical_mod_id(&p.id),
+                mods::canonical_mod_id(&p.canonical_id),
+            ]
+        })
+        .collect();
+    let mut seen_mods: HashSet<String> = catalog
+        .plugins
+        .iter()
+        .map(|p| mods::canonical_mod_id(p.manifest_id()))
+        .collect();
+    for project in &official.projects {
+        let Some(release) = project.latest_release() else {
+            continue;
+        };
+        if !is_sha256_hex(&release.sha256)
+            || release.url.trim().is_empty()
+            || project.id.is_empty()
+            || project.id.len() > 64
+            || !project
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            || project.mod_id.is_empty()
+            || project.mod_id.len() > 64
+            || !project
+                .mod_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            continue;
+        }
+        let canonical = mods::canonical_mod_id(&project.id);
+        if !seen.insert(canonical.clone())
+            || !seen_mods.insert(mods::canonical_mod_id(&project.mod_id))
+        {
+            continue;
+        }
+        let icon = if crate::catalog::validate_icon_rel_path(&project.icon).is_ok() {
+            project.icon.clone()
+        } else {
+            String::new()
+        };
+        catalog.plugins.push(CatalogPlugin {
+            id: project.id.clone(),
+            canonical_id: canonical,
+            name: if project.name.is_empty() {
+                project.mod_id.clone()
+            } else {
+                project.name.clone()
+            },
+            version: release.version.clone(),
+            sha256: release.sha256.to_ascii_lowercase(),
+            api: mods::SUPPORTED_API.to_string(),
+            summary: project.summary.clone(),
+            icon,
+            download_url: Some(release.url.trim().to_string()),
+            mod_id: Some(project.mod_id.clone()),
+            official: true,
+        });
+    }
+}
+
 // ─── CLI ───────────────────────────────────────────────────────────────────
 
 fn cli_usage() -> &'static str {
@@ -3328,12 +3468,24 @@ pub fn run_setup_cli(raw_args: Vec<String>) -> Result<(), String> {
         }
         None => PinnedCatalog::builtin(),
     };
+    let mut catalog = catalog;
+    let catalog_client = if online {
+        let client = CatalogClient::new();
+        let (official, source) = client.snapshot_with_source();
+        if source == CatalogSource::Live {
+            merge_official_catalog(&mut catalog, &official);
+        }
+        client
+    } else {
+        CatalogClient::offline()
+    };
     let default_work = std::env::temp_dir().join(format!("sunrise-setup-{}", std::process::id()));
     let work_root = PathBuf::from(work_dir.unwrap_or_else(|| default_work.display().to_string()));
     fs::create_dir_all(&work_root)
         .map_err(|e| format!("create work dir {}: {e}", work_root.display()))?;
     let mut options = SetupOptions::new(option_port, work_root.clone());
     options.catalog = catalog;
+    options.catalog_client = catalog_client;
     options.online_fetch = online;
     if let Some(dir) = offline_dir {
         options.offline_catalog_dir = Some(PathBuf::from(dir));

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::header::{
@@ -30,6 +30,7 @@ use crate::auth::{
     STEP_UP_WINDOW_MS, clear_session_cookie_header, cookie_secure, cookie_value, resolve_principal,
     session_cookie_header, session_cookie_name, validate_csrf_origin,
 };
+use crate::catalog::{self, CatalogSource};
 use crate::config_form::ConfigPatch;
 use crate::e1e;
 use crate::files::FileJail;
@@ -288,6 +289,11 @@ pub fn app(state: Arc<AppState>) -> Router {
             get(api_log_stream),
         )
         .route("/api/v1/servers/{server_id}/mods", get(api_mods_view))
+        .route("/api/v1/catalog/mods", get(api_catalog_mods))
+        .route(
+            "/api/v1/catalog/icon/{project_id}",
+            get(catalog_icon_handler),
+        )
         .route(
             "/api/v1/servers/{server_id}/datapacks",
             get(api_datapacks_view),
@@ -354,7 +360,9 @@ async fn security_headers(
     );
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));
     h.insert("x-sunrise-read-only", HeaderValue::from_static("E1a"));
-    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if !h.contains_key(CACHE_CONTROL) {
+        h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     if state.cfg.tls_terminated || state.cfg.public_origin.starts_with("https://") {
         h.insert(
             "strict-transport-security",
@@ -4164,6 +4172,7 @@ async fn mods_page(
     Extension(identity): Extension<Identity>,
     Extension(principal): Extension<Principal>,
     Path(server_id): Path<String>,
+    Query(catalog_query): Query<CatalogQuery>,
 ) -> Response {
     let Some(server) = state.server(&server_id) else {
         return not_found_page(&state, &identity, &format!("unknown server {server_id}"));
@@ -4377,9 +4386,12 @@ async fn mods_page(
             )
         })
         .unwrap_or_else(|| "<p class=\"muted\">No fleet rollout recorded.</p>".into());
+    let catalog_html =
+        catalog_browser_section(&state, &server_id, revision, can_manage, &catalog_query);
     let content = format!(
         "<header class=\"page-head\"><h1>.smod Manager · {sid}</h1><p>{label} · desired vs applied {pending}</p></header>\
 {controls_html}\
+{catalog_html}\
 <section class=\"card\"><div class=\"card-head\"><h2>Desired mods</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Mod</th><th scope=\"col\">Version</th><th scope=\"col\">API</th><th scope=\"col\">Side</th><th scope=\"col\">Provenance</th><th scope=\"col\">SHA-256</th><th scope=\"col\">State</th><th scope=\"col\">Actions</th></tr></thead><tbody>{desired_rows}</tbody></table></div></section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Applied runtime</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Mod</th><th scope=\"col\">Version</th><th scope=\"col\">SHA-256</th><th scope=\"col\">Provenance</th></tr></thead><tbody>{applied_rows}</tbody></table></div></section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Fleet rollout</h2></div>{rollout_html}</section>\
@@ -4421,6 +4433,261 @@ async fn api_mods_view(
         Json(json!({ "schema_version": 1, "mods": view })),
     )
         .into_response()
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct CatalogQuery {
+    q: Option<String>,
+    category: Option<String>,
+    kind: Option<String>,
+    build: Option<String>,
+}
+
+fn catalog_query_string(query: &CatalogQuery) -> String {
+    let q = query.q.as_deref().unwrap_or("").trim();
+    let category = query.category.as_deref().unwrap_or("").trim();
+    let kind = query.kind.as_deref().unwrap_or("").trim();
+    format!(
+        "q={q}&category={category}&kind={kind}&build={}",
+        query.build.as_deref().unwrap_or("")
+    )
+}
+
+fn catalog_browser_section(
+    state: &AppState,
+    server_id: &str,
+    revision: u64,
+    can_manage: bool,
+    query: &CatalogQuery,
+) -> String {
+    let (catalog, source) = state.catalog.snapshot_with_source();
+    let projects = catalog.filter_projects(
+        query.q.as_deref(),
+        query.category.as_deref(),
+        query.kind.as_deref(),
+        query.build.as_deref(),
+    );
+    let source_label = match source {
+        CatalogSource::Live => "live index",
+        CatalogSource::Embedded => "embedded 23-plugin fallback",
+    };
+    let mut category_options = String::from("<option value=\"\">All categories</option>");
+    let selected_cat = query.category.as_deref().unwrap_or("");
+    for category in &catalog.categories {
+        let selected = if category.id == selected_cat {
+            " selected"
+        } else {
+            ""
+        };
+        category_options.push_str(&format!(
+            "<option value=\"{}\"{}>{}</option>",
+            html::esc(&category.id),
+            selected,
+            html::esc(&category.id)
+        ));
+    }
+    let selected_kind = query.kind.as_deref().unwrap_or("");
+    let mut kind_options = String::from("<option value=\"\">All kinds</option>");
+    for kind in ["native-mod", "mod"] {
+        let selected = if kind == selected_kind {
+            " selected"
+        } else {
+            ""
+        };
+        kind_options.push_str(&format!(
+            "<option value=\"{kind}\"{selected}>{kind}</option>"
+        ));
+    }
+    let mut rows = String::new();
+    for project in &projects {
+        let Some(release) = project.latest_release() else {
+            continue;
+        };
+        let icon_html = if !project.icon.is_empty()
+            && catalog::validate_icon_rel_path(&project.icon).is_ok()
+            && catalog::validate_project_id(&project.id).is_ok()
+        {
+            format!(
+                "<img class=\"mod-icon\" src=\"/api/v1/catalog/icon/{}\" alt=\"\" width=\"32\" height=\"32\" loading=\"lazy\">",
+                html::esc(&project.id)
+            )
+        } else {
+            "<span class=\"mod-icon mod-icon-fallback\" aria-hidden=\"true\">☀</span>".to_string()
+        };
+        let categories = if project.categories.is_empty() {
+            "<span class=\"muted\">—</span>".to_string()
+        } else {
+            project
+                .categories
+                .iter()
+                .map(|c| html::badge("unknown", c))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let fits = if release.fits.is_empty() {
+            "<span class=\"muted\">no compatible build listed</span>".to_string()
+        } else {
+            html::clean(&release.fits.join(", "), 160)
+        };
+        let action = if can_manage {
+            if release.sha256.len() == 64 && release.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                action_button(
+                    "Install",
+                    "btn-primary btn-sm",
+                    "mods.panel",
+                    "install",
+                    "mod_install_catalog",
+                    server_id,
+                    revision,
+                    json!({
+                        "kind": "mod_install_catalog",
+                        "server_id": server_id,
+                        "mod_id": project.mod_id,
+                        "sha256": release.sha256,
+                    }),
+                    None,
+                    "required",
+                    Some("Install this mod from the Official Sunrise Mods Catalog?"),
+                    None,
+                )
+            } else {
+                "<span class=\"muted\">unavailable</span>".to_string()
+            }
+        } else {
+            "<span class=\"muted\">read-only</span>".to_string()
+        };
+        rows.push_str(&format!(
+            "<tr><td><div class=\"mod-cell\">{icon_html}<span class=\"mod-meta\"><strong>{}</strong><br><code>{}</code> <span class=\"muted\">{}</span></span></div></td><td>{}</td><td>{}</td><td>{}</td><td>{}<br><span class=\"muted\">{} downloads · {}</span></td><td>{}</td><td>{}</td></tr>",
+            html::clean(&project.name, 80),
+            html::esc(&project.mod_id),
+            html::clean(&project.id, 24),
+            html::clean(&project.summary, 240),
+            categories,
+            html::clean(&release.version, 40),
+            html::esc(&html::bytes_human(release.size)),
+            project.downloads,
+            html::esc(&project.kind),
+            fits,
+            action
+        ));
+    }
+    if rows.is_empty() {
+        rows.push_str(
+            "<tr><td colspan=\"7\" class=\"muted\">No official catalog mods match these filters.</td></tr>",
+        );
+    }
+    format!(
+        "<section class=\"card\"><div class=\"card-head\"><h2>Official Sunrise Mods Catalog</h2><span class=\"muted\">{} · {}</span></div>\
+<form class=\"catalog-filter\" method=\"get\" action=\"/servers/{}/mods\">\
+<input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"Search official mods\" aria-label=\"Search official mods\">\
+<select name=\"category\" aria-label=\"Filter by category\">{}</select>\
+<select name=\"kind\" aria-label=\"Filter by kind\">{}</select>\
+<button type=\"submit\" class=\"btn-secondary\">Filter</button></form>\
+<p class=\"muted\">Live catalog from playsunrise.net/mods · {} matching mod(s) · icons are proxied locally, no third-party browser requests.</p>\
+<div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Mod</th><th scope=\"col\">Summary</th><th scope=\"col\">Categories</th><th scope=\"col\">Latest</th><th scope=\"col\">Size / downloads</th><th scope=\"col\">Compatibility</th><th scope=\"col\">Action</th></tr></thead><tbody>{}</tbody></table></div></section>",
+        source_label,
+        html::esc(&catalog.generated),
+        html::esc(server_id),
+        html::esc(query.q.as_deref().unwrap_or("")),
+        category_options,
+        kind_options,
+        projects.len(),
+        rows
+    )
+}
+
+async fn api_catalog_mods(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Query(query): Query<CatalogQuery>,
+) -> Response {
+    if !has_any_permission(&state, &principal, Permission::PanelModsRead) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "panel.mods.read is required",
+        );
+    }
+    let (catalog, source) = state.catalog.snapshot_with_source();
+    let projects = catalog.filter_projects(
+        query.q.as_deref(),
+        query.category.as_deref(),
+        query.kind.as_deref(),
+        query.build.as_deref(),
+    );
+    let mods: Vec<catalog::CatalogModView> = projects
+        .iter()
+        .filter_map(|p| catalog::CatalogModView::from_project(p))
+        .collect();
+    let categories: Vec<Value> = catalog
+        .categories
+        .iter()
+        .map(|c| json!({"id": c.id, "icon": c.icon, "kinds": c.kinds}))
+        .collect();
+    let builds: Vec<Value> = catalog
+        .builds
+        .iter()
+        .map(|b| json!({"id": b.id, "commit": b.commit}))
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "schema_version": 1,
+            "source": source,
+            "generated": catalog.generated,
+            "serial": catalog.serial,
+            "query": catalog_query_string(&query),
+            "count": mods.len(),
+            "categories": categories,
+            "builds": builds,
+            "mods": mods,
+        })),
+    )
+        .into_response()
+}
+
+async fn catalog_icon_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(project_id): Path<String>,
+) -> Response {
+    if !has_any_permission(&state, &principal, Permission::PanelModsRead) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "panel.mods.read is required",
+        );
+    }
+    match state.catalog.resolve_icon(&project_id) {
+        Ok(icon) => {
+            let mut res = Response::new(Body::from(icon.bytes));
+            *res.status_mut() = StatusCode::OK;
+            let h = res.headers_mut();
+            h.insert(CONTENT_TYPE, HeaderValue::from_static(icon.content_type));
+            h.insert(
+                "x-content-type-options",
+                HeaderValue::from_static("nosniff"),
+            );
+            h.insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            );
+            res
+        }
+        Err(e) => {
+            let code = match e.status {
+                404 => "not_found",
+                413 => "payload_too_large",
+                502 | 503 => "upstream_error",
+                _ => "invalid_input",
+            };
+            api_error(
+                StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST),
+                code,
+                &e.message,
+            )
+        }
+    }
 }
 
 #[derive(Deserialize)]

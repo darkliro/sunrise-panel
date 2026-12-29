@@ -561,6 +561,17 @@ pub struct CatalogPlugin {
     pub version: String,
     pub sha256: String,
     pub api: String,
+    pub summary: String,
+    pub icon: String,
+    pub download_url: Option<String>,
+    pub mod_id: Option<String>,
+    pub official: bool,
+}
+
+impl CatalogPlugin {
+    pub fn manifest_id(&self) -> &str {
+        self.mod_id.as_deref().unwrap_or(&self.id)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -744,6 +755,11 @@ impl PinnedCatalog {
                 version: (*version).to_string(),
                 sha256: (*sha).to_string(),
                 api: (*api).to_string(),
+                summary: String::new(),
+                icon: String::new(),
+                download_url: None,
+                mod_id: None,
+                official: false,
             })
             .collect();
         Self {
@@ -791,6 +807,11 @@ impl PinnedCatalog {
                 } else {
                     p.api
                 },
+                summary: String::new(),
+                icon: String::new(),
+                download_url: None,
+                mod_id: None,
+                official: false,
             });
         }
         Ok(Self {

@@ -3,6 +3,7 @@
 pub mod alerts;
 pub mod archive;
 pub mod auth;
+pub mod catalog;
 pub mod config;
 pub mod config_form;
 pub mod datapacks;
