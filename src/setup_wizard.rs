@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
 use crate::archive::{self, ArchiveError};
-use crate::catalog::{CatalogClient, CatalogSource, OfficialCatalog};
+use crate::catalog::{CatalogClient, OfficialCatalog};
 use crate::config::Config;
 use crate::files::FileJail;
 use crate::html::esc;
@@ -1484,6 +1484,9 @@ button:hover{filter:brightness(1.08)}\
 .plugin-icon{width:24px;height:24px;border-radius:6px;flex-shrink:0;object-fit:cover;background:var(--surface)}\
 .plugin-icon-fallback{display:inline-grid;place-items:center;font-size:.8rem;color:var(--accent-2);border:1px solid var(--border)}\
 .plugin-summary{font-size:.74rem;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\
+.badge{display:inline-block;padding:.1rem .45rem;border-radius:999px;font-size:.68rem;font-weight:600}\
+.badge-ok{background:rgba(34,197,94,.18);color:#86efac}\
+.badge-warn{background:rgba(249,115,22,.18);color:#fdba74}\
 .muted{color:var(--muted);font-size:.82rem}\
 .toggle-row{display:flex;gap:1.25rem;flex-wrap:wrap;margin:.75rem 0 .25rem}\
 .toggle-row label{display:inline-flex;align-items:center;gap:.45rem;margin:0;cursor:pointer}\
@@ -1497,7 +1500,7 @@ pre{padding:.85rem;overflow-x:auto;font-size:.82rem;color:#e2e8f0}",
 async fn setup_js() -> Response {
     (
         [("content-type", "application/javascript; charset=utf-8")],
-        "document.addEventListener('DOMContentLoaded', function () {\n  var form = document.getElementById('map-upload-form');\n  if (!form) { return; }\n  form.addEventListener('submit', async function (event) {\n    event.preventDefault();\n    var input = document.getElementById('map-zip');\n    var csrf = document.getElementById('csrf-token');\n    if (!input || !input.files || !input.files[0]) { alert('Choose a .zip file'); return; }\n    var file = input.files[0];\n    var buf = await file.arrayBuffer();\n    var res = await fetch('/api/setup/step/3/map-zip', {\n      method: 'POST',\n      headers: {\n        'Content-Type': 'application/zip',\n        'X-Sunrise-Csrf': csrf ? csrf.value : '',\n        'X-Map-Filename': file.name\n      },\n      body: buf\n    });\n    if (res.ok) { window.location.reload(); } else {\n      var data = await res.json().catch(function () { return {error: 'upload failed'}; });\n      alert(data.error || 'upload failed');\n    }\n  });\n});\n",
+        "document.addEventListener('DOMContentLoaded', function () {\n  document.addEventListener('click', function (event) {\n    var btn = event.target && event.target.closest ? event.target.closest('[data-copy]') : null;\n    if (!btn) { return; }\n    event.preventDefault();\n    var value = btn.getAttribute('data-copy') || '';\n    if (!value) { return; }\n    function done() { btn.textContent = 'Copied'; window.setTimeout(function () { btn.textContent = 'Copy token'; }, 2000); }\n    function fallback() {\n      var ta = document.createElement('textarea');\n      ta.value = value;\n      ta.setAttribute('readonly', '');\n      ta.style.position = 'fixed';\n      ta.style.opacity = '0';\n      document.body.appendChild(ta);\n      ta.select();\n      try { document.execCommand('copy'); done(); } catch (_) {}\n      document.body.removeChild(ta);\n    }\n    if (navigator.clipboard && navigator.clipboard.writeText) {\n      navigator.clipboard.writeText(value).then(done, fallback);\n    } else {\n      fallback();\n    }\n  });\n  var form = document.getElementById('map-upload-form');\n  if (!form) { return; }\n  form.addEventListener('submit', async function (event) {\n    event.preventDefault();\n    var input = document.getElementById('map-zip');\n    var csrf = document.getElementById('csrf-token');\n    if (!input || !input.files || !input.files[0]) { alert('Choose a .zip file'); return; }\n    var file = input.files[0];\n    var buf = await file.arrayBuffer();\n    var res = await fetch('/api/setup/step/3/map-zip', {\n      method: 'POST',\n      headers: {\n        'Content-Type': 'application/zip',\n        'X-Sunrise-Csrf': csrf ? csrf.value : '',\n        'X-Map-Filename': file.name\n      },\n      body: buf\n    });\n    if (res.ok) { window.location.reload(); } else {\n      var data = await res.json().catch(function () { return {error: 'upload failed'}; });\n      alert(data.error || 'upload failed');\n    }\n  });\n});\n",
     )
         .into_response()
 }
@@ -1581,8 +1584,9 @@ fn wizard_page_inner(w: &SetupWizard, headers: &HeaderMap) -> Result<Response, W
                     } else {
                         format!("<span class=\"plugin-summary\">{}</span>", esc(&p.summary))
                     };
+                    let (tone, label) = mods::catalog_badge(&p.kind);
                     format!(
-                        "<label class=\"plugin-card\" title=\"SHA-256: {}\"><input type=\"checkbox\" name=\"plugins\" value=\"{}\"{}>{}<span class=\"plugin-meta\"><span class=\"plugin-name\">{}</span><span class=\"plugin-ver\">v{} · {}…</span>{}</span></label>",
+                        "<label class=\"plugin-card\" title=\"SHA-256: {}\"><input type=\"checkbox\" name=\"plugins\" value=\"{}\"{}>{}<span class=\"plugin-meta\"><span class=\"plugin-name\">{}</span><span class=\"plugin-ver\">v{} · {}… · <span class=\"badge badge-{tone}\">{label}</span></span>{}</span></label>",
                         esc(&p.sha256),
                         esc(&p.id),
                         checked,
@@ -2336,6 +2340,8 @@ async fn step5_handler(
         if let Ok(cookie) = HeaderValue::from_str(&clear_cookie_header()) {
             res.headers_mut().insert(SET_COOKIE, cookie);
         }
+        res.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
         Ok(res)
     })();
     result.unwrap_or_else(|e| e.into_response())
@@ -2347,13 +2353,30 @@ fn render_summary_html(result: &ProvisionResult) -> String {
         .as_deref()
         .map(|token| {
             format!(
-                "<p><strong>Panel admin token (shown once):</strong> <code>{}</code></p>\
+                "<p><strong>Panel owner token (shown once):</strong> <code>{}</code> \
+                 <button type=\"button\" class=\"btn-secondary\" data-copy=\"{}\">Copy token</button></p>\
                  <p>Its SHA-256 hash is stored in <code>{}</code> (0600 on Unix). Send it as <code>Authorization: Bearer &lt;token&gt;</code>.</p>",
+                esc(token),
                 esc(token),
                 esc(&format!("{}/data/panel.sqlite", result.target_dir))
             )
         })
         .unwrap_or_default();
+    let launch = if let Some(url) = result.panel_url.as_deref() {
+        format!(
+            "<p><strong>Launch Panel:</strong> run <code>cd {target} &amp;&amp; ./start-sunrise.sh</code> \
+             (or <code>start-sunrise.bat</code> on Windows), then open \
+             <a href=\"{url}\" target=\"_blank\" rel=\"noopener noreferrer\">Launch Panel</a> \
+             at <code>{url}</code> and sign in with the token above.</p>",
+            target = esc(&result.target_dir),
+            url = esc(url)
+        )
+    } else {
+        format!(
+            "<p><strong>Launch Panel:</strong> run <code>cd {target} &amp;&amp; ./start-sunrise.sh</code> (or <code>start-sunrise.bat</code> on Windows).</p>",
+            target = esc(&result.target_dir)
+        )
+    };
     let files: String = result
         .files
         .iter()
@@ -2370,8 +2393,9 @@ fn render_summary_html(result: &ProvisionResult) -> String {
         .join("");
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Sunrise Setup Complete</title>\
-         <link rel=\"stylesheet\" href=\"/setup.css\"></head><body><main><h1>Provisioning complete</h1>\
-         <p>Target: <code>{}</code></p>{admin}<p>{}</p>\
+         <link rel=\"stylesheet\" href=\"/setup.css\"><script src=\"/setup.js\" defer></script></head>\
+         <body><main><h1>Provisioning complete</h1>\
+         <p>Target: <code>{}</code></p>{launch}{admin}<p>{}</p>\
          <ul>{files}</ul><p>This setup session has been invalidated. You may close this window.</p>\
          </main></body></html>",
         esc(&result.target_dir),
@@ -2744,6 +2768,7 @@ pub struct ProvisionResult {
     pub admin_token: Option<String>,
     pub panel_enabled: bool,
     pub panel_auth_mode: Option<String>,
+    pub panel_url: Option<String>,
     pub summary: String,
 }
 
@@ -3213,8 +3238,8 @@ fn provision(
         let issued = (|| -> Result<String, String> {
             let store = Store::open(&db_path)?;
             let (token, _prefix) = store.issue_bootstrap_token(
-                "sunrise-setup-admin",
-                Role::Admin.as_str(),
+                "sunrise-setup-owner",
+                Role::Owner.as_str(),
                 "network",
                 "",
                 ADMIN_TOKEN_TTL_SECS,
@@ -3264,6 +3289,9 @@ fn provision(
         panel_auth_mode: cfg
             .panel_enabled
             .then(|| cfg.panel_auth_mode.as_str().to_string()),
+        panel_url: cfg
+            .panel_enabled
+            .then(|| format!("http://127.0.0.1:{}/login", cfg.panel_port)),
         summary,
     })
 }
@@ -3361,6 +3389,7 @@ pub fn merge_official_catalog(catalog: &mut PinnedCatalog, official: &OfficialCa
                 project.name.clone()
             },
             version: release.version.clone(),
+            kind: project.kind.clone(),
             sha256: release.sha256.to_ascii_lowercase(),
             api: mods::SUPPORTED_API.to_string(),
             summary: project.summary.clone(),
@@ -3380,9 +3409,12 @@ fn cli_usage() -> &'static str {
 USAGE:
   sunrise-setup [--bind 127.0.0.1:8137] [--port 8137] [--work-dir DIR]
                 [--output DIR] [--offline-catalog DIR] [--catalog FILE]
-                [--online] [--tailscale-socket PATH]
+                [--online | --offline] [--no-browser] [--tailscale-socket PATH]
 
+Online catalog verification is enabled by default (SSRF-pinned HTTPS + SHA-256,
+fail-closed). Pass --offline-catalog DIR or --offline for offline installs.
 The wizard binds loopback only (127.0.0.1 or [::1]); non-loopback binds are refused.
+It opens the loopback wizard URL in the browser unless --no-browser or CI is set.
 It prints a single-use bootstrap URL once. Secrets are never logged.
 "
 }
@@ -3419,8 +3451,11 @@ pub fn run_setup_cli(raw_args: Vec<String>) -> Result<(), String> {
     let output_dir = take_opt(&mut args, "--output").or_else(|| take_opt(&mut args, "--target"));
     let offline_dir = take_opt(&mut args, "--offline-catalog");
     let catalog_file = take_opt(&mut args, "--catalog");
-    let online = take_flag(&mut args, "--online");
+    let explicit_offline = take_flag(&mut args, "--offline");
+    let _explicit_online = take_flag(&mut args, "--online");
+    let no_browser = take_flag(&mut args, "--no-browser");
     let tailscale_socket = take_opt(&mut args, "--tailscale-socket");
+    let online = !explicit_offline;
     if let Some(extra) = args.first() {
         return Err(format!(
             "unexpected argument {extra}; see sunrise-panel setup --help"
@@ -3469,12 +3504,13 @@ pub fn run_setup_cli(raw_args: Vec<String>) -> Result<(), String> {
         None => PinnedCatalog::builtin(),
     };
     let mut catalog = catalog;
-    let catalog_client = if online {
+    let live_catalog = online && offline_dir.is_none();
+    let catalog_client = if live_catalog {
         let client = CatalogClient::new();
-        let (official, source) = client.snapshot_with_source();
-        if source == CatalogSource::Live {
-            merge_official_catalog(&mut catalog, &official);
-        }
+        let official = client
+            .fetch_live_strict()
+            .map_err(|e| format!("online catalog unavailable: {}", e.message))?;
+        merge_official_catalog(&mut catalog, &official);
         client
     } else {
         CatalogClient::offline()
@@ -3519,9 +3555,14 @@ pub fn run_setup_cli(raw_args: Vec<String>) -> Result<(), String> {
             build_hash(),
             local
         );
+        let bootstrap_url = wizard.bootstrap_url(&token);
         println!("open this single-use bootstrap URL in your browser:");
-        println!("  {}", wizard.bootstrap_url(&token));
+        println!("  {bootstrap_url}");
         let _ = std::io::stdout().flush();
+        let opened = crate::opener::open_loopback_url(&bootstrap_url, no_browser);
+        if opened {
+            println!("opened the wizard in your default browser");
+        }
         let shutdown_wizard = wizard.clone();
         let shutdown = async move {
             tokio::select! {

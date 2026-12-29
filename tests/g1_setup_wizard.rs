@@ -1042,7 +1042,7 @@ async fn g1_offline_smod_verified_and_atomic_provision_with_scoped_admin_token()
     let info = store
         .verify_scoped_token(&admin_token)
         .expect("setup token must verify against panel.sqlite");
-    assert_eq!(info.role, "admin");
+    assert_eq!(info.role, "owner");
     assert_eq!(info.scope_kind, "network");
     assert_eq!(info.scope_id, "");
     assert_eq!(info.expires_at_ms - info.created_at_ms, 24 * 60 * 60 * 1000);
@@ -1064,7 +1064,7 @@ async fn g1_offline_smod_verified_and_atomic_provision_with_scoped_admin_token()
         principal
             .grants
             .iter()
-            .any(|g| g.role == Role::Admin && g.scope == Scope::Network)
+            .any(|g| g.role == Role::Owner && g.scope == Scope::Network)
     );
 
     // Admin token is hashed at rest and never present in plaintext on disk.

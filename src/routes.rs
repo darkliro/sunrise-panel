@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -3273,8 +3273,9 @@ async fn server_detail(
             .push_str("<span class=\"muted\">No additional views available in your scope.</span>");
     }
     let lifecycle = lifecycle_controls(&state, &principal, &server_id);
+    let invite = invite_friends_card(&state, &principal, &server_id, server).await;
     let content = format!(
-        "<header class=\"page-head\"><h1>{label}</h1><p>{} · {}</p></header>\
+        "<header class=\"page-head\"><h1>{label}</h1><p>{} · {}</p></header>{invite}\
 <div class=\"kpi-row\">{}</div>\
 <section class=\"card\"><div class=\"card-head\"><h2>Server lifecycle</h2><span class=\"muted\">reason required; stop/restart/kill are destructive step-up actions</span></div>{lifecycle}</section>\
 <section class=\"card\"><div class=\"card-head\"><h2>TPS / MSPT / RSS TimeSeries</h2></div>{charts}</section>\
@@ -4233,12 +4234,14 @@ async fn mods_page(
             } else {
                 "<td class=\"muted\">read-only</td>".into()
             };
+            let (badge_tone, badge_label) = crate::mods::install_badge(&m.native_artifact);
             format!(
-                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td>{actions}</tr>",
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td>{actions}</tr>",
                 html::esc(&m.mod_id),
                 html::clean(&m.version, 32),
                 html::clean(&m.api, 16),
                 html::clean(&m.side, 16),
+                html::badge(badge_tone, badge_label),
                 html::badge(
                     if m.provenance == crate::mods::ModProvenance::Catalog {
                         "ok"
@@ -4253,7 +4256,7 @@ async fn mods_page(
         })
         .collect();
     let desired_rows = if desired_rows.is_empty() {
-        "<tr><td colspan=\"8\" class=\"muted\">No desired mods configured for this server.</td></tr>".to_string()
+        "<tr><td colspan=\"9\" class=\"muted\">No desired mods configured for this server.</td></tr>".to_string()
     } else {
         desired_rows
     };
@@ -4392,7 +4395,7 @@ async fn mods_page(
         "<header class=\"page-head\"><h1>.smod Manager · {sid}</h1><p>{label} · desired vs applied {pending}</p></header>\
 {controls_html}\
 {catalog_html}\
-<section class=\"card\"><div class=\"card-head\"><h2>Desired mods</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Mod</th><th scope=\"col\">Version</th><th scope=\"col\">API</th><th scope=\"col\">Side</th><th scope=\"col\">Provenance</th><th scope=\"col\">SHA-256</th><th scope=\"col\">State</th><th scope=\"col\">Actions</th></tr></thead><tbody>{desired_rows}</tbody></table></div></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Desired mods</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Mod</th><th scope=\"col\">Version</th><th scope=\"col\">API</th><th scope=\"col\">Side</th><th scope=\"col\">Install</th><th scope=\"col\">Provenance</th><th scope=\"col\">SHA-256</th><th scope=\"col\">State</th><th scope=\"col\">Actions</th></tr></thead><tbody>{desired_rows}</tbody></table></div></section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Applied runtime</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Mod</th><th scope=\"col\">Version</th><th scope=\"col\">SHA-256</th><th scope=\"col\">Provenance</th></tr></thead><tbody>{applied_rows}</tbody></table></div></section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Fleet rollout</h2></div>{rollout_html}</section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Pre-change snapshots</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Snapshot</th><th scope=\"col\">Created</th><th scope=\"col\">Reason</th><th scope=\"col\">Mods</th><th scope=\"col\">Files</th><th scope=\"col\">Actions</th></tr></thead><tbody>{snap_rows}</tbody></table></div></section>\
@@ -4556,14 +4559,16 @@ fn catalog_browser_section(
         } else {
             "<span class=\"muted\">read-only</span>".to_string()
         };
+        let (badge_tone, badge_label) = crate::mods::catalog_badge(&project.kind);
         rows.push_str(&format!(
-            "<tr><td><div class=\"mod-cell\">{icon_html}<span class=\"mod-meta\"><strong>{}</strong><br><code>{}</code> <span class=\"muted\">{}</span></span></div></td><td>{}</td><td>{}</td><td>{}</td><td>{}<br><span class=\"muted\">{} downloads · {}</span></td><td>{}</td><td>{}</td></tr>",
+            "<tr><td><div class=\"mod-cell\">{icon_html}<span class=\"mod-meta\"><strong>{}</strong><br><code>{}</code> <span class=\"muted\">{}</span></span></div></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}<br><span class=\"muted\">{} downloads · {}</span></td><td>{}</td><td>{}</td></tr>",
             html::clean(&project.name, 80),
             html::esc(&project.mod_id),
             html::clean(&project.id, 24),
             html::clean(&project.summary, 240),
             categories,
             html::clean(&release.version, 40),
+            html::badge(badge_tone, badge_label),
             html::esc(&html::bytes_human(release.size)),
             project.downloads,
             html::esc(&project.kind),
@@ -4573,7 +4578,7 @@ fn catalog_browser_section(
     }
     if rows.is_empty() {
         rows.push_str(
-            "<tr><td colspan=\"7\" class=\"muted\">No official catalog mods match these filters.</td></tr>",
+            "<tr><td colspan=\"8\" class=\"muted\">No official catalog mods match these filters.</td></tr>",
         );
     }
     format!(
@@ -4584,7 +4589,7 @@ fn catalog_browser_section(
 <select name=\"kind\" aria-label=\"Filter by kind\">{}</select>\
 <button type=\"submit\" class=\"btn-secondary\">Filter</button></form>\
 <p class=\"muted\">Live catalog from playsunrise.net/mods · {} matching mod(s) · icons are proxied locally, no third-party browser requests.</p>\
-<div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Mod</th><th scope=\"col\">Summary</th><th scope=\"col\">Categories</th><th scope=\"col\">Latest</th><th scope=\"col\">Size / downloads</th><th scope=\"col\">Compatibility</th><th scope=\"col\">Action</th></tr></thead><tbody>{}</tbody></table></div></section>",
+<div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Mod</th><th scope=\"col\">Summary</th><th scope=\"col\">Categories</th><th scope=\"col\">Latest</th><th scope=\"col\">Install</th><th scope=\"col\">Size / downloads</th><th scope=\"col\">Compatibility</th><th scope=\"col\">Action</th></tr></thead><tbody>{}</tbody></table></div></section>",
         source_label,
         html::esc(&catalog.generated),
         html::esc(server_id),
@@ -6072,6 +6077,111 @@ async fn evidence_page(
 
 fn is_dev_loopback(principal: &Principal) -> bool {
     matches!(principal.method, AuthMethod::DevLoopback)
+}
+
+fn can_invite_friends(principal: &Principal, server_id: &str) -> bool {
+    let target = TargetScope::Server {
+        server_id: server_id.to_string(),
+        node_id: None,
+    };
+    principal
+        .grants
+        .iter()
+        .any(|g| g.role.rank() >= Role::Admin.rank() && g.scope.covers(&target))
+}
+
+fn detect_lan_ipv4() -> Option<Ipv4Addr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.0.2.1:9").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4),
+        _ => None,
+    }
+}
+
+fn server_port_from_properties(state: &AppState, server_id: &str) -> u16 {
+    let path = state
+        .server_data_root()
+        .join(server_id)
+        .join("server.properties");
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return 25565;
+    };
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return 25565;
+    }
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return 25565;
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=').or_else(|| trimmed.split_once(':')) else {
+            continue;
+        };
+        if key.trim() == "server-port"
+            && let Ok(port) = value.trim().parse::<u16>()
+            && port > 0
+        {
+            return port;
+        }
+    }
+    25565
+}
+
+fn copy_button(value: &str, label: &str) -> String {
+    format!(
+        "<button type=\"button\" class=\"btn-secondary btn-sm\" data-copy=\"{}\">{}</button>",
+        html::esc(value),
+        html::esc(label)
+    )
+}
+
+async fn invite_friends_card(
+    state: &Arc<AppState>,
+    principal: &Principal,
+    server_id: &str,
+    server: &crate::state::ServerInfo,
+) -> String {
+    if !can_invite_friends(principal, server_id) {
+        return String::new();
+    }
+    let port = server_port_from_properties(state, server_id);
+    let online = matches!(server.status.as_str(), "running" | "online");
+    let status_badge = if online {
+        html::badge("ok", "online")
+    } else {
+        html::badge("unknown", "offline")
+    };
+    let lan_html = match detect_lan_ipv4() {
+        Some(ip) => {
+            let url = format!("http://{ip}:{port}");
+            format!(
+                "<div class=\"invite-row\"><span class=\"invite-label\">LAN</span> <code>{}</code> {}</div>",
+                html::esc(&url),
+                copy_button(&url, "Copy LAN address")
+            )
+        }
+        None => "<div class=\"invite-row\"><span class=\"invite-label\">LAN</span> <span class=\"muted\">no active LAN IPv4 interface detected</span></div>".to_string(),
+    };
+    let tailscale_html = match crate::identity::local_tailscale_ip(&state.cfg.tailscale_socket).await {
+        Some(ip) => {
+            let url = format!("http://{ip}:{port}");
+            format!(
+                "<div class=\"invite-row\"><span class=\"invite-label\">Tailscale</span> <code>{}</code> {}</div>",
+                html::esc(&url),
+                copy_button(&url, "Copy Tailscale address")
+            )
+        }
+        None => "<div class=\"invite-row\"><span class=\"invite-label\">Tailscale</span> <span class=\"muted\">not detected</span></div>".to_string(),
+    };
+    format!(
+        "<section class=\"card invite-card\" id=\"invite-friends\"><div class=\"card-head\"><h2>Invite Friends</h2>{status_badge}</div>\
+<p class=\"muted\">Share this server with friends. Port {port} from <code>server.properties</code>.</p>\
+{lan_html}{tailscale_html}</section>"
+    )
 }
 
 fn can_at_server(

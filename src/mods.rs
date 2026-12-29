@@ -549,6 +549,8 @@ struct CatalogPluginRaw {
     name: String,
     #[serde(default)]
     version: String,
+    #[serde(default)]
+    kind: String,
     sha256: String,
     #[serde(default)]
     api: String,
@@ -568,6 +570,7 @@ pub struct CatalogPlugin {
     pub canonical_id: String,
     pub name: String,
     pub version: String,
+    pub kind: String,
     pub sha256: String,
     pub api: String,
     pub summary: String,
@@ -762,6 +765,7 @@ impl PinnedCatalog {
                 canonical_id: canonical_mod_id(id),
                 name: (*name).to_string(),
                 version: (*version).to_string(),
+                kind: "mod".to_string(),
                 sha256: (*sha).to_string(),
                 api: (*api).to_string(),
                 summary: String::new(),
@@ -810,6 +814,11 @@ impl PinnedCatalog {
                     p.name
                 },
                 version: p.version,
+                kind: if p.kind.is_empty() {
+                    "mod".to_string()
+                } else {
+                    p.kind
+                },
                 sha256: p.sha256.to_ascii_lowercase(),
                 api: if p.api.is_empty() {
                     SUPPORTED_API.to_string()
@@ -832,6 +841,23 @@ impl PinnedCatalog {
 
 pub fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Badge tone+label derived from verified archive/manifest metadata, never filenames.
+pub fn install_badge(native_artifact: &str) -> (&'static str, &'static str) {
+    if native_artifact.eq_ignore_ascii_case("Cargo.toml") {
+        ("warn", "Native Build Required")
+    } else {
+        ("ok", "1-Click Ready")
+    }
+}
+
+pub fn catalog_badge(kind: &str) -> (&'static str, &'static str) {
+    if kind.trim().eq_ignore_ascii_case("native-mod") {
+        ("warn", "Native Build Required")
+    } else {
+        ("ok", "1-Click Ready")
+    }
 }
 
 #[derive(Debug)]

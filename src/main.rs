@@ -30,7 +30,7 @@ USAGE:
   sunrise-panel import-panel --file FILE [--data-dir DIR] [--config FILE]
   sunrise-panel doctor [--data-dir DIR] [--config FILE]
   sunrise-panel setup [--bind 127.0.0.1:PORT] [--work-dir DIR] [--output DIR]
-                      [--offline-catalog DIR] [--catalog FILE] [--online]
+                      [--offline-catalog DIR] [--catalog FILE] [--offline]
   sunrise-panel version
 
 All HTTP routes are GET/HEAD only; every POST/PUT/PATCH/DELETE fails closed.

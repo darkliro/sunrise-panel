@@ -16,6 +16,7 @@ pub mod html;
 pub mod identity;
 pub mod mods;
 pub mod mutations;
+pub mod opener;
 pub mod permissions;
 pub mod proxy;
 pub mod rbac;

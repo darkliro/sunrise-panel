@@ -130,6 +130,49 @@ pub async fn whois_localapi(_socket: &str, _ip: IpAddr) -> Result<Option<Tailsca
     Err("Tailscale LocalAPI Unix socket is unavailable on this platform".into())
 }
 
+pub fn parse_tailscale_status_ip(body: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let ips = v.get("Self")?.get("TailscaleIPs")?.as_array()?;
+    for ip in ips {
+        let Some(text) = ip.as_str() else { continue };
+        let Ok(addr) = text.parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        if let std::net::IpAddr::V4(v4) = addr
+            && v4.octets()[0] == 100
+        {
+            return Some(v4.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+pub async fn local_tailscale_ip(socket: &str) -> Option<String> {
+    let mut stream = tokio::time::timeout(Duration::from_millis(600), UnixStream::connect(socket))
+        .await
+        .ok()?
+        .ok()?;
+    let req = "GET /localapi/v0/status HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n";
+    stream.write_all(req.as_bytes()).await.ok()?;
+    let mut buf = Vec::with_capacity(4096);
+    let _ = tokio::time::timeout(Duration::from_millis(800), stream.read_to_end(&mut buf)).await;
+    if buf.len() > 1024 * 1024 {
+        return None;
+    }
+    let split = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&buf[..split]);
+    if !head.lines().next().unwrap_or("").contains(" 200 ") {
+        return None;
+    }
+    parse_tailscale_status_ip(&buf[split + 4..])
+}
+
+#[cfg(not(unix))]
+pub async fn local_tailscale_ip(_socket: &str) -> Option<String> {
+    None
+}
+
 pub struct AuthContext<'a> {
     pub store: &'a Store,
     pub dev_mode: bool,

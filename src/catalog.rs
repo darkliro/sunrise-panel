@@ -622,6 +622,18 @@ impl CatalogClient {
         self.snapshot_with_source().0
     }
 
+    pub fn fetch_live_strict(&self) -> Result<OfficialCatalog, CatalogError> {
+        if self.inner.offline {
+            return Err(CatalogError::bad_gateway(
+                "catalog client is offline; live catalog unavailable",
+            ));
+        }
+        let now = now_ms();
+        let catalog = Self::fetch_index()?;
+        self.store_cache(catalog.clone(), CatalogSource::Live, now);
+        Ok(catalog)
+    }
+
     fn fetch_index() -> Result<OfficialCatalog, CatalogError> {
         let allowlist = vec![CATALOG_HOST.to_string()];
         let (bytes, _) =

@@ -574,6 +574,47 @@
     });
   }
 
+  function copyToClipboard(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      return navigator.clipboard.writeText(text).catch(function () {
+        return fallbackCopy(text);
+      });
+    }
+    return Promise.resolve(fallbackCopy(text));
+  }
+
+  function fallbackCopy(text) {
+    var area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    try {
+      document.execCommand("copy");
+    } catch (_) {}
+    document.body.removeChild(area);
+  }
+
+  function bindCopyButtons() {
+    document.addEventListener("click", function (ev) {
+      var el = ev.target && ev.target.closest ? ev.target.closest("[data-copy]") : null;
+      if (!el) return;
+      ev.preventDefault();
+      var value = el.getAttribute("data-copy") || "";
+      if (!value) return;
+      copyToClipboard(value).then(
+        function () {
+          toast("Copied to clipboard", "ok");
+        },
+        function () {
+          toast("Copy failed", "crit");
+        }
+      );
+    });
+  }
+
   function bindActions() {
     document.addEventListener("click", function (ev) {
       var el = ev.target && ev.target.closest ? ev.target.closest("[data-action]") : null;
@@ -665,6 +706,7 @@
     connectRss();
     connectConsole();
     connectServerSwitcher();
+    bindCopyButtons();
     bindActions();
   }
 
