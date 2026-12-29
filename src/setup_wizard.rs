@@ -448,6 +448,7 @@ struct WizardState {
     plugins: Vec<String>,
     enable_datapacks: bool,
     enable_resource_packs: bool,
+    target_dir: Option<String>,
     world: Option<StoredWorld>,
     config: Option<Step4Config>,
 }
@@ -457,6 +458,22 @@ struct Session {
     csrf: String,
     expires_at_ms: u64,
     state: WizardState,
+}
+
+type ProvisionProgress<'a> = &'a mut dyn FnMut(u8, Option<(usize, usize)>, &str);
+
+#[derive(Debug, Clone)]
+struct ProvisionJob {
+    session_key: String,
+    status: String,
+    progress: u8,
+    current: usize,
+    total: usize,
+    message: String,
+    done: bool,
+    result: Option<ProvisionResult>,
+    error_code: Option<String>,
+    error_message: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -494,6 +511,7 @@ pub struct SetupWizard {
     clock_offset_ms: AtomicU64,
     bootstrap_hash: Mutex<Option<String>>,
     sessions: Mutex<HashMap<String, Session>>,
+    jobs: Mutex<HashMap<String, ProvisionJob>>,
     finished: Mutex<Option<Value>>,
     done_tx: tokio::sync::watch::Sender<bool>,
 }
@@ -512,6 +530,7 @@ impl SetupWizard {
             clock_offset_ms: AtomicU64::new(0),
             bootstrap_hash: Mutex::new(None),
             sessions: Mutex::new(HashMap::new()),
+            jobs: Mutex::new(HashMap::new()),
             finished: Mutex::new(None),
             done_tx,
         }
@@ -585,6 +604,13 @@ impl SetupWizard {
             .route("/wizard/step/3", post(step3_handler))
             .route("/wizard/step/4", post(step4_handler))
             .route("/wizard/step/5", post(step5_handler))
+            .route("/wizard/provision-start", post(provision_start_handler))
+            .route(
+                "/wizard/provision-progress",
+                get(provision_progress_handler),
+            )
+            .route("/wizard/complete", get(complete_handler))
+            .route("/wizard/pick-directory", post(pick_directory_handler))
             .route("/wizard/cancel", post(cancel_handler))
             .route("/wizard/icon/{project_id}", get(wizard_icon_handler))
             .route("/setup.css", get(setup_css))
@@ -592,6 +618,12 @@ impl SetupWizard {
             .route("/api/setup/bootstrap", post(bootstrap_handler))
             .route("/api/setup/state", get(api_state_handler))
             .route("/api/setup/catalog", get(api_catalog_handler))
+            .route("/api/setup/provision-start", post(provision_start_handler))
+            .route(
+                "/api/setup/provision-progress",
+                get(provision_progress_handler),
+            )
+            .route("/api/setup/pick-directory", post(pick_directory_handler))
             .route("/api/setup/step/1", post(step1_handler))
             .route("/api/setup/step/2", post(step2_handler))
             .route(
@@ -633,6 +665,9 @@ impl SetupWizard {
     fn remove_session(&self, key: &str) {
         if let Ok(mut sessions) = self.sessions.lock() {
             sessions.remove(key);
+        }
+        if let Ok(mut jobs) = self.jobs.lock() {
+            jobs.retain(|_, job| job.session_key != key);
         }
         self.cleanup_session_scratch(key);
     }
@@ -1262,6 +1297,7 @@ fn state_view(state: &WizardState, csrf: &str) -> Value {
         "plugins": state.plugins,
         "enable_datapacks": state.enable_datapacks,
         "enable_resource_packs": state.enable_resource_packs,
+        "target_dir": state.target_dir,
         "world": state.world.as_ref().map(StoredWorld::view),
         "config": state.config,
         "csrf_token": csrf,
@@ -1492,7 +1528,37 @@ button:hover{filter:brightness(1.08)}\
 .toggle-row label{display:inline-flex;align-items:center;gap:.45rem;margin:0;cursor:pointer}\
 code,pre{background:#0b0e1a;border:1px solid var(--border);border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}\
 code{padding:.12rem .35rem;font-size:.85em;color:#fdba74}\
-pre{padding:.85rem;overflow-x:auto;font-size:.82rem;color:#e2e8f0}",
+pre{padding:.85rem;overflow-x:auto;font-size:.82rem;color:#e2e8f0}\
+.btn-primary{display:inline-block;margin-top:.75rem;background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#0f1221;font-weight:700;border:0;border-radius:8px;padding:.6rem 1.2rem;text-decoration:none;cursor:pointer}\
+.btn-primary:hover{filter:brightness(1.08);text-decoration:none}\
+.btn-secondary{margin-top:0;background:var(--surface-2);color:#fdba74;border:1px solid var(--border);font-weight:600;border-radius:8px;padding:.55rem .9rem;cursor:pointer}\
+.btn-secondary:hover{border-color:var(--accent);color:#fff7ed;filter:none}\
+button:disabled{opacity:.6;cursor:not-allowed}\
+.field{margin:.65rem 0}\
+.field>label{display:block;margin:0 0 .3rem;font-size:.92rem;color:var(--text)}\
+.inline-field{display:flex;gap:.5rem;align-items:center}\
+.inline-field input{margin-top:0;flex:1;min-width:0}\
+.inline-field button{white-space:nowrap}\
+.pick-status{display:block;min-height:1.15rem;margin-top:.25rem;color:var(--muted);font-size:.78rem}\
+.steps li.done{background:var(--accent-soft);border-color:rgba(249,115,22,.45);color:#fdba74}\
+.progress-panel{margin:1rem 0;padding:.85rem 1rem;border:1px solid var(--border);border-radius:10px;background:var(--surface-2)}\
+.progress-head{display:flex;justify-content:space-between;gap:.75rem;font-size:.88rem;color:var(--text);margin-bottom:.5rem}\
+.progress-bar{display:block;width:100%;height:12px;appearance:none;-webkit-appearance:none;border:0;border-radius:999px;overflow:hidden;background:#232945}\
+.progress-bar::-webkit-progress-bar{background:#232945;border-radius:999px}\
+.progress-bar::-webkit-progress-value{background:linear-gradient(90deg,var(--accent),var(--accent-2));border-radius:999px}\
+.progress-bar::-moz-progress-bar{background:linear-gradient(90deg,var(--accent),var(--accent-2));border-radius:999px}\
+.error-text{margin:.6rem 0 0;color:#fb7185;font-size:.86rem}\
+.summary-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem}\
+.summary-grid .card{margin:0}\
+.token-row{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;margin:.6rem 0}\
+.token-row code{word-break:break-all;flex:1;min-width:180px}\
+details.files-details{margin:.25rem 0}\
+details.files-details summary{cursor:pointer;color:#fdba74;font-weight:600}\
+.file-list{list-style:none;padding:0;margin:.75rem 0 0;display:grid;gap:.4rem}\
+.file-list li{padding:.45rem .6rem;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);font-size:.8rem;overflow-wrap:anywhere}\
+.next-steps ol{margin:.4rem 0 0;padding-left:1.3rem;color:var(--muted)}\
+.next-steps li{margin:.35rem 0}\
+.muted-line{color:var(--muted);font-size:.86rem}",
     )
         .into_response()
 }
@@ -1500,7 +1566,156 @@ pre{padding:.85rem;overflow-x:auto;font-size:.82rem;color:#e2e8f0}",
 async fn setup_js() -> Response {
     (
         [("content-type", "application/javascript; charset=utf-8")],
-        "document.addEventListener('DOMContentLoaded', function () {\n  document.addEventListener('click', function (event) {\n    var btn = event.target && event.target.closest ? event.target.closest('[data-copy]') : null;\n    if (!btn) { return; }\n    event.preventDefault();\n    var value = btn.getAttribute('data-copy') || '';\n    if (!value) { return; }\n    function done() { btn.textContent = 'Copied'; window.setTimeout(function () { btn.textContent = 'Copy token'; }, 2000); }\n    function fallback() {\n      var ta = document.createElement('textarea');\n      ta.value = value;\n      ta.setAttribute('readonly', '');\n      ta.style.position = 'fixed';\n      ta.style.opacity = '0';\n      document.body.appendChild(ta);\n      ta.select();\n      try { document.execCommand('copy'); done(); } catch (_) {}\n      document.body.removeChild(ta);\n    }\n    if (navigator.clipboard && navigator.clipboard.writeText) {\n      navigator.clipboard.writeText(value).then(done, fallback);\n    } else {\n      fallback();\n    }\n  });\n  var form = document.getElementById('map-upload-form');\n  if (!form) { return; }\n  form.addEventListener('submit', async function (event) {\n    event.preventDefault();\n    var input = document.getElementById('map-zip');\n    var csrf = document.getElementById('csrf-token');\n    if (!input || !input.files || !input.files[0]) { alert('Choose a .zip file'); return; }\n    var file = input.files[0];\n    var buf = await file.arrayBuffer();\n    var res = await fetch('/api/setup/step/3/map-zip', {\n      method: 'POST',\n      headers: {\n        'Content-Type': 'application/zip',\n        'X-Sunrise-Csrf': csrf ? csrf.value : '',\n        'X-Map-Filename': file.name\n      },\n      body: buf\n    });\n    if (res.ok) { window.location.reload(); } else {\n      var data = await res.json().catch(function () { return {error: 'upload failed'}; });\n      alert(data.error || 'upload failed');\n    }\n  });\n});\n",
+        r##"document.addEventListener('DOMContentLoaded', function () {
+  function csrfValue() {
+    var input = document.querySelector('input[name="_csrf"]') || document.getElementById('wizard-csrf');
+    return input ? input.value : '';
+  }
+  document.addEventListener('click', function (event) {
+    var btn = event.target && event.target.closest ? event.target.closest('[data-copy]') : null;
+    if (!btn) { return; }
+    event.preventDefault();
+    var value = btn.getAttribute('data-copy') || '';
+    if (!value) { return; }
+    var idleLabel = btn.getAttribute('data-copy-label') || btn.textContent || 'Copy Token';
+    function done() { btn.textContent = 'Copied'; window.setTimeout(function () { btn.textContent = idleLabel; }, 2000); }
+    function fallback() {
+      var ta = document.createElement('textarea');
+      ta.value = value;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); done(); } catch (_) {}
+      document.body.removeChild(ta);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(value).then(done, fallback);
+    } else {
+      fallback();
+    }
+  });
+  document.addEventListener('click', function (event) {
+    var pick = event.target && event.target.closest ? event.target.closest('[data-pick-directory]') : null;
+    if (!pick) { return; }
+    event.preventDefault();
+    var inputId = pick.getAttribute('data-pick-directory');
+    var input = inputId ? document.getElementById(inputId) : null;
+    if (!input) {
+      var form = pick.closest('form');
+      input = form ? form.querySelector('input[name="target_dir"]') : null;
+    }
+    if (!input) { return; }
+    var field = pick.closest('.field');
+    var status = field ? field.querySelector('[data-pick-status]') : null;
+    function setStatus(text) { if (status) { status.textContent = text || ''; } }
+    setStatus('Opening folder picker...');
+    pick.disabled = true;
+    fetch('/wizard/pick-directory', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Sunrise-Csrf': csrfValue() },
+      body: '{}'
+    }).then(function (res) {
+      return res.json().catch(function () { return { ok: false, error: 'folder picker failed' }; });
+    }).then(function (data) {
+      pick.disabled = false;
+      if (data && data.ok && data.path) {
+        input.value = data.path;
+        input.focus();
+        setStatus('Selected ' + data.path);
+      } else if (data && data.error === 'no_gui_picker') {
+        setStatus('No native folder picker found. Type the target directory path manually.');
+      } else if (data && data.error === 'cancelled') {
+        setStatus('Folder selection cancelled.');
+      } else {
+        setStatus((data && data.error) || 'Folder picker unavailable.');
+      }
+    }).catch(function () {
+      pick.disabled = false;
+      setStatus('Folder picker request failed.');
+    });
+  });
+  var form = document.getElementById('map-upload-form');
+  if (form) {
+    form.addEventListener('submit', async function (event) {
+      event.preventDefault();
+      var input = document.getElementById('map-zip');
+      var csrf = document.getElementById('csrf-token');
+      if (!input || !input.files || !input.files[0]) { alert('Choose a .zip file'); return; }
+      var file = input.files[0];
+      var buf = await file.arrayBuffer();
+      var res = await fetch('/api/setup/step/3/map-zip', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/zip',
+          'X-Sunrise-Csrf': csrf ? csrf.value : '',
+          'X-Map-Filename': file.name
+        },
+        body: buf
+      });
+      if (res.ok) { window.location.reload(); } else {
+        var data = await res.json().catch(function () { return {error: 'upload failed'}; });
+        alert(data.error || 'upload failed');
+      }
+    });
+  }
+  var provisionForm = document.getElementById('provision-form');
+  if (provisionForm) {
+    provisionForm.addEventListener('submit', async function (event) {
+      event.preventDefault();
+      var targetInput = provisionForm.querySelector('input[name="target_dir"]');
+      var button = provisionForm.querySelector('button[type="submit"]');
+      var panel = document.getElementById('provision-progress');
+      var message = document.getElementById('provision-message');
+      var percent = document.getElementById('provision-percent');
+      var bar = document.getElementById('provision-bar');
+      var error = document.getElementById('provision-error');
+      var target = targetInput ? targetInput.value.trim() : '';
+      function setProgress(value, text) {
+        var pct = Math.max(0, Math.min(100, Number(value) || 0));
+        if (message) { message.textContent = text || 'Provisioning...'; }
+        if (percent) { percent.textContent = pct + '%'; }
+        if (bar) { bar.value = pct; }
+      }
+      if (error) { error.hidden = true; error.textContent = ''; }
+      if (button) { button.disabled = true; }
+      if (panel) { panel.hidden = false; }
+      setProgress(0, 'Starting provisioning...');
+      try {
+        var start = await fetch('/wizard/provision-start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Sunrise-Csrf': csrfValue() },
+          body: JSON.stringify({ target_dir: target })
+        });
+        var data = await start.json().catch(function () { return { ok: false, error: 'provisioning request failed' }; });
+        if (!start.ok || !data.ok) { throw new Error(data.error || 'provisioning request failed'); }
+        var job = data.job;
+        async function poll() {
+          var res = await fetch('/wizard/provision-progress?job=' + encodeURIComponent(job), {
+            headers: { 'X-Sunrise-Csrf': csrfValue() }
+          });
+          var progress = await res.json().catch(function () { return { ok: false, error: 'progress request failed' }; });
+          if (!res.ok || !progress.ok) { throw new Error(progress.error || 'progress request failed'); }
+          setProgress(progress.progress, progress.message);
+          if (progress.done) {
+            if (progress.status === 'complete') {
+              window.location.href = '/wizard/complete?job=' + encodeURIComponent(job);
+              return;
+            }
+            throw new Error(progress.error || 'provisioning failed');
+          }
+          window.setTimeout(poll, 250);
+        }
+        await poll();
+      } catch (e) {
+        if (error) { error.hidden = false; error.textContent = e && e.message ? e.message : 'Provisioning failed'; }
+        if (button) { button.disabled = false; }
+      }
+    });
+  }
+});
+"##,
     )
         .into_response()
 }
@@ -1528,18 +1743,32 @@ fn wizard_page_inner(w: &SetupWizard, headers: &HeaderMap) -> Result<Response, W
     let steps_html: String = steps
         .iter()
         .map(|(n, label)| {
-            let current = if n.parse::<u8>().ok() == Some(step) {
+            let num = n.parse::<u8>().ok();
+            let class = if num == Some(step) {
                 " class=\"current\""
+            } else if num.is_some_and(|n| n < step) {
+                " class=\"done\""
             } else {
                 ""
             };
-            format!("<li{current}>Step {n}: {label}</li>")
+            format!("<li{class}>Step {n}: {label}</li>")
         })
         .collect::<Vec<_>>()
         .join("");
     let profile = state.profile.map(|p| p.as_str()).unwrap_or("");
     let mode = state.mode.map(|m| m.as_str()).unwrap_or("");
     let csrf_esc = esc(csrf);
+    let target_value = state
+        .target_dir
+        .clone()
+        .or_else(|| {
+            w.options
+                .default_output_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+        })
+        .unwrap_or_default();
+    let target_esc = esc(&target_value);
     let current_form = match state.completed {
         0 => format!(
             "<section class=\"card\"><h2>Step 1 — Profile &amp; mode</h2>\
@@ -1554,6 +1783,10 @@ fn wizard_page_inner(w: &SetupWizard, headers: &HeaderMap) -> Result<Response, W
              <option value=\"vanilla\"{vanilla}>Vanilla</option>\
              <option value=\"modded\"{modded}>Modded</option>\
              </select></label>\
+             <div class=\"field\"><label for=\"target-dir-step1\">Target directory</label>\
+             <div class=\"inline-field\"><input type=\"text\" id=\"target-dir-step1\" name=\"target_dir\" value=\"{target_esc}\" placeholder=\"/srv/sunrise\">\
+             <button type=\"button\" class=\"btn-secondary\" data-pick-directory=\"target-dir-step1\">Browse...</button></div>\
+             <span class=\"pick-status\" data-pick-status=\"target-dir-step1\" aria-live=\"polite\"></span></div>\
              <button type=\"submit\">Continue</button></form></section>",
             small = if profile == "small" { " selected" } else { "" },
             medium = if profile == "medium" { " selected" } else { "" },
@@ -1679,22 +1912,21 @@ fn wizard_page_inner(w: &SetupWizard, headers: &HeaderMap) -> Result<Response, W
                 ts = if auth == "tailscale" { " selected" } else { "" },
             )
         }
-        _ => {
-            let target = w
-                .options
-                .default_output_dir
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-            format!(
-                "<section class=\"card\"><h2>Step 5 — Atomic provision &amp; launch</h2>\
-                 <form method=\"post\" action=\"/wizard/step/5\">\
-                 <input type=\"hidden\" name=\"_csrf\" value=\"{csrf_esc}\">\
-                 <label>Target directory<input type=\"text\" name=\"target_dir\" value=\"{}\" placeholder=\"/srv/sunrise\"></label>\
-                 <button type=\"submit\">Provision atomically</button></form></section>",
-                esc(&target)
-            )
-        }
+        _ => format!(
+            "<section class=\"card\"><h2>Step 5 — Atomic provision &amp; launch</h2>\
+             <form id=\"provision-form\" method=\"post\" action=\"/wizard/step/5\">\
+             <input type=\"hidden\" name=\"_csrf\" value=\"{csrf_esc}\">\
+             <div class=\"field\"><label for=\"target-dir-provision\">Target directory</label>\
+             <div class=\"inline-field\"><input type=\"text\" id=\"target-dir-provision\" name=\"target_dir\" value=\"{target_esc}\" placeholder=\"/srv/sunrise\">\
+             <button type=\"button\" class=\"btn-secondary\" data-pick-directory=\"target-dir-provision\">Browse...</button></div>\
+             <span class=\"pick-status\" data-pick-status=\"target-dir-provision\" aria-live=\"polite\"></span></div>\
+             <button type=\"submit\">Provision atomically</button>\
+             <div id=\"provision-progress\" class=\"progress-panel\" hidden>\
+             <div class=\"progress-head\"><span id=\"provision-message\">Preparing provisioning...</span><span id=\"provision-percent\">0%</span></div>\
+             <progress id=\"provision-bar\" class=\"progress-bar\" max=\"100\" value=\"0\" aria-label=\"Provisioning progress\"></progress>\
+             <p id=\"provision-error\" class=\"error-text\" hidden></p></div>\
+             </form></section>"
+        ),
     };
     let plugins_html = if state.plugins.is_empty() {
         "none".to_string()
@@ -1707,6 +1939,7 @@ fn wizard_page_inner(w: &SetupWizard, headers: &HeaderMap) -> Result<Response, W
          <title>Sunrise Setup Wizard</title><link rel=\"stylesheet\" href=\"/setup.css\">\
          <script src=\"/setup.js\" defer></script></head><body><main>\
          <h1>Sunrise guided setup</h1>\
+         <input type=\"hidden\" id=\"wizard-csrf\" value=\"{csrf_esc}\">\
          <ol class=\"steps\">{steps_html}</ol>\
          <section class=\"card\"><h2>Current selection</h2>\
          <p>Profile: <strong>{}</strong> · Mode: <strong>{}</strong></p>\
@@ -1852,6 +2085,9 @@ async fn step1_handler(
         let mode = SetupMode::parse(&mode_raw).ok_or_else(|| {
             WizardError::bad_request("invalid_mode", "mode must be vanilla or modded")
         })?;
+        let target_dir = get_string(&json_body, &["target_dir", "output_dir"])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let plugins = recommended_plugins(profile, mode);
         let view = mutate_state(&w, &auth.key, |session| {
             session.state.profile = Some(profile);
@@ -1859,6 +2095,7 @@ async fn step1_handler(
             session.state.plugins = plugins;
             session.state.enable_datapacks = false;
             session.state.enable_resource_packs = false;
+            session.state.target_dir = target_dir;
             session.state.world = None;
             session.state.config = None;
             session.state.completed = 1;
@@ -2294,6 +2531,31 @@ async fn cancel_handler(
     result.unwrap_or_else(|e| e.into_response())
 }
 
+fn resolve_provision_target(
+    w: &SetupWizard,
+    state: &WizardState,
+    json_body: &Value,
+) -> Result<PathBuf, WizardError> {
+    let target_raw = get_string(json_body, &["target_dir", "output_dir", "target", "path"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            state
+                .target_dir
+                .clone()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            w.options
+                .default_output_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+        })
+        .ok_or_else(|| WizardError::bad_request("missing_target", "target_dir is required"))?;
+    validate_target_dir(&target_raw)
+}
+
 async fn step5_handler(
     State(w): State<Arc<SetupWizard>>,
     headers: HeaderMap,
@@ -2311,15 +2573,7 @@ async fn step5_handler(
                 "complete steps 1-4 first",
             ));
         }
-        let target_raw = get_string(&json_body, &["target_dir", "output_dir", "target", "path"])
-            .or_else(|| {
-                w.options
-                    .default_output_dir
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-            })
-            .ok_or_else(|| WizardError::bad_request("missing_target", "target_dir is required"))?;
-        let target = validate_target_dir(&target_raw)?;
+        let target = resolve_provision_target(&w, &state, &json_body)?;
         let result = provision(&w, &state, &target)?;
         w.remove_session(&auth.key);
         let result_value = serde_json::to_value(&result)
@@ -2347,42 +2601,400 @@ async fn step5_handler(
     result.unwrap_or_else(|e| e.into_response())
 }
 
+fn update_job_progress(
+    w: &SetupWizard,
+    job_id: &str,
+    percent: u8,
+    counter: Option<(usize, usize)>,
+    message: &str,
+) {
+    if let Ok(mut jobs) = w.jobs.lock()
+        && let Some(job) = jobs.get_mut(job_id)
+    {
+        job.progress = percent.min(100);
+        job.message = message.to_string();
+        if let Some((current, total)) = counter {
+            job.current = current;
+            job.total = total;
+        }
+    }
+}
+
+async fn provision_start_handler(
+    State(w): State<Arc<SetupWizard>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let result = (|| -> Result<Response, WizardError> {
+        validate_origin_referer(&headers, w.port())?;
+        let (json_body, _is_form) = parse_body(&headers, &body)?;
+        let auth = authenticate(&w, &headers, &json_body)?;
+        let (state, _) = read_state(&w, &auth.key)?;
+        if state.completed < 4 {
+            return Err(WizardError::new(
+                409,
+                "step4_required",
+                "complete steps 1-4 first",
+            ));
+        }
+        let target = resolve_provision_target(&w, &state, &json_body)?;
+        let job_id = random_token_hex(16)?;
+        {
+            let mut jobs = w
+                .jobs
+                .lock()
+                .map_err(|_| WizardError::internal("jobs lock poisoned"))?;
+            if jobs
+                .iter()
+                .any(|(_, job)| job.session_key == auth.key && !job.done)
+            {
+                return Err(WizardError::new(
+                    409,
+                    "provision_in_progress",
+                    "provisioning is already running",
+                ));
+            }
+            if jobs.len() > 128 {
+                jobs.retain(|_, job| !job.done);
+            }
+            jobs.insert(
+                job_id.clone(),
+                ProvisionJob {
+                    session_key: auth.key.clone(),
+                    status: "running".into(),
+                    progress: 0,
+                    current: 0,
+                    total: 0,
+                    message: "Preparing provisioning...".into(),
+                    done: false,
+                    result: None,
+                    error_code: None,
+                    error_message: None,
+                },
+            );
+        }
+        let worker_w = w.clone();
+        let worker_job = job_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let run = provision_with_progress(
+                &worker_w,
+                &state,
+                &target,
+                &mut |percent, counter, message| {
+                    update_job_progress(&worker_w, &worker_job, percent, counter, message);
+                },
+            );
+            let mut jobs = match worker_w.jobs.lock() {
+                Ok(jobs) => jobs,
+                Err(_) => return,
+            };
+            let Some(job) = jobs.get_mut(&worker_job) else {
+                return;
+            };
+            match run {
+                Ok(result) => {
+                    job.status = "complete".into();
+                    job.progress = 100;
+                    job.message = "Provisioning complete".into();
+                    job.done = true;
+                    job.result = Some(result.clone());
+                    drop(jobs);
+                    if let Ok(mut finished) = worker_w.finished.lock() {
+                        *finished = serde_json::to_value(&result).ok();
+                    }
+                    let _ = worker_w.done_tx.send(true);
+                }
+                Err(e) => {
+                    job.status = "error".into();
+                    job.done = true;
+                    job.message = e.message.clone();
+                    job.error_code = Some(e.code.clone());
+                    job.error_message = Some(e.message);
+                }
+            }
+        });
+        Ok(Json(json!({"ok": true, "job": job_id})).into_response())
+    })();
+    result.unwrap_or_else(|e| e.into_response())
+}
+
+fn validate_get_origin(headers: &HeaderMap, port: u16) -> Result<(), WizardError> {
+    if let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok())
+        && !origin_matches(origin, port)
+    {
+        return Err(WizardError::new(
+            403,
+            "origin_rejected",
+            "cross-origin request rejected",
+        ));
+    }
+    if let Some(referer) = headers.get(REFERER).and_then(|v| v.to_str().ok())
+        && !referer_matches(referer, port)
+    {
+        return Err(WizardError::new(
+            403,
+            "referer_rejected",
+            "cross-origin Referer rejected",
+        ));
+    }
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        let site = site.trim().to_ascii_lowercase();
+        if site != "same-origin" && site != "none" {
+            return Err(WizardError::new(
+                403,
+                "origin_rejected",
+                "cross-site fetch rejected",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn provision_progress_handler(
+    State(w): State<Arc<SetupWizard>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let result = (|| -> Result<Response, WizardError> {
+        let (key, session) = lookup_session_get(&w, &headers)?;
+        validate_get_origin(&headers, w.port())?;
+        let header_csrf = headers
+            .get(CSRF_HEADER)
+            .or_else(|| headers.get("x-csrf-token"))
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let provided = if !header_csrf.is_empty() {
+            header_csrf
+        } else {
+            query.get("csrf").map(String::as_str).unwrap_or("")
+        };
+        if provided.is_empty() || !ct_eq(provided, &session.csrf) {
+            return Err(WizardError::new(
+                403,
+                "csrf_failed",
+                "missing or invalid CSRF token",
+            ));
+        }
+        let job_id = query
+            .get("job")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .ok_or_else(|| WizardError::bad_request("missing_job", "job is required"))?;
+        let job = {
+            let jobs = w
+                .jobs
+                .lock()
+                .map_err(|_| WizardError::internal("jobs lock poisoned"))?;
+            jobs.get(&job_id).cloned()
+        }
+        .filter(|job| job.session_key == key)
+        .ok_or_else(|| WizardError::new(404, "job_not_found", "provisioning job not found"))?;
+        let mut value = json!({
+            "ok": true,
+            "job": job_id,
+            "status": job.status,
+            "done": job.done,
+            "progress": job.progress,
+            "current": job.current,
+            "total": job.total,
+            "message": job.message,
+        });
+        if let Some(result) = &job.result {
+            value["result"] = serde_json::to_value(result)
+                .map_err(|e| WizardError::internal(format!("serialize provision result: {e}")))?;
+        }
+        if let Some(code) = &job.error_code {
+            value["code"] = json!(code);
+        }
+        if let Some(error) = &job.error_message {
+            value["error"] = json!(error);
+        }
+        Ok(Json(value).into_response())
+    })();
+    result.unwrap_or_else(|e| e.into_response())
+}
+
+async fn complete_handler(
+    State(w): State<Arc<SetupWizard>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let result = (|| -> Result<Response, WizardError> {
+        let (key, _session) = lookup_session_get(&w, &headers)?;
+        validate_get_origin(&headers, w.port())?;
+        let job_id = query
+            .get("job")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .ok_or_else(|| WizardError::bad_request("missing_job", "job is required"))?;
+        let job = {
+            let jobs = w
+                .jobs
+                .lock()
+                .map_err(|_| WizardError::internal("jobs lock poisoned"))?;
+            jobs.get(&job_id).cloned()
+        }
+        .filter(|job| job.session_key == key)
+        .ok_or_else(|| WizardError::new(404, "job_not_found", "provisioning job not found"))?;
+        if job.status != "complete" {
+            return Err(WizardError::new(
+                409,
+                "provision_incomplete",
+                "provisioning is not complete",
+            ));
+        }
+        let provision_result = job
+            .result
+            .ok_or_else(|| WizardError::internal("completed job has no result"))?;
+        let html = render_summary_html(&provision_result);
+        w.remove_session(&key);
+        let mut res = Html(html).into_response();
+        if let Ok(cookie) = HeaderValue::from_str(&clear_cookie_header()) {
+            res.headers_mut().insert(SET_COOKIE, cookie);
+        }
+        res.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        Ok(res)
+    })();
+    result.unwrap_or_else(|e| e.into_response())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PickerOutcome {
+    Picked(String),
+    Cancelled,
+    NoPicker,
+}
+
+fn run_picker_command(cmd: &mut std::process::Command) -> std::io::Result<Option<String>> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok((!path.is_empty()).then_some(path))
+}
+
+fn try_picker(cmd: &mut std::process::Command) -> Option<PickerOutcome> {
+    match run_picker_command(cmd) {
+        Ok(Some(path)) => Some(PickerOutcome::Picked(path)),
+        Ok(None) => Some(PickerOutcome::Cancelled),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(PickerOutcome::Cancelled),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pick_directory_native() -> PickerOutcome {
+    if std::env::var_os("CI").is_some()
+        || (std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none())
+    {
+        return PickerOutcome::NoPicker;
+    }
+    let mut zenity = std::process::Command::new("zenity");
+    zenity.args([
+        "--file-selection",
+        "--directory",
+        "--title=Choose Sunrise Server Folder",
+    ]);
+    if let Some(outcome) = try_picker(&mut zenity) {
+        return outcome;
+    }
+    let mut kdialog = std::process::Command::new("kdialog");
+    kdialog.arg("--getexistingdirectory");
+    try_picker(&mut kdialog).unwrap_or(PickerOutcome::NoPicker)
+}
+
+#[cfg(target_os = "macos")]
+fn pick_directory_native() -> PickerOutcome {
+    let mut osascript = std::process::Command::new("osascript");
+    osascript.args([
+        "-e",
+        "POSIX path of (choose folder with prompt \"Choose Sunrise Server Folder\")",
+    ]);
+    try_picker(&mut osascript).unwrap_or(PickerOutcome::NoPicker)
+}
+
+#[cfg(target_os = "windows")]
+fn pick_directory_native() -> PickerOutcome {
+    let mut powershell = std::process::Command::new("powershell");
+    powershell.args([
+        "-NoProfile",
+        "-Command",
+        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Choose Sunrise Server Folder'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }",
+    ]);
+    try_picker(&mut powershell).unwrap_or(PickerOutcome::NoPicker)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn pick_directory_native() -> PickerOutcome {
+    PickerOutcome::NoPicker
+}
+
+async fn pick_directory_handler(
+    State(w): State<Arc<SetupWizard>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let auth = (|| -> Result<(), WizardError> {
+        validate_origin_referer(&headers, w.port())?;
+        let (json_body, _is_form) = parse_body(&headers, &body)?;
+        let _auth = authenticate(&w, &headers, &json_body)?;
+        Ok(())
+    })();
+    if let Err(e) = auth {
+        return e.into_response();
+    }
+    let outcome = tokio::task::spawn_blocking(pick_directory_native)
+        .await
+        .unwrap_or(PickerOutcome::NoPicker);
+    let value = match outcome {
+        PickerOutcome::Picked(path) => json!({"ok": true, "path": path}),
+        PickerOutcome::Cancelled => json!({"ok": false, "error": "cancelled"}),
+        PickerOutcome::NoPicker => json!({"ok": false, "error": "no_gui_picker"}),
+    };
+    Json(value).into_response()
+}
+
 fn render_summary_html(result: &ProvisionResult) -> String {
-    let admin = result
-        .admin_token
-        .as_deref()
-        .map(|token| {
-            format!(
-                "<p><strong>Panel owner token (shown once):</strong> <code>{}</code> \
-                 <button type=\"button\" class=\"btn-secondary\" data-copy=\"{}\">Copy token</button></p>\
-                 <p>Its SHA-256 hash is stored in <code>{}</code> (0600 on Unix). Send it as <code>Authorization: Bearer &lt;token&gt;</code>.</p>",
-                esc(token),
-                esc(token),
-                esc(&format!("{}/data/panel.sqlite", result.target_dir))
-            )
-        })
-        .unwrap_or_default();
-    let launch = if let Some(url) = result.panel_url.as_deref() {
+    let target_esc = esc(&result.target_dir);
+    let launch_card = if let Some(url) = result.panel_url.as_deref() {
         format!(
-            "<p><strong>Launch Panel:</strong> run <code>cd {target} &amp;&amp; ./start-sunrise.sh</code> \
-             (or <code>start-sunrise.bat</code> on Windows), then open \
-             <a href=\"{url}\" target=\"_blank\" rel=\"noopener noreferrer\">Launch Panel</a> \
-             at <code>{url}</code> and sign in with the token above.</p>",
-            target = esc(&result.target_dir),
+            "<section class=\"card\"><h2>Launch Panel</h2>\
+             <p>Run <code>cd {target_esc} &amp;&amp; ./start-sunrise.sh</code> (or <code>start-sunrise.bat</code> on Windows), then open the panel at <code>{url}</code> and sign in with the owner token below.</p>\
+             <a class=\"btn-primary\" href=\"{url}\" target=\"_blank\" rel=\"noopener noreferrer\">Open Panel</a></section>",
             url = esc(url)
         )
     } else {
         format!(
-            "<p><strong>Launch Panel:</strong> run <code>cd {target} &amp;&amp; ./start-sunrise.sh</code> (or <code>start-sunrise.bat</code> on Windows).</p>",
-            target = esc(&result.target_dir)
+            "<section class=\"card\"><h2>Launch Server</h2>\
+             <p>Run <code>cd {target_esc} &amp;&amp; ./start-sunrise.sh</code> (or <code>start-sunrise.bat</code> on Windows) to launch the server.</p></section>"
         )
     };
+    let admin_card = result
+        .admin_token
+        .as_deref()
+        .map(|token| {
+            format!(
+                "<section class=\"card\"><h2>Panel owner token</h2>\
+                 <p class=\"muted-line\">Shown once. Store it securely; its SHA-256 hash is saved in <code>{}</code> (0600 on Unix).</p>\
+                 <div class=\"token-row\"><code>{token_esc}</code>\
+                 <button type=\"button\" class=\"btn-secondary\" data-copy=\"{token_esc}\" data-copy-label=\"Copy Token\">Copy Token</button></div>\
+                 <p class=\"muted-line\">Send it as <code>Authorization: Bearer &lt;token&gt;</code> when calling the panel API.</p></section>",
+                esc(&format!("{}/data/panel.sqlite", result.target_dir)),
+                token_esc = esc(token),
+            )
+        })
+        .unwrap_or_default();
     let files: String = result
         .files
         .iter()
         .map(|f| {
             format!(
-                "<li><code>{}</code> ({:?} bytes, mode {}) sha256 <code>{}</code></li>",
+                "<li><code>{}</code> · {} bytes · mode {} · <span class=\"muted\">sha256 {}</span></li>",
                 esc(&f.path),
                 f.bytes,
                 esc(&f.mode),
@@ -2391,15 +3003,35 @@ fn render_summary_html(result: &ProvisionResult) -> String {
         })
         .collect::<Vec<_>>()
         .join("");
+    let launch_command = match result.panel_url.as_deref() {
+        Some(_) => format!(
+            "Start the panel with <code>cd {target_esc} &amp;&amp; sunrise-panel serve --data-dir \"{target_esc}/data\" --bind 127.0.0.1:8787</code> (or your configured panel port) and sign in with the owner token."
+        ),
+        None => format!(
+            "Place the <code>sunrise-server</code> binary in <code>{target_esc}</code> (or install it on PATH), then run <code>./start-sunrise.sh</code>."
+        ),
+    };
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Sunrise Setup Complete</title>\
-         <link rel=\"stylesheet\" href=\"/setup.css\"><script src=\"/setup.js\" defer></script></head>\
-         <body><main><h1>Provisioning complete</h1>\
-         <p>Target: <code>{}</code></p>{launch}{admin}<p>{}</p>\
-         <ul>{files}</ul><p>This setup session has been invalidated. You may close this window.</p>\
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>Sunrise Setup Complete</title><link rel=\"stylesheet\" href=\"/setup.css\">\
+         <script src=\"/setup.js\" defer></script></head><body><main>\
+         <h1>Provisioning complete</h1>\
+         <ol class=\"steps\"><li class=\"done\">Step 1: Profile &amp; mode</li><li class=\"done\">Step 2: Plugins &amp; content</li><li class=\"done\">Step 3: World &amp; migration</li><li class=\"done\">Step 4: Configuration &amp; panel</li><li class=\"current\">Step 5: Provisioning complete</li></ol>\
+         <p class=\"muted-line\">Target: <code>{target_esc}</code></p>\
+         <p>{summary}</p>\
+         <div class=\"summary-grid\">{launch_card}{admin_card}</div>\
+         <section class=\"card next-steps\"><h2>Next Steps</h2><ol>\
+         <li>{launch_command}</li>\
+         <li>Open <code>sunrise-server.toml</code> and <code>server.properties</code> in <code>{target_esc}</code> to review the generated configuration.</li>\
+         <li>Launch the server with <code>./start-sunrise.sh</code> or <code>start-sunrise.bat</code>; if the server binary is missing, the script explains how to add it or starts the panel instead.</li>\
+         </ol></section>\
+         <section class=\"card\"><details class=\"files-details\"><summary>Provisioned files ({file_count})</summary>\
+         <ul class=\"file-list\">{files}</ul></details></section>\
+         <p class=\"muted-line\">This setup session has been invalidated. You may close this window.</p>\
          </main></body></html>",
-        esc(&result.target_dir),
-        esc(&result.summary)
+        summary = esc(&result.summary),
+        file_count = result.files.len(),
     )
 }
 
@@ -2736,12 +3368,83 @@ pub fn render_start_scripts(
     validate_script_safe(target_str, "target directory")?;
     validate_display_name(server_name, "server name")?;
     validate_display_name(world_name, "world name")?;
-    let sh = format!(
-        "#!/usr/bin/env bash\nset -euo pipefail\ncd \"{target_str}\"\nexec ./sunrise-server --config \"sunrise-server.toml\" --data-dir \"data\" --world \"{world_name}\" --name \"{server_name}\"\n"
-    );
-    let bat = format!(
-        "@echo off\r\nsetlocal\r\ncd /d \"{target_str}\"\r\nsunrise-server.exe --config \"sunrise-server.toml\" --data-dir \"data\" --world \"{world_name}\" --name \"{server_name}\"\r\n"
-    );
+    let sh_template = r##"#!/usr/bin/env bash
+set -euo pipefail
+cd "__TARGET__"
+DIR="$(pwd)"
+WORLD="__WORLD__"
+SERVER_NAME="__NAME__"
+panel_note() {
+  if [ -f "$DIR/panel.toml" ]; then
+    echo "Launch the panel separately (if installed): sunrise-panel serve --data-dir \"$DIR/data\" --bind 127.0.0.1:8787"
+  fi
+}
+if [ -x "$DIR/sunrise-server" ]; then
+  panel_note
+  exec "$DIR/sunrise-server" --config "sunrise-server.toml" --data-dir "data" --world "$WORLD" --name "$SERVER_NAME"
+fi
+if command -v sunrise-server >/dev/null 2>&1; then
+  panel_note
+  exec sunrise-server --config "sunrise-server.toml" --data-dir "data" --world "$WORLD" --name "$SERVER_NAME"
+fi
+echo "Sunrise server binary was not found."
+echo "Expected: $DIR/sunrise-server (or sunrise-server on PATH)."
+echo "Place the sunrise-server binary in $DIR, or build/install it with sunrise-starter."
+if [ -x "$DIR/sunrise-panel" ]; then
+  echo "Found sunrise-panel; starting it instead: $DIR/sunrise-panel serve --data-dir \"$DIR/data\" --bind 127.0.0.1:8787"
+  exec "$DIR/sunrise-panel" serve --data-dir "$DIR/data" --bind 127.0.0.1:8787
+fi
+if command -v sunrise-panel >/dev/null 2>&1; then
+  echo "Found sunrise-panel on PATH; starting it instead: sunrise-panel serve --data-dir \"$DIR/data\" --bind 127.0.0.1:8787"
+  exec sunrise-panel serve --data-dir "$DIR/data" --bind 127.0.0.1:8787
+fi
+echo "sunrise-panel was not found either. Install sunrise-panel or place it next to this script."
+exit 1
+"##;
+    let bat_template = r#"@echo off
+setlocal
+cd /d "__TARGET__"
+set "DIR=%~dp0"
+if exist "%DIR%sunrise-server.exe" (
+  call :panel_note
+  "%DIR%sunrise-server.exe" --config "sunrise-server.toml" --data-dir "data" --world "__WORLD__" --name "__NAME__"
+  exit /b %errorlevel%
+)
+where sunrise-server.exe >nul 2>nul
+if not errorlevel 1 (
+  call :panel_note
+  sunrise-server.exe --config "sunrise-server.toml" --data-dir "data" --world "__WORLD__" --name "__NAME__"
+  exit /b %errorlevel%
+)
+echo Sunrise server binary was not found.
+echo Expected: "%DIR%sunrise-server.exe" (or sunrise-server.exe on PATH).
+echo Place the sunrise-server.exe binary in "%DIR%", or build/install it with sunrise-starter.
+if exist "%DIR%sunrise-panel.exe" (
+  echo Found sunrise-panel; starting it instead...
+  "%DIR%sunrise-panel.exe" serve --data-dir "%DIR%data" --bind 127.0.0.1:8787
+  exit /b %errorlevel%
+)
+where sunrise-panel.exe >nul 2>nul
+if not errorlevel 1 (
+  echo Found sunrise-panel on PATH; starting it instead...
+  sunrise-panel.exe serve --data-dir "%DIR%data" --bind 127.0.0.1:8787
+  exit /b %errorlevel%
+)
+echo sunrise-panel was not found either. Install sunrise-panel or place it next to this script.
+exit /b 1
+:panel_note
+if exist "%DIR%panel.toml" echo Launch the panel separately (if installed): sunrise-panel serve --data-dir "%DIR%data" --bind 127.0.0.1:8787
+exit /b 0
+"#;
+    let sh = sh_template
+        .replace("__TARGET__", target_str)
+        .replace("__WORLD__", world_name)
+        .replace("__NAME__", server_name);
+    let bat = bat_template
+        .replace("__TARGET__", target_str)
+        .replace("__WORLD__", world_name)
+        .replace("__NAME__", server_name)
+        .replace('\n', "\r\n");
     Ok((sh, bat))
 }
 
@@ -2804,6 +3507,14 @@ pub fn atomic_provision_dir(
     target: &Path,
     files: &[ProvisionFile],
 ) -> Result<Vec<ProvisionedFile>, WizardError> {
+    atomic_provision_dir_with_progress(target, files, &mut |_, _, _| {})
+}
+
+fn atomic_provision_dir_with_progress(
+    target: &Path,
+    files: &[ProvisionFile],
+    progress: ProvisionProgress<'_>,
+) -> Result<Vec<ProvisionedFile>, WizardError> {
     let parent = target.parent().ok_or_else(|| {
         WizardError::bad_request("invalid_target", "target directory has no parent")
     })?;
@@ -2830,7 +3541,8 @@ pub fn atomic_provision_dir(
     let staged = (|| -> Result<Vec<ProvisionedFile>, WizardError> {
         let mut written = Vec::with_capacity(files.len());
         let mut seen = HashSet::new();
-        for file in files {
+        let total = files.len().max(1);
+        for (idx, file) in files.iter().enumerate() {
             let parts = FileJail::validate_relative(&file.path)
                 .map_err(|e| WizardError::bad_request("invalid_path", e.message()))?;
             let rel = parts.join("/");
@@ -2840,6 +3552,8 @@ pub fn atomic_provision_dir(
                     format!("duplicate provisioned file: {rel}"),
                 ));
             }
+            let pct = 65 + ((idx * 20) / total) as u8;
+            progress(pct, Some((idx + 1, total)), &format!("Writing {rel}..."));
             let mut path = staging.clone();
             for part in &parts {
                 path.push(part);
@@ -2916,7 +3630,11 @@ pub fn atomic_provision_dir(
     }
 }
 
-fn load_smod_artifact(w: &SetupWizard, plugin: &CatalogPlugin) -> Result<Vec<u8>, WizardError> {
+fn load_smod_artifact(
+    w: &SetupWizard,
+    plugin: &CatalogPlugin,
+    on_phase: &mut dyn FnMut(&str),
+) -> Result<Vec<u8>, WizardError> {
     validate_catalog_id(&plugin.id)?;
     validate_catalog_id(&plugin.canonical_id)?;
     validate_catalog_id(plugin.manifest_id())?;
@@ -2992,6 +3710,7 @@ fn load_smod_artifact(w: &SetupWizard, plugin: &CatalogPlugin) -> Result<Vec<u8>
             let bytes = fs::read(&path).map_err(|e| {
                 WizardError::bad_request("offline_artifact_unreadable", e.to_string())
             })?;
+            on_phase(&format!("Verifying SHA-256 for {}...", plugin.name));
             let actual = sha256_hex(&bytes);
             if !actual.eq_ignore_ascii_case(&plugin.sha256) {
                 return Err(WizardError::bad_request(
@@ -3053,6 +3772,7 @@ fn load_smod_artifact(w: &SetupWizard, plugin: &CatalogPlugin) -> Result<Vec<u8>
         .collect();
     let mut fetched = None;
     let mut last_err = None;
+    on_phase(&format!("Downloading {}...", plugin.name));
     for url in &candidate_urls {
         match resourcepacks::fetch_external_archive(url, &allowlist, MAX_MAP_UPLOAD_BYTES) {
             Ok((bytes, _)) => {
@@ -3074,6 +3794,7 @@ fn load_smod_artifact(w: &SetupWizard, plugin: &CatalogPlugin) -> Result<Vec<u8>
             ),
         )
     })?;
+    on_phase(&format!("Verifying SHA-256 for {}...", plugin.name));
     let actual = sha256_hex(&bytes);
     if !actual.eq_ignore_ascii_case(&plugin.sha256) {
         return Err(WizardError::bad_request(
@@ -3128,6 +3849,16 @@ fn provision(
     state: &WizardState,
     target: &Path,
 ) -> Result<ProvisionResult, WizardError> {
+    provision_with_progress(w, state, target, &mut |_, _, _| {})
+}
+
+fn provision_with_progress(
+    w: &SetupWizard,
+    state: &WizardState,
+    target: &Path,
+    progress: ProvisionProgress<'_>,
+) -> Result<ProvisionResult, WizardError> {
+    progress(2, None, "Preparing provisioning...");
     let cfg = state
         .config
         .as_ref()
@@ -3172,11 +3903,26 @@ fn provision(
         ));
     }
     let mut smod_files: Vec<(String, Vec<u8>)> = Vec::new();
-    for plugin in &selected_plugins {
-        let bytes = load_smod_artifact(w, plugin)?;
+    let plugin_total = selected_plugins.len();
+    for (idx, plugin) in selected_plugins.iter().enumerate() {
+        let pct = 5 + ((idx * 50) / plugin_total.max(1)) as u8;
+        let counter = Some((idx + 1, plugin_total));
+        progress(
+            pct,
+            counter,
+            &format!(
+                "Downloading {} ({}/{})...",
+                plugin.name,
+                idx + 1,
+                plugin_total
+            ),
+        );
+        let bytes = load_smod_artifact(w, plugin, &mut |phase| {
+            progress(pct, counter, phase);
+        })?;
         smod_files.push((format!("plugins/{}.smod", plugin.manifest_id()), bytes));
     }
-
+    progress(60, None, "Rendering configuration files...");
     let properties = build_server_properties(world, cfg)?;
     let sunrise_toml = build_sunrise_server_toml(cfg, &selected_plugins);
     let (sh, bat) = render_start_scripts(target, &cfg.server_name, level_name)?;
@@ -3233,9 +3979,11 @@ fn provision(
         }
     }
 
-    let mut provisioned = atomic_provision_dir(target, &files)?;
+    progress(64, None, "Writing provisioned files...");
+    let mut provisioned = atomic_provision_dir_with_progress(target, &files, progress)?;
     let mut admin_token = None;
     if cfg.panel_enabled && cfg.panel_auth_mode == PanelAuthMode::Token {
+        progress(88, None, "Writing panel.sqlite...");
         let db_path = target.join("data").join("panel.sqlite");
         let issued = (|| -> Result<String, String> {
             let store = Store::open(&db_path)?;
@@ -3272,6 +4020,7 @@ fn provision(
             }
         }
     }
+    progress(96, None, "Finalizing provisioning...");
     let target_str = target.display().to_string();
     let summary = format!(
         "Provisioned Sunrise server '{}' ({}, {}) at {} with {} plugins, {} files. Launch with ./start-sunrise.sh or start-sunrise.bat.",
@@ -3282,7 +4031,7 @@ fn provision(
         selected_plugins.len(),
         provisioned.len()
     );
-    Ok(ProvisionResult {
+    let result = ProvisionResult {
         target_dir: target_str,
         files: provisioned,
         plugins: selected_plugins.into_iter().map(|p| p.id).collect(),
@@ -3295,7 +4044,9 @@ fn provision(
             .panel_enabled
             .then(|| format!("http://127.0.0.1:{}/login", cfg.panel_port)),
         summary,
-    })
+    };
+    progress(100, None, "Provisioning complete");
+    Ok(result)
 }
 
 // ─── Middleware ────────────────────────────────────────────────────────────

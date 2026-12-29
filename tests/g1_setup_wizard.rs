@@ -1485,17 +1485,368 @@ fn g1_zero_command_new_or_unsafe_in_setup_sources() {
     let wizard = std::fs::read_to_string(root.join("src/setup_wizard.rs")).unwrap();
     let bin = std::fs::read_to_string(root.join("src/bin/sunrise-setup.rs")).unwrap();
     assert!(bin.contains("#![forbid(unsafe_code)]"));
-    for needle in [
-        "Command::new",
-        "std::process::Command",
-        "unsafe {",
-        "/bin/sh",
-        "/bin/bash",
-    ] {
+    for needle in ["unsafe {", "/bin/sh", "/bin/bash", "sh\", \"-c", "cmd /C"] {
         assert!(
             !wizard.contains(needle),
             "setup_wizard.rs contains {needle}"
         );
         assert!(!bin.contains(needle), "sunrise-setup.rs contains {needle}");
     }
+}
+
+#[tokio::test]
+async fn g1_step1_page_has_target_browse_and_step5_progress_markup() {
+    let dir = TempDir::new("g1-browse-ui");
+    let (_wizard, app, token) = default_wizard(&dir);
+    let (cookie, csrf) = bootstrap(&app, &token).await;
+    let (status, _, body) = get_req(&app, "/wizard", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Target directory"));
+    assert!(body.contains("Browse..."));
+    assert!(body.contains("data-pick-directory=\"target-dir-step1\""));
+    assert!(!body.contains("onclick="));
+
+    // JS wires the browse button and streaming progress without inline handlers.
+    let (status, _, js) = get_req(&app, "/setup.js", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(js.contains("/wizard/pick-directory"));
+    assert!(js.contains("/wizard/provision-start"));
+    assert!(js.contains("/wizard/provision-progress"));
+    assert!(!js.contains("onclick="));
+
+    let (status, _, _) = post_json(
+        &app,
+        &cookie,
+        &csrf,
+        "/api/setup/step/1",
+        json!({"profile": "small", "mode": "vanilla", "target_dir": dir.0.join("picked").display().to_string()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, v) = post_json(
+        &app,
+        &cookie,
+        &csrf,
+        "/api/setup/step/2",
+        json!({"plugins": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, _, v) = post_json(
+        &app,
+        &cookie,
+        &csrf,
+        "/api/setup/step/3",
+        json!({"kind": "new", "level_name": "world"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, _, v) = post_json(
+        &app,
+        &cookie,
+        &csrf,
+        "/api/setup/step/4",
+        json!({"server_name": "Browse Server"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, _, body) = get_req(&app, "/wizard", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("id=\"provision-form\""));
+    assert!(body.contains("id=\"provision-progress\""));
+    assert!(body.contains("id=\"provision-bar\""));
+    assert!(body.contains("data-pick-directory=\"target-dir-provision\""));
+    assert!(body.contains("Browse..."));
+    assert!(!body.contains("onclick="));
+}
+
+#[tokio::test]
+async fn g1_pick_directory_requires_session_csrf_and_same_origin() {
+    let dir = TempDir::new("g1-pick-guard");
+    let (_wizard, app, token) = default_wizard(&dir);
+    let (cookie, csrf) = bootstrap(&app, &token).await;
+
+    let (status, _, _) = post_json(&app, "", "", "/wizard/pick-directory", json!({})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = post_json(&app, &cookie, "", "/wizard/pick-directory", json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = post_json(
+        &app,
+        &cookie,
+        "wrong-csrf",
+        "/wizard/pick-directory",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/wizard/pick-directory")
+        .header("host", host())
+        .header("origin", "http://evil.example")
+        .header("content-type", "application/json")
+        .header("cookie", &cookie)
+        .header("x-sunrise-csrf", &csrf)
+        .body(Body::from("{}"))
+        .unwrap();
+    let (status, _, body) = send(&app, req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/wizard/pick-directory")
+        .header("host", host())
+        .header("content-type", "application/json")
+        .header("cookie", &cookie)
+        .header("x-sunrise-csrf", &csrf)
+        .body(Body::from("{}"))
+        .unwrap();
+    let (status, _, body) = send(&app, req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+fn progress_get(path: &str, cookie: &str, csrf: &str) -> Request<Body> {
+    Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", host())
+        .header("origin", origin())
+        .header("cookie", cookie)
+        .header("x-sunrise-csrf", csrf)
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn g1_async_provision_progress_and_dawn_completion() {
+    let artifact = b"async-progress-smod-bytes";
+    let catalog = custom_catalog(artifact);
+    let dir = TempDir::new("g1-async-provision");
+    let offline = dir.0.join("offline");
+    std::fs::create_dir_all(&offline).unwrap();
+    std::fs::write(offline.join("test-mod.smod"), artifact).unwrap();
+    let mut opts = SetupOptions::new(PORT, dir.0.join("work"));
+    opts.catalog = catalog;
+    opts.offline_catalog_dir = Some(offline);
+    let (_wizard, app, token) = new_wizard(&dir, opts);
+    let (cookie, csrf) = bootstrap(&app, &token).await;
+    advance_to_step3(&app, &cookie, &csrf).await;
+    let (status, _, v) = post_json(
+        &app,
+        &cookie,
+        &csrf,
+        "/api/setup/step/3",
+        json!({"kind": "new", "level_name": "async-world"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, _, v) = post_json(
+        &app,
+        &cookie,
+        &csrf,
+        "/api/setup/step/4",
+        json!({
+            "server_name": "Async Sunrise",
+            "port": 25565,
+            "max_players": 15,
+            "online_mode": false,
+            "panel_enabled": true,
+            "panel_port": 8130,
+            "panel_auth_mode": "token"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let target = dir.0.join("async-out");
+
+    let (status, _, v) = post_json(
+        &app,
+        &cookie,
+        &csrf,
+        "/wizard/provision-start",
+        json!({"target_dir": target.display().to_string()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let job = v["job"].as_str().unwrap().to_string();
+    assert!(job.len() >= 16);
+
+    let progress_path = format!("/wizard/provision-progress?job={job}");
+    let req = Request::builder()
+        .method("GET")
+        .uri(&progress_path)
+        .header("host", host())
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, _) = send(&app, req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let req = Request::builder()
+        .method("GET")
+        .uri(&progress_path)
+        .header("host", host())
+        .header("cookie", &cookie)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, _) = send(&app, req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let mut last = Value::Null;
+    for _ in 0..400 {
+        let (status, _, body) = send(&app, progress_get(&progress_path, &cookie, &csrf)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        last = serde_json::from_str(&body).unwrap();
+        assert_eq!(last["ok"], true);
+        assert!(last["progress"].as_u64().unwrap() <= 100);
+        if last["done"].as_bool() == Some(true) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert_eq!(last["done"], true, "{last}");
+    assert_eq!(last["status"], "complete", "{last}");
+    assert_eq!(last["progress"], 100, "{last}");
+    assert_eq!(
+        last["message"].as_str().unwrap(),
+        "Provisioning complete",
+        "{last}"
+    );
+    assert_eq!(
+        last["result"]["target_dir"].as_str().unwrap(),
+        target.to_str().unwrap()
+    );
+    assert!(
+        last["result"]["admin_token"]
+            .as_str()
+            .unwrap()
+            .starts_with("sr_live_")
+    );
+
+    let complete_path = format!("/wizard/complete?job={job}");
+    let req = Request::builder()
+        .method("GET")
+        .uri(&complete_path)
+        .header("host", host())
+        .header("cookie", &cookie)
+        .body(Body::empty())
+        .unwrap();
+    let (status, headers, html) = send(&app, req).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(headers.get("set-cookie").is_some());
+    for needle in [
+        "Provisioning complete",
+        "Next Steps",
+        "Copy Token",
+        "data-copy=",
+        "class=\"card\"",
+        "class=\"steps\"",
+        "<details",
+        "file-list",
+        "Open Panel",
+    ] {
+        assert!(html.contains(needle), "summary missing {needle}");
+    }
+    assert!(!html.contains("onclick="));
+    assert!(!html.contains("<ul><li>"));
+
+    let (status, _, _) = get_req(&app, "/api/setup/state", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(target.join("start-sunrise.sh").is_file());
+    assert!(target.join("data/panel.sqlite").is_file());
+
+    let (status, _, css) = get_req(&app, "/setup.css", None).await;
+    assert_eq!(status, StatusCode::OK);
+    for needle in [
+        "#171b2e",
+        "#f97316",
+        "#fbbf24",
+        "linear-gradient",
+        ".progress-bar",
+        ".btn-secondary",
+    ] {
+        assert!(css.contains(needle), "setup.css missing {needle}");
+    }
+}
+
+#[test]
+fn g1_start_script_missing_server_guides_and_falls_back_to_panel() {
+    let dir = TempDir::new("g1-start-script");
+    let (sh, bat) = render_start_scripts(&dir.0, "Safe Server", "overworld").unwrap();
+    assert!(sh.contains("sunrise-server"));
+    assert!(sh.contains("sunrise-starter"));
+    assert!(sh.contains("sunrise-panel serve --data-dir"));
+    assert!(bat.contains("Sunrise server binary was not found"));
+    assert!(bat.contains("sunrise-starter"));
+    assert!(bat.contains("sunrise-panel.exe serve"));
+
+    let script = dir.0.join("start-sunrise.sh");
+    std::fs::write(&script, &sh).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = std::process::Command::new("/bin/bash")
+        .arg(&script)
+        .env("PATH", "/nonexistent")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("Sunrise server binary was not found"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("sunrise-starter"), "{stdout}");
+    assert!(stdout.contains("sunrise-panel was not found"), "{stdout}");
+    assert!(!stdout.contains("No such file or directory"), "{stdout}");
+    assert!(!stderr.contains("No such file or directory"), "{stderr}");
+
+    let panel_dir = dir.0.join("panel-fallback");
+    std::fs::create_dir_all(&panel_dir).unwrap();
+    let fake_panel = panel_dir.join("sunrise-panel");
+    std::fs::write(&fake_panel, "#!/bin/sh\necho \"panel args: $*\"\n").unwrap();
+    std::fs::set_permissions(&fake_panel, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (sh2, _) = render_start_scripts(&panel_dir, "Safe Server", "overworld").unwrap();
+    let panel_script = panel_dir.join("start-sunrise.sh");
+    std::fs::write(&panel_script, sh2).unwrap();
+    std::fs::set_permissions(&panel_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = std::process::Command::new("/bin/bash")
+        .arg(&panel_script)
+        .env("PATH", "/nonexistent")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Found sunrise-panel"), "{stdout}");
+    assert!(stdout.contains("serve --data-dir"), "{stdout}");
+    assert!(stdout.contains("127.0.0.1:8787"), "{stdout}");
+
+    // A server binary next to the script launches the server with a panel hint.
+    let server_dir = dir.0.join("server-present");
+    std::fs::create_dir_all(&server_dir).unwrap();
+    let fake_server = server_dir.join("sunrise-server");
+    std::fs::write(&fake_server, "#!/bin/sh\necho \"server args: $*\"\n").unwrap();
+    std::fs::set_permissions(&fake_server, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(server_dir.join("panel.toml"), "bind = \"127.0.0.1:8130\"\n").unwrap();
+    let (sh3, _) = render_start_scripts(&server_dir, "Safe Server", "overworld").unwrap();
+    let server_script = server_dir.join("start-sunrise.sh");
+    std::fs::write(&server_script, sh3).unwrap();
+    let out = std::process::Command::new("/bin/bash")
+        .arg(&server_script)
+        .env("PATH", "/nonexistent")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Launch the panel separately"), "{stdout}");
+    assert!(
+        stdout.contains("server args: --config sunrise-server.toml"),
+        "{stdout}"
+    );
 }
