@@ -496,7 +496,22 @@ pub fn validate_smod_archive(bytes: &[u8]) -> Result<ValidatedSmod, ModsError> {
             lower.ends_with(".so") || lower.ends_with(".dylib") || lower.ends_with(".dll")
         })
         .map(|e| e.path.clone())
-        .ok_or_else(|| ModsError::invalid("missing native cdylib artifact (*.so/.dylib/.dll)"))?;
+        .or_else(|| {
+            let has_cargo = report
+                .entries
+                .iter()
+                .any(|e| !e.is_dir && e.path == "Cargo.toml");
+            if has_cargo && manifest.native.is_some() {
+                Some("Cargo.toml".to_string())
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| {
+            ModsError::invalid(
+                "missing native artifact (*.so/.dylib/.dll or Cargo.toml with [native])",
+            )
+        })?;
     Ok(ValidatedSmod {
         mod_id,
         manifest,
