@@ -473,8 +473,10 @@ pub fn validate_smod_archive(bytes: &[u8]) -> Result<ValidatedSmod, ModsError> {
     }
     let manifest: ModManifest = toml::from_str(&manifest_text)
         .map_err(|e| ModsError::invalid(format!("invalid sunrise-mod.toml: {e}")))?;
-    if manifest.side != "server" {
-        return Err(ModsError::invalid("manifest side must be \"server\""));
+    if !matches!(manifest.side.as_str(), "server" | "both" | "universal") {
+        return Err(ModsError::invalid(
+            "manifest side must be \"server\", \"both\", or \"universal\"",
+        ));
     }
     if manifest.api != SUPPORTED_API {
         return Err(ModsError::invalid(format!(
@@ -493,9 +495,7 @@ pub fn validate_smod_archive(bytes: &[u8]) -> Result<ValidatedSmod, ModsError> {
             let lower = e.path.to_ascii_lowercase();
             let ext_ok =
                 lower.ends_with(".so") || lower.ends_with(".dylib") || lower.ends_with(".dll");
-            let name_ok = lower.starts_with("libsunrise_")
-                || (lower.ends_with(".dll") && lower.starts_with("sunrise_"));
-            ext_ok && name_ok
+            ext_ok
         })
         .map(|e| e.path.clone())
         .ok_or_else(|| {
