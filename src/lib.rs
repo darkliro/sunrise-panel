@@ -27,6 +27,7 @@ pub mod routes;
 pub mod setup_wizard;
 pub mod state;
 pub mod store;
+pub mod supervisor;
 pub mod wire;
 pub mod world;
 

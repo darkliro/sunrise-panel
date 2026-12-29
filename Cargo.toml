@@ -34,7 +34,7 @@ toml = "0.8"
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.32", features = ["fs"] }
+nix = { version = "0.32", features = ["fs", "signal"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

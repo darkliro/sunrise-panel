@@ -2693,6 +2693,8 @@ fn build_panel_toml(cfg: &Step4Config, tailscale_socket: &str) -> Result<String,
         resourcepack_external_fetch: false,
         resourcepack_external_hosts: Vec::new(),
         catalog_online: true,
+        server_binaries: std::collections::BTreeMap::new(),
+        server_binary_allowlist: Vec::new(),
     };
     toml::to_string(&config)
         .map_err(|e| WizardError::internal(format!("serialize panel.toml: {e}")))

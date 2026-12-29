@@ -1,7 +1,10 @@
 //! E1b versioned mutations, optimistic concurrency, idempotency, and audit.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -48,6 +51,7 @@ use crate::store::{
     AuditRecord, StepUpFailure, Store, make_uuidv7, now_ms, random_bytes, sha256_hex,
     step_up_fingerprint,
 };
+use crate::supervisor::{ProcessSupervisor, SupervisorError, SupervisorErrorKind};
 use crate::wire::{
     ActionInput, ActionKind, ActionOutcome, ActionRequest, ActionTarget, AnnouncementScope,
     AnticheatVerdict, AppealDecision, ContainerRef, CronActionKind, DangerLevel, EconomyCaseStatus,
@@ -115,6 +119,8 @@ pub struct BackupRecord {
     pub server_id: String,
     pub label: Option<String>,
     pub manifest_sha256: String,
+    #[serde(default)]
+    pub archive_sha256: String,
     pub size_bytes: u64,
     pub created_at_ms: u64,
     pub status: String,
@@ -278,6 +284,10 @@ enum StateMutation {
         server_id: String,
         command: String,
     },
+    SupervisorLifecycle {
+        server_id: String,
+        op: LifecycleOp,
+    },
     WriteFile {
         server_id: String,
         path: String,
@@ -336,6 +346,7 @@ pub struct MutationEngine {
     unmask_records: HashMap<String, UnmaskRecord>,
     files_root: PathBuf,
     config_root: PathBuf,
+    supervisor: Option<Arc<ProcessSupervisor>>,
     mods: ModsManager,
     catalog: CatalogClient,
     datapacks: DatapacksManager,
@@ -385,6 +396,7 @@ impl Default for MutationEngine {
             unmask_records: HashMap::new(),
             files_root: PathBuf::from("data/server"),
             config_root: PathBuf::from("data/server/config"),
+            supervisor: None,
             mods: ModsManager::default(),
             catalog: CatalogClient::new(),
             datapacks: DatapacksManager::default(),
@@ -922,8 +934,9 @@ fn slots_hash(slots: &[Option<crate::wire::ItemStack>]) -> String {
 }
 
 const MAX_BACKUP_FILES: usize = 4096;
-const MAX_BACKUP_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_BACKUP_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BACKUP_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BACKUP_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+static BACKUP_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BackupFileEntry {
@@ -936,7 +949,18 @@ struct BackupFileEntry {
 struct BackupManifest {
     server_id: String,
     created_at_ms: u64,
+    #[serde(default)]
+    archive_sha256: String,
     files: Vec<BackupFileEntry>,
+}
+
+struct BackupSnapshot {
+    files: Vec<(String, Vec<u8>)>,
+    manifest_json: String,
+    manifest_sha256: String,
+    archive_sha256: String,
+    size_bytes: u64,
+    file_count: usize,
 }
 
 fn safe_backup_rel(path: &str) -> bool {
@@ -951,18 +975,82 @@ fn safe_backup_rel(path: &str) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-fn backup_dir(root: &std::path::Path, server_id: &str, backup_id: &str) -> PathBuf {
+fn backup_dir(root: &Path, server_id: &str, backup_id: &str) -> PathBuf {
     root.join("backups").join(server_id).join(backup_id)
 }
 
 type BackupFileBytes = Vec<(String, Vec<u8>)>;
 
-fn collect_backup_entries(
-    root: &std::path::Path,
-) -> Result<(Vec<BackupFileEntry>, BackupFileBytes), String> {
+#[cfg(unix)]
+fn backup_entry_nlink(md: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    md.nlink()
+}
+
+#[cfg(not(unix))]
+fn backup_entry_nlink(_md: &std::fs::Metadata) -> u64 {
+    1
+}
+
+#[cfg(windows)]
+fn backup_is_reparse(md: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn backup_is_reparse(_md: &std::fs::Metadata) -> bool {
+    false
+}
+
+fn sync_backup_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let handle = std::fs::File::open(dir).map_err(|e| e.to_string())?;
+        handle.sync_all().map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+fn canonical_backup_root(root: &Path, server_id: &str) -> Result<PathBuf, String> {
+    if server_id.is_empty()
+        || server_id.len() > 64
+        || server_id == "."
+        || server_id == ".."
+        || server_id.contains('/')
+        || server_id.contains('\\')
+        || server_id.chars().any(|c| c.is_control())
+    {
+        return Err("invalid server id".into());
+    }
+    std::fs::create_dir_all(root).map_err(|e| format!("create server data root: {e}"))?;
+    let root_md = std::fs::symlink_metadata(root).map_err(|e| e.to_string())?;
+    if root_md.file_type().is_symlink() || backup_is_reparse(&root_md) || !root_md.is_dir() {
+        return Err("server data root must be a real directory".into());
+    }
+    let base = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let dir = base.join(server_id);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create server directory: {e}"))?;
+    let md = std::fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
+    if md.file_type().is_symlink() || backup_is_reparse(&md) || !md.is_dir() {
+        return Err("world directory must be a real directory inside server root".into());
+    }
+    let canonical = std::fs::canonicalize(&dir).map_err(|e| e.to_string())?;
+    if !canonical.starts_with(&base) {
+        return Err("world directory escapes server root".into());
+    }
+    Ok(canonical)
+}
+
+fn collect_backup_entries(root: &Path) -> Result<(Vec<BackupFileEntry>, BackupFileBytes), String> {
     fn walk(
-        base: &std::path::Path,
-        dir: &std::path::Path,
+        base: &Path,
+        dir: &Path,
         entries: &mut Vec<BackupFileEntry>,
         files: &mut Vec<(String, Vec<u8>)>,
         total: &mut u64,
@@ -973,19 +1061,19 @@ fn collect_backup_entries(
         };
         for entry in rd.flatten() {
             let path = entry.path();
-            let md = match std::fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            if md.file_type().is_symlink() {
-                continue;
+            let md = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if md.file_type().is_symlink() || backup_is_reparse(&md) {
+                return Err("backup refuses symlinks/reparse points".into());
             }
             if md.is_dir() {
                 walk(base, &path, entries, files, total)?;
                 continue;
             }
             if !md.is_file() {
-                continue;
+                return Err("backup refuses FIFO/socket/device/non-regular entries".into());
+            }
+            if backup_entry_nlink(&md) > 1 {
+                return Err("backup refuses hardlinked files".into());
             }
             if entries.len() >= MAX_BACKUP_FILES {
                 return Err("backup file count cap exceeded".into());
@@ -1007,6 +1095,9 @@ fn collect_backup_entries(
                 return Err("backup contains unsafe relative path".into());
             }
             let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > MAX_BACKUP_FILE_BYTES {
+                return Err("backup file size cap exceeded".into());
+            }
             entries.push(BackupFileEntry {
                 path: rel.clone(),
                 size_bytes: bytes.len() as u64,
@@ -1019,12 +1110,35 @@ fn collect_backup_entries(
     let mut entries = Vec::new();
     let mut files = Vec::new();
     let mut total = 0u64;
-    if root.exists() {
-        walk(root, root, &mut entries, &mut files, &mut total)?;
+    match std::fs::symlink_metadata(root) {
+        Ok(md) => {
+            if md.file_type().is_symlink() || backup_is_reparse(&md) || !md.is_dir() {
+                return Err("backup root must be a real directory".into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((entries, files));
+        }
+        Err(e) => return Err(e.to_string()),
     }
+    let canonical = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    walk(&canonical, &canonical, &mut entries, &mut files, &mut total)?;
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok((entries, files))
+}
+
+fn compute_backup_archive_sha(entries: &[BackupFileEntry]) -> String {
+    let mut material = Vec::new();
+    for entry in entries {
+        material.extend_from_slice(entry.path.as_bytes());
+        material.push(0);
+        material.extend_from_slice(entry.size_bytes.to_string().as_bytes());
+        material.push(0);
+        material.extend_from_slice(entry.sha256.as_bytes());
+        material.push(b'\n');
+    }
+    sha256_hex(&material)
 }
 
 fn build_backup_manifest(
@@ -1032,9 +1146,11 @@ fn build_backup_manifest(
     now: u64,
     entries: Vec<BackupFileEntry>,
 ) -> Result<(String, String), MutationError> {
+    let archive_sha256 = compute_backup_archive_sha(&entries);
     let manifest = BackupManifest {
         server_id: server_id.to_string(),
         created_at_ms: now,
+        archive_sha256,
         files: entries,
     };
     let manifest_json = serde_json::to_string(&manifest)
@@ -1044,30 +1160,56 @@ fn build_backup_manifest(
 }
 
 fn write_backup_archive(
-    root: &std::path::Path,
+    root: &Path,
     server_id: &str,
     backup_id: &str,
     manifest_json: &str,
     files: &[(String, Vec<u8>)],
 ) -> Result<(), String> {
-    let dir = backup_dir(root, server_id, backup_id);
-    std::fs::create_dir_all(dir.join("files")).map_err(|e| e.to_string())?;
-    for (rel, bytes) in files {
-        if !safe_backup_rel(rel) {
-            return Err("unsafe backup file path".into());
+    let parent = root.join("backups").join(server_id);
+    std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
+    let dir = parent.join(backup_id);
+    let tmp = parent.join(format!(
+        ".{backup_id}.tmp-{}-{}",
+        std::process::id(),
+        BACKUP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let res: Result<(), String> = (|| {
+        std::fs::create_dir_all(tmp.join("files")).map_err(|e| e.to_string())?;
+        for (rel, bytes) in files {
+            if !safe_backup_rel(rel) {
+                return Err("unsafe backup file path".into());
+            }
+            let dest = tmp.join("files").join(rel);
+            if let Some(p) = dest.parent() {
+                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            }
+            let mut f = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
+            f.write_all(bytes).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
         }
-        let dest = dir.join("files").join(rel);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        sync_backup_dir(&tmp.join("files"))?;
+        let mut mf = std::fs::File::create(tmp.join("manifest.json")).map_err(|e| e.to_string())?;
+        mf.write_all(manifest_json.as_bytes())
+            .map_err(|e| e.to_string())?;
+        mf.sync_all().map_err(|e| e.to_string())?;
+        drop(mf);
+        sync_backup_dir(&tmp)?;
+        if dir.exists() {
+            return Err("backup archive already exists".into());
         }
-        std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &dir).map_err(|e| e.to_string())?;
+        sync_backup_dir(&parent)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_dir_all(&tmp);
     }
-    std::fs::write(dir.join("manifest.json"), manifest_json).map_err(|e| e.to_string())?;
-    Ok(())
+    res
 }
 
 fn verify_backup_archive(
-    root: &std::path::Path,
+    root: &Path,
     server_id: &str,
     backup: &BackupRecord,
 ) -> Result<(), MutationError> {
@@ -1101,6 +1243,15 @@ fn verify_backup_archive(
             "backup archive belongs to another server",
         ));
     }
+    if !manifest.archive_sha256.is_empty()
+        && manifest.archive_sha256 != compute_backup_archive_sha(&manifest.files)
+    {
+        return Err(MutationError::new(
+            409,
+            ErrorCode::Conflict,
+            "backup archive digest mismatch; refusing restore",
+        ));
+    }
     for entry in &manifest.files {
         if !safe_backup_rel(&entry.path) {
             return Err(MutationError::new(
@@ -1109,6 +1260,13 @@ fn verify_backup_archive(
                 "backup manifest contains an unsafe path",
             ));
         }
+        reject_symlink_components(&dir.join("files"), &entry.path).map_err(|_| {
+            MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "backup archive contains a symlink; refusing restore",
+            )
+        })?;
         let bytes = std::fs::read(dir.join("files").join(&entry.path)).map_err(|_| {
             MutationError::new(
                 409,
@@ -1132,7 +1290,7 @@ fn reject_symlink_components(base: &std::path::Path, rel: &str) -> Result<(), St
     for part in rel.split('/') {
         cur.push(part);
         match std::fs::symlink_metadata(&cur) {
-            Ok(md) if md.file_type().is_symlink() => {
+            Ok(md) if md.file_type().is_symlink() || backup_is_reparse(&md) => {
                 return Err("refusing to follow symlinked path".into());
             }
             Ok(_) => {}
@@ -1148,7 +1306,7 @@ fn prepare_restore_destination(
     rel: &str,
 ) -> Result<PathBuf, String> {
     match std::fs::symlink_metadata(server_root) {
-        Ok(md) if md.file_type().is_symlink() => {
+        Ok(md) if md.file_type().is_symlink() || backup_is_reparse(&md) => {
             return Err("refusing symlinked server root".into());
         }
         Ok(md) if !md.is_dir() => return Err("server root is not a directory".into()),
@@ -1163,7 +1321,7 @@ fn prepare_restore_destination(
     for part in &parts[..parts.len().saturating_sub(1)] {
         cur.push(part);
         match std::fs::symlink_metadata(&cur) {
-            Ok(md) if md.file_type().is_symlink() => {
+            Ok(md) if md.file_type().is_symlink() || backup_is_reparse(&md) => {
                 return Err("refusing to restore through symlinked ancestor".into());
             }
             Ok(md) if !md.is_dir() => {
@@ -1178,7 +1336,7 @@ fn prepare_restore_destination(
     }
     let dest = cur.join(parts.last().copied().unwrap_or(rel));
     match std::fs::symlink_metadata(&dest) {
-        Ok(md) if md.file_type().is_symlink() => {
+        Ok(md) if md.file_type().is_symlink() || backup_is_reparse(&md) => {
             return Err("refusing to restore over symlink".into());
         }
         Ok(md) if md.is_dir() => {
@@ -1253,7 +1411,7 @@ fn restore_backup_archive(
                 Ok(m) => m,
                 Err(_) => continue,
             };
-            if md.file_type().is_symlink() {
+            if md.file_type().is_symlink() || backup_is_reparse(&md) {
                 continue;
             }
             if md.is_dir() {
@@ -1280,6 +1438,18 @@ fn restore_backup_archive(
     }
     prune(&server_root, &server_root, &keep)?;
     Ok(())
+}
+
+fn map_supervisor_error(err: SupervisorError) -> MutationError {
+    match err.kind {
+        SupervisorErrorKind::InvalidBinary => MutationError::new(
+            400,
+            ErrorCode::InvalidInput,
+            format!("local server binary rejected: {}", err.message),
+        ),
+        SupervisorErrorKind::Conflict => MutationError::new(409, ErrorCode::Conflict, err.message),
+        SupervisorErrorKind::Io => MutationError::new(500, ErrorCode::Internal, err.message),
+    }
 }
 
 fn next_revision(
@@ -2077,12 +2247,38 @@ impl MutationEngine {
                     }
                 }
                 StateMutation::ConsoleDispatch { server_id, command } => {
+                    if let Some(supervisor) = &self.supervisor
+                        && let Err(e) = supervisor
+                            .send_console(&server_id, &command)
+                            .map_err(map_supervisor_error)
+                    {
+                        return self.audit_append_failed(
+                            store,
+                            &audit,
+                            &format!("console dispatch failed: {}", e.message),
+                            &request.action_id,
+                        );
+                    }
                     store.append_log(
                         &server_id,
                         "info",
                         "panel",
                         &format!("[panel] dispatched console command: {command}"),
                     );
+                }
+                StateMutation::SupervisorLifecycle { server_id, op } => {
+                    if let Some(supervisor) = &self.supervisor
+                        && let Err(e) = supervisor
+                            .apply_lifecycle(&server_id, op)
+                            .map_err(map_supervisor_error)
+                    {
+                        return self.audit_append_failed(
+                            store,
+                            &audit,
+                            &format!("server lifecycle {op:?} failed: {}", e.message),
+                            &request.action_id,
+                        );
+                    }
                 }
                 StateMutation::WriteFile {
                     server_id,
@@ -2532,6 +2728,11 @@ impl MutationEngine {
             return Err(MutationError::invalid(
                 "console command must not contain CR, LF, NUL or control characters",
             ));
+        }
+        if let Some(supervisor) = &self.supervisor {
+            supervisor
+                .preflight_console(server_id)
+                .map_err(map_supervisor_error)?;
         }
         let command = command.trim_matches(' ').to_string();
         let key = format!("console:{server_id}");
@@ -4220,6 +4421,11 @@ impl MutationEngine {
         if countdown_secs > 3600 {
             return Err(MutationError::invalid("countdown_secs exceeds cap"));
         }
+        if let Some(supervisor) = &self.supervisor {
+            supervisor
+                .preflight_lifecycle(server_id, op)
+                .map_err(map_supervisor_error)?;
+        }
         let key = format!("lifecycle:{server_id}");
         let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
         let current = self.lifecycle.get(server_id);
@@ -4248,6 +4454,10 @@ impl MutationEngine {
             },
             StateMutation::SetLifecycle {
                 state: state.clone(),
+            },
+            StateMutation::SupervisorLifecycle {
+                server_id: server_id.to_string(),
+                op,
             },
         ];
         let broadcast_seq = self.broadcasts.last().map(|b| b.seq + 1).unwrap_or(1);
@@ -4474,28 +4684,26 @@ impl MutationEngine {
         let mut backup_id = None;
         if matches!(updated.action, CronActionKind::BackupCreate) {
             let id = format!("b-{}", make_uuidv7(now));
-            let (entries, files) = collect_backup_entries(&self.files_root.join(&server_id))
-                .map_err(MutationError::invalid)?;
-            let size_bytes = entries.iter().map(|e| e.size_bytes).sum();
-            let (manifest_json, manifest) = build_backup_manifest(&server_id, now, entries)?;
+            let snap = self.snapshot_world(&server_id, now)?;
             let record = BackupRecord {
                 backup_id: id.clone(),
                 server_id: server_id.clone(),
                 label: Some(format!("cron:{}", updated.name)),
-                manifest_sha256: manifest,
-                size_bytes,
+                manifest_sha256: snap.manifest_sha256,
+                archive_sha256: snap.archive_sha256,
+                size_bytes: snap.size_bytes,
                 created_at_ms: now,
                 status: "available".into(),
                 restored_at_ms: None,
             };
             backup_id = Some(id.clone());
-            mutations.push(StateMutation::PutBackup { backup: record });
             mutations.push(StateMutation::WriteBackupArchive {
                 server_id: server_id.clone(),
                 backup_id: id,
-                manifest_json,
-                files,
+                manifest_json: snap.manifest_json,
+                files: snap.files,
             });
+            mutations.push(StateMutation::PutBackup { backup: record });
         }
         let result = json!({
             "job_id": job_id,
@@ -4512,6 +4720,45 @@ impl MutationEngine {
             mutations,
             diff_before: before_json,
             diff_after: after_json,
+        })
+    }
+
+    fn snapshot_world(&self, server_id: &str, now: u64) -> Result<BackupSnapshot, MutationError> {
+        let dir =
+            canonical_backup_root(&self.files_root, server_id).map_err(MutationError::invalid)?;
+        let save_on_owed = match &self.supervisor {
+            Some(supervisor) => supervisor
+                .begin_backup(server_id)
+                .map_err(map_supervisor_error)?,
+            None => false,
+        };
+        let collected = collect_backup_entries(&dir);
+        if let Some(supervisor) = &self.supervisor {
+            let end = supervisor.end_backup(server_id, save_on_owed);
+            if collected.is_ok()
+                && let Err(e) = end
+            {
+                return Err(map_supervisor_error(e));
+            }
+        }
+        let (entries, files) = collected.map_err(|e| {
+            if e.contains("cap") {
+                MutationError::new(400, ErrorCode::CapExceeded, e)
+            } else {
+                MutationError::invalid(e)
+            }
+        })?;
+        let file_count = entries.len();
+        let size_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
+        let archive_sha256 = compute_backup_archive_sha(&entries);
+        let (manifest_json, manifest_sha256) = build_backup_manifest(server_id, now, entries)?;
+        Ok(BackupSnapshot {
+            files,
+            manifest_json,
+            manifest_sha256,
+            archive_sha256,
+            size_bytes,
+            file_count,
         })
     }
 
@@ -4542,17 +4789,14 @@ impl MutationEngine {
         let key = format!("backups:{server_id}");
         let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
         let id = format!("b-{}", make_uuidv7(now));
-        let (entries, files) = collect_backup_entries(&self.files_root.join(server_id))
-            .map_err(MutationError::invalid)?;
-        let file_count = entries.len();
-        let size_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
-        let (manifest_json, manifest) = build_backup_manifest(server_id, now, entries)?;
+        let snap = self.snapshot_world(server_id, now)?;
         let record = BackupRecord {
             backup_id: id.clone(),
             server_id: server_id.to_string(),
             label: label.map(str::to_string),
-            manifest_sha256: manifest.clone(),
-            size_bytes,
+            manifest_sha256: snap.manifest_sha256.clone(),
+            archive_sha256: snap.archive_sha256.clone(),
+            size_bytes: snap.size_bytes,
             created_at_ms: now,
             status: "available".into(),
             restored_at_ms: None,
@@ -4561,9 +4805,10 @@ impl MutationEngine {
         let result = json!({
             "backup_id": id,
             "server_id": server_id,
-            "manifest_sha256": manifest,
-            "file_count": file_count,
-            "size_bytes": size_bytes,
+            "manifest_sha256": snap.manifest_sha256,
+            "archive_sha256": snap.archive_sha256,
+            "file_count": snap.file_count,
+            "size_bytes": snap.size_bytes,
             "revision": new_revision,
         });
         Ok(PreparedAction {
@@ -4576,13 +4821,13 @@ impl MutationEngine {
                     key,
                     revision: new_revision,
                 },
-                StateMutation::PutBackup { backup: record },
                 StateMutation::WriteBackupArchive {
                     server_id: server_id.to_string(),
                     backup_id: id,
-                    manifest_json,
-                    files,
+                    manifest_json: snap.manifest_json,
+                    files: snap.files,
                 },
+                StateMutation::PutBackup { backup: record },
             ],
             diff_before: "[]".into(),
             diff_after: after_json,
@@ -5931,6 +6176,10 @@ impl MutationEngine {
             diff_before: before_json,
             diff_after: after_json,
         })
+    }
+
+    pub fn configure_supervisor(&mut self, supervisor: Arc<ProcessSupervisor>) {
+        self.supervisor = Some(supervisor);
     }
 
     pub fn configure_roots(&mut self, files_root: PathBuf, config_root: PathBuf) {

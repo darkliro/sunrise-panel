@@ -20,6 +20,7 @@ use crate::mutations::{MutationEngine, MutationError};
 use crate::proxy::ProxyView;
 use crate::rolling::RollingRestartRun;
 use crate::store::{Store, now_ms};
+use crate::supervisor::ProcessSupervisor;
 use crate::wire::InventoryGrid;
 use crate::world::{self, PlayerInfo, WorldCensus};
 
@@ -79,6 +80,7 @@ pub struct AppState {
     pub catalog: CatalogClient,
     pub auth_limiter: Mutex<FailureLimiter>,
     pub backup_locks: Mutex<HashSet<String>>,
+    pub supervisor: Arc<ProcessSupervisor>,
 }
 
 impl AppState {
@@ -169,6 +171,12 @@ impl AppState {
         } else {
             CatalogClient::offline()
         };
+        let server_root = cfg
+            .server_data_root
+            .as_ref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| Path::new(&cfg.data_dir).join("server"));
+        let supervisor = Arc::new(ProcessSupervisor::new(&cfg, server_root, store.clone()));
         let mut state = Arc::new(Self {
             cfg,
             store,
@@ -188,6 +196,7 @@ impl AppState {
             catalog,
             auth_limiter: Mutex::new(FailureLimiter::new()),
             backup_locks: Mutex::new(HashSet::new()),
+            supervisor,
         });
 
         // Seed runtime rings.
@@ -342,6 +351,7 @@ impl AppState {
             let _ = std::fs::create_dir_all(&server_root);
             let _ = std::fs::create_dir_all(&config_root);
             engine.configure_roots(server_root, config_root);
+            engine.configure_supervisor(state.supervisor.clone());
             engine.configure_catalog(state.catalog.clone());
             let mut rp_hosts: Vec<String> = Vec::new();
             for h in state
@@ -826,6 +836,7 @@ impl AppState {
     pub fn background_tick(&self) {
         let now = now_ms();
         let seq = self.tick_seq.fetch_add(1, Ordering::Relaxed);
+        self.supervisor.refresh_all();
         let _ = self.advance_rolling_runs();
         let host_targets: Vec<(String, bool)> = self
             .nodes

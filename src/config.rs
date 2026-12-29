@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,6 +23,8 @@ pub struct Config {
     pub resourcepack_external_fetch: bool,
     pub resourcepack_external_hosts: Vec<String>,
     pub catalog_online: bool,
+    pub server_binaries: BTreeMap<String, String>,
+    pub server_binary_allowlist: Vec<String>,
 }
 
 impl Default for Config {
@@ -44,6 +48,8 @@ impl Default for Config {
             resourcepack_external_fetch: false,
             resourcepack_external_hosts: Vec::new(),
             catalog_online: true,
+            server_binaries: BTreeMap::new(),
+            server_binary_allowlist: Vec::new(),
         }
     }
 }
