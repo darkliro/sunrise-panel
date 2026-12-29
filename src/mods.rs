@@ -215,7 +215,6 @@ pub struct CatalogEntryView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ModManifest {
     pub id: String,
     pub name: String,
@@ -233,7 +232,6 @@ pub struct ModManifest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NativeSection {
     pub game: String,
     pub sunrise: String,
