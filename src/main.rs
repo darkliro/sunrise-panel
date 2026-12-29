@@ -623,7 +623,25 @@ fn serve(state: Arc<AppState>, bind_addr: SocketAddr) -> Result<(), String> {
         );
         let _ = std::io::stdout().flush();
         let shutdown = async {
-            let _ = tokio::signal::ctrl_c().await;
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                match signal(SignalKind::terminate()) {
+                    Ok(mut term) => {
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {},
+                            _ = term.recv() => {},
+                        }
+                    }
+                    Err(_) => {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
         };
         let result = axum::serve(
             listener,
@@ -632,6 +650,8 @@ fn serve(state: Arc<AppState>, bind_addr: SocketAddr) -> Result<(), String> {
         .with_graceful_shutdown(shutdown)
         .await;
         ticker.abort();
+        state.supervisor.refresh_all();
+        state.supervisor.shutdown_all();
         result.map_err(|e| format!("serve: {e}"))
     })
 }

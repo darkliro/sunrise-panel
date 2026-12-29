@@ -1438,7 +1438,9 @@ async fn action_handler(
             requested_permissions: descriptor.requested_permissions.clone(),
         });
     }
-    let outcome = state.execute_mutation_with_plugin(&principal, &request, plugin.as_ref());
+    let outcome = state
+        .execute_mutation_async(principal.clone(), request.clone(), plugin)
+        .await;
     let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(outcome.body)).into_response()
 }
@@ -1491,7 +1493,10 @@ async fn preview_handler(
             "malformed preview request body",
         );
     };
-    match state.create_preview(&principal, &req) {
+    match state
+        .create_preview_async(principal.clone(), req.clone())
+        .await
+    {
         Ok(preview) => (
             StatusCode::OK,
             Json(json!({ "schema_version": 1, "preview": preview })),
@@ -1894,7 +1899,7 @@ async fn api_server_files_write(
             content_b64,
         },
     };
-    finish_action_response(&state, &principal, &request)
+    finish_action_response(&state, &principal, &request).await
 }
 
 #[derive(Deserialize)]
@@ -2030,7 +2035,7 @@ async fn api_properties_apply(
             base_sha256: Some(body.base_sha256),
         },
     };
-    finish_action_response(&state, &principal, &request)
+    finish_action_response(&state, &principal, &request).await
 }
 
 #[derive(Deserialize)]
@@ -2118,7 +2123,7 @@ async fn api_backups_create(
             label: body.label.filter(|l| !l.trim().is_empty()),
         },
     };
-    finish_action_response(&state, &principal, &request)
+    finish_action_response(&state, &principal, &request).await
 }
 
 async fn api_backup_preview(
@@ -2133,7 +2138,10 @@ async fn api_backup_preview(
         server_id,
         backup_id,
     };
-    match state.create_preview(&principal, &req) {
+    match state
+        .create_preview_async(principal.clone(), req.clone())
+        .await
+    {
         Ok(preview) => (
             StatusCode::OK,
             Json(json!({ "schema_version": 1, "preview": preview })),
@@ -4392,8 +4400,27 @@ async fn mods_page(
             )
         })
         .unwrap_or_else(|| "<p class=\"muted\">No fleet rollout recorded.</p>".into());
-    let catalog_html =
-        catalog_browser_section(&state, &server_id, revision, can_manage, &catalog_query);
+    let catalog_client = state.catalog.clone();
+    let (catalog_snapshot, catalog_source) =
+        match crate::blocking::run_blocking(crate::blocking::CATALOG_BLOCKING_TIMEOUT, move || {
+            catalog_client.snapshot_with_source()
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(_) => (
+                catalog::OfficialCatalog::embedded(),
+                CatalogSource::Embedded,
+            ),
+        };
+    let catalog_html = catalog_browser_section(
+        &catalog_snapshot,
+        catalog_source,
+        &server_id,
+        revision,
+        can_manage,
+        &catalog_query,
+    );
     let content = format!(
         "<header class=\"page-head\"><h1>.smod Manager · {sid}</h1><p>{label} · desired vs applied {pending}</p></header>\
 {controls_html}\
@@ -4460,13 +4487,13 @@ fn catalog_query_string(query: &CatalogQuery) -> String {
 }
 
 fn catalog_browser_section(
-    state: &AppState,
+    catalog: &catalog::OfficialCatalog,
+    source: CatalogSource,
     server_id: &str,
     revision: u64,
     can_manage: bool,
     query: &CatalogQuery,
 ) -> String {
-    let (catalog, source) = state.catalog.snapshot_with_source();
     let projects = catalog.filter_projects(
         query.q.as_deref(),
         query.category.as_deref(),
@@ -4616,7 +4643,18 @@ async fn api_catalog_mods(
             "panel.mods.read is required",
         );
     }
-    let (catalog, source) = state.catalog.snapshot_with_source();
+    let catalog_client = state.catalog.clone();
+    let (catalog, source) =
+        match crate::blocking::run_blocking(crate::blocking::CATALOG_BLOCKING_TIMEOUT, move || {
+            catalog_client.snapshot_with_source()
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(msg) => {
+                return api_error(StatusCode::GATEWAY_TIMEOUT, "catalog_timeout", &msg);
+            }
+        };
     let projects = catalog.filter_projects(
         query.q.as_deref(),
         query.category.as_deref(),
@@ -4666,7 +4704,20 @@ async fn catalog_icon_handler(
             "panel.mods.read is required",
         );
     }
-    match state.catalog.resolve_icon(&project_id) {
+    let client = state.catalog.clone();
+    let project = project_id.clone();
+    let resolved =
+        crate::blocking::run_blocking(crate::blocking::CATALOG_BLOCKING_TIMEOUT, move || {
+            client.resolve_icon(&project)
+        })
+        .await;
+    let resolved = match resolved {
+        Ok(v) => v,
+        Err(msg) => {
+            return api_error(StatusCode::GATEWAY_TIMEOUT, "catalog_timeout", &msg);
+        }
+    };
+    match resolved {
         Ok(icon) => {
             let mut res = Response::new(Body::from(icon.bytes));
             *res.status_mut() = StatusCode::OK;
@@ -4747,7 +4798,9 @@ async fn mods_upload_handler(
             sha256: body.sha256,
         },
     };
-    let outcome = state.execute_mutation(&principal, &request);
+    let outcome = state
+        .execute_mutation_async(principal.clone(), request.clone(), None)
+        .await;
     let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(outcome.body)).into_response()
 }
@@ -5198,7 +5251,9 @@ async fn datapacks_upload_handler(
             sha256: body.sha256,
         },
     };
-    let outcome = state.execute_mutation(&principal, &request);
+    let outcome = state
+        .execute_mutation_async(principal.clone(), request.clone(), None)
+        .await;
     let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(outcome.body)).into_response()
 }
@@ -5247,7 +5302,9 @@ async fn datapacks_reload_handler(
             world_id: body.world_id,
         },
     };
-    let outcome = state.execute_mutation(&principal, &request);
+    let outcome = state
+        .execute_mutation_async(principal.clone(), request.clone(), None)
+        .await;
     let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(outcome.body)).into_response()
 }
@@ -5655,15 +5712,17 @@ async fn resourcepacks_upload_handler(
             base_sha256: body.base_sha256,
         },
     };
-    finish_action_response(&state, &principal, &request)
+    finish_action_response(&state, &principal, &request).await
 }
 
-fn finish_action_response(
-    state: &AppState,
+async fn finish_action_response(
+    state: &Arc<AppState>,
     principal: &Principal,
     request: &ActionRequest,
 ) -> Response {
-    let outcome = state.execute_mutation(principal, request);
+    let outcome = state
+        .execute_mutation_async(principal.clone(), request.clone(), None)
+        .await;
     let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(outcome.body)).into_response()
 }
@@ -5722,7 +5781,7 @@ async fn resourcepacks_activate_handler(
             base_sha256: body.base_sha256,
         },
     };
-    finish_action_response(&state, &principal, &request)
+    finish_action_response(&state, &principal, &request).await
 }
 
 #[derive(Deserialize)]
@@ -5781,7 +5840,7 @@ async fn resourcepacks_external_url_handler(
             base_sha256: body.base_sha256,
         },
     };
-    finish_action_response(&state, &principal, &request)
+    finish_action_response(&state, &principal, &request).await
 }
 
 #[derive(Deserialize)]
@@ -5832,7 +5891,7 @@ async fn resourcepacks_remove_handler(
             base_sha256: body.base_sha256,
         },
     };
-    finish_action_response(&state, &principal, &request)
+    finish_action_response(&state, &principal, &request).await
 }
 
 #[derive(Deserialize)]
@@ -5882,7 +5941,7 @@ async fn resourcepacks_rollback_handler(
             base_sha256: body.base_sha256,
         },
     };
-    finish_action_response(&state, &principal, &request)
+    finish_action_response(&state, &principal, &request).await
 }
 
 #[derive(Deserialize)]

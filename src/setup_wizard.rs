@@ -2,12 +2,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::Router;
@@ -36,6 +36,10 @@ use crate::{VERSION, build_hash};
 pub const SESSION_COOKIE: &str = "sunrise_setup";
 pub const CSRF_HEADER: &str = "x-sunrise-csrf";
 pub const SESSION_TTL_MS: u64 = 30 * 60 * 1000;
+pub const COMPLETION_GRACE_MS: u64 = 30_000;
+pub const PICKER_TIMEOUT_MS: u64 = 60_000;
+pub const PICKER_OUTPUT_CAP_BYTES: usize = 4096;
+pub const CANCEL_JOIN_TIMEOUT_MS: u64 = 5_000;
 pub const BOOTSTRAP_TOKEN_BYTES: usize = 32;
 pub const ADMIN_TOKEN_BYTES: usize = 32;
 pub const ADMIN_TOKEN_TTL_SECS: u64 = 24 * 60 * 60;
@@ -477,6 +481,7 @@ struct ProvisionJob {
     result: Option<ProvisionResult>,
     error_code: Option<String>,
     error_message: Option<String>,
+    error_status: Option<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -489,6 +494,8 @@ pub struct SetupOptions {
     pub offline_catalog_dir: Option<PathBuf>,
     pub online_fetch: bool,
     pub session_ttl_ms: u64,
+    pub completion_grace_ms: u64,
+    pub picker_timeout_ms: u64,
     pub tailscale_socket: String,
 }
 
@@ -503,6 +510,8 @@ impl SetupOptions {
             offline_catalog_dir: None,
             online_fetch: false,
             session_ttl_ms: SESSION_TTL_MS,
+            completion_grace_ms: COMPLETION_GRACE_MS,
+            picker_timeout_ms: PICKER_TIMEOUT_MS,
             tailscale_socket: "/var/run/tailscale/tailscaled.sock".into(),
         }
     }
@@ -517,6 +526,10 @@ pub struct SetupWizard {
     jobs: Mutex<HashMap<String, ProvisionJob>>,
     finished: Mutex<Option<Value>>,
     done_tx: tokio::sync::watch::Sender<bool>,
+    complete_tx: tokio::sync::watch::Sender<bool>,
+    cancel_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    workers: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    picker_gate: Arc<tokio::sync::Semaphore>,
 }
 
 impl SetupWizard {
@@ -527,6 +540,7 @@ impl SetupWizard {
     pub fn with_options(options: SetupOptions) -> Self {
         let port = options.port;
         let (done_tx, _) = tokio::sync::watch::channel(false);
+        let (complete_tx, _) = tokio::sync::watch::channel(false);
         Self {
             options,
             port,
@@ -536,6 +550,10 @@ impl SetupWizard {
             jobs: Mutex::new(HashMap::new()),
             finished: Mutex::new(None),
             done_tx,
+            complete_tx,
+            cancel_flags: Mutex::new(HashMap::new()),
+            workers: Mutex::new(HashMap::new()),
+            picker_gate: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -584,17 +602,33 @@ impl SetupWizard {
 
     pub async fn wait_finished(&self) -> Option<Value> {
         let mut rx = self.done_tx.subscribe();
-        if *rx.borrow() {
-            return self.finished_snapshot();
-        }
-        loop {
+        let mut complete_rx = self.complete_tx.subscribe();
+        while !*rx.borrow() {
             if rx.changed().await.is_err() {
-                return self.finished_snapshot();
-            }
-            if *rx.borrow() {
-                return self.finished_snapshot();
+                break;
             }
         }
+        let snapshot = self.finished_snapshot();
+        let cancelled = snapshot
+            .as_ref()
+            .and_then(|v| v.get("cancelled"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if cancelled || *complete_rx.borrow() {
+            return snapshot;
+        }
+        let grace = Duration::from_millis(self.options.completion_grace_ms.max(1));
+        tokio::select! {
+            _ = async {
+                while !*complete_rx.borrow() {
+                    if complete_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {}
+            _ = tokio::time::sleep(grace) => {}
+        }
+        snapshot
     }
 
     pub fn router(self: Arc<Self>) -> Router {
@@ -669,8 +703,31 @@ impl SetupWizard {
         if let Ok(mut sessions) = self.sessions.lock() {
             sessions.remove(key);
         }
-        if let Ok(mut jobs) = self.jobs.lock() {
-            jobs.retain(|_, job| job.session_key != key);
+        let removed: Vec<String> = if let Ok(mut jobs) = self.jobs.lock() {
+            let ids: Vec<String> = jobs
+                .iter()
+                .filter(|(_, job)| job.session_key == key)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &ids {
+                jobs.remove(id);
+            }
+            ids
+        } else {
+            Vec::new()
+        };
+        if let Ok(mut flags) = self.cancel_flags.lock() {
+            for id in &removed {
+                if let Some(flag) = flags.get(id) {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                flags.remove(id);
+            }
+        }
+        if let Ok(mut workers) = self.workers.lock() {
+            for id in &removed {
+                workers.remove(id);
+            }
         }
         self.cleanup_session_scratch(key);
     }
@@ -853,6 +910,8 @@ fn lookup_session_get(
         ));
     }
     if now > session.expires_at_ms {
+        drop(sessions);
+        w.remove_session(&key);
         return Err(WizardError::new(
             401,
             "session_expired",
@@ -2135,38 +2194,49 @@ async fn wizard_icon_handler(
     headers: HeaderMap,
     AxumPath(project_id): AxumPath<String>,
 ) -> Response {
-    let result = (|| -> Result<Response, WizardError> {
-        let _ = lookup_session_get(&w, &headers)?;
-        let plugin = w
-            .options
-            .catalog
-            .plugins
-            .iter()
-            .find(|p| p.id == project_id)
-            .ok_or_else(|| WizardError::new(404, "not_found", "unknown catalog icon"))?;
-        if plugin.icon.is_empty() {
-            return Err(WizardError::new(
-                404,
-                "not_found",
-                "catalog plugin has no icon",
-            ));
-        }
-        let icon = w
-            .options
-            .catalog_client
-            .resolve_icon_path(&plugin.id, &plugin.icon)
-            .map_err(|e| WizardError::new(e.status, "icon_unavailable", e.message))?;
-        let mut res = Response::new(Body::from(icon.bytes));
-        *res.status_mut() = StatusCode::OK;
-        res.headers_mut()
-            .insert(CONTENT_TYPE, HeaderValue::from_static(icon.content_type));
-        res.headers_mut().insert(
-            CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=86400"),
-        );
-        Ok(res)
-    })();
-    result.unwrap_or_else(|e| e.into_response())
+    let _ = match lookup_session_get(&w, &headers) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let plugin = match w
+        .options
+        .catalog
+        .plugins
+        .iter()
+        .find(|p| p.id == project_id)
+    {
+        Some(p) => p.clone(),
+        None => return WizardError::new(404, "not_found", "unknown catalog icon").into_response(),
+    };
+    if plugin.icon.is_empty() {
+        return WizardError::new(404, "not_found", "catalog plugin has no icon").into_response();
+    }
+    let client = w.options.catalog_client.clone();
+    let icon_id = plugin.id.clone();
+    let icon_path = plugin.icon.clone();
+    let icon =
+        match crate::blocking::run_blocking(crate::blocking::CATALOG_BLOCKING_TIMEOUT, move || {
+            client.resolve_icon_path(&icon_id, &icon_path)
+        })
+        .await
+        {
+            Ok(Ok(icon)) => icon,
+            Ok(Err(e)) => {
+                return WizardError::new(e.status, "icon_unavailable", e.message).into_response();
+            }
+            Err(msg) => {
+                return WizardError::new(504, "icon_timeout", msg).into_response();
+            }
+        };
+    let mut res = Response::new(Body::from(icon.bytes));
+    *res.status_mut() = StatusCode::OK;
+    res.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(icon.content_type));
+    res.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    res
 }
 
 async fn api_state_handler(State(w): State<Arc<SetupWizard>>, headers: HeaderMap) -> Response {
@@ -2687,31 +2757,62 @@ async fn cancel_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let result = (|| -> Result<Response, WizardError> {
+    let parsed = (|| -> Result<(AuthCtx, bool), WizardError> {
         validate_origin_referer(&headers, w.port())?;
         let (json_body, is_form) = parse_body(&headers, &body)?;
         let auth = authenticate(&w, &headers, &json_body)?;
-        w.remove_session(&auth.key);
-        {
-            let mut finished = w
-                .finished
-                .lock()
-                .map_err(|_| WizardError::internal("finished lock poisoned"))?;
-            *finished = Some(json!({"ok": true, "cancelled": true}));
-        }
-        let _ = w.done_tx.send(true);
-        let mut res = if is_form {
-            Html("<p>Setup cancelled. Nothing was provisioned. You may close this window.</p>")
-                .into_response()
-        } else {
-            Json(json!({"ok": true, "cancelled": true})).into_response()
-        };
-        if let Ok(cookie) = HeaderValue::from_str(&clear_cookie_header()) {
-            res.headers_mut().insert(SET_COOKIE, cookie);
-        }
-        Ok(res)
+        Ok((auth, is_form))
     })();
-    result.unwrap_or_else(|e| e.into_response())
+    let (auth, is_form) = match parsed {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let active_jobs: Vec<String> = match w.jobs.lock() {
+        Ok(jobs) => jobs
+            .iter()
+            .filter(|(_, job)| job.session_key == auth.key && !job.done)
+            .map(|(id, _)| id.clone())
+            .collect(),
+        Err(_) => return WizardError::internal("jobs lock poisoned").into_response(),
+    };
+    if let Ok(flags) = w.cancel_flags.lock() {
+        for id in &active_jobs {
+            if let Some(flag) = flags.get(id) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    for id in &active_jobs {
+        let handle = w
+            .workers
+            .lock()
+            .ok()
+            .and_then(|mut workers| workers.remove(id));
+        if let Some(handle) = handle {
+            let _ =
+                tokio::time::timeout(Duration::from_millis(CANCEL_JOIN_TIMEOUT_MS), handle).await;
+        }
+    }
+    w.remove_session(&auth.key);
+    {
+        let mut finished = match w.finished.lock() {
+            Ok(finished) => finished,
+            Err(_) => return WizardError::internal("finished lock poisoned").into_response(),
+        };
+        *finished = Some(json!({"ok": true, "cancelled": true}));
+    }
+    let _ = w.complete_tx.send_replace(true);
+    let _ = w.done_tx.send_replace(true);
+    let mut res = if is_form {
+        Html("<p>Setup cancelled. Nothing was provisioned. You may close this window.</p>")
+            .into_response()
+    } else {
+        Json(json!({"ok": true, "cancelled": true})).into_response()
+    };
+    if let Ok(cookie) = HeaderValue::from_str(&clear_cookie_header()) {
+        res.headers_mut().insert(SET_COOKIE, cookie);
+    }
+    res
 }
 
 fn resolve_provision_target(
@@ -2771,12 +2872,133 @@ fn resolve_provision_target(
     Ok(target)
 }
 
+fn insert_provision_job(
+    w: &SetupWizard,
+    session_key: &str,
+    job_id: &str,
+) -> Result<(), WizardError> {
+    let mut jobs = w
+        .jobs
+        .lock()
+        .map_err(|_| WizardError::internal("jobs lock poisoned"))?;
+    if jobs
+        .iter()
+        .any(|(_, job)| job.session_key == session_key && !job.done)
+    {
+        return Err(WizardError::new(
+            409,
+            "provision_in_progress",
+            "provisioning is already running",
+        ));
+    }
+    if jobs.len() > 128 {
+        jobs.retain(|_, job| !job.done);
+    }
+    jobs.insert(
+        job_id.to_string(),
+        ProvisionJob {
+            session_key: session_key.to_string(),
+            status: "running".into(),
+            progress: 0,
+            current: 0,
+            total: 0,
+            message: "Preparing provisioning...".into(),
+            done: false,
+            result: None,
+            error_code: None,
+            error_message: None,
+            error_status: None,
+        },
+    );
+    Ok(())
+}
+
+fn spawn_provision_job(
+    w: &Arc<SetupWizard>,
+    job_id: String,
+    state: WizardState,
+    target: PathBuf,
+) -> tokio::sync::oneshot::Receiver<()> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut flags) = w.cancel_flags.lock() {
+        flags.insert(job_id.clone(), cancel.clone());
+    }
+    let worker_w = w.clone();
+    let worker_job = job_id.clone();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let ww = worker_w.clone();
+        let jj = worker_job.clone();
+        let cancel_flag = cancel.clone();
+        let run =
+            crate::blocking::run_blocking(crate::blocking::PROVISION_BLOCKING_TIMEOUT, move || {
+                provision_with_cancel(
+                    &ww,
+                    &state,
+                    &target,
+                    &mut |percent, counter, message| {
+                        update_job_progress(&ww, &jj, percent, counter, message);
+                    },
+                    &cancel_flag,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| Err(WizardError::new(503, "blocking_timeout", e)));
+        if let Ok(mut flags) = worker_w.cancel_flags.lock() {
+            flags.remove(&worker_job);
+        }
+        let mut jobs = match worker_w.jobs.lock() {
+            Ok(jobs) => jobs,
+            Err(_) => {
+                let _ = done_tx.send(());
+                return;
+            }
+        };
+        let Some(job) = jobs.get_mut(&worker_job) else {
+            drop(jobs);
+            let _ = done_tx.send(());
+            return;
+        };
+        let completed = match run {
+            Ok(result) => {
+                job.status = "complete".into();
+                job.progress = 100;
+                job.message = "Provisioning complete".into();
+                job.done = true;
+                job.result = Some(result.clone());
+                Some(result)
+            }
+            Err(e) => {
+                job.status = "error".into();
+                job.done = true;
+                job.message = e.message.clone();
+                job.error_code = Some(e.code.clone());
+                job.error_message = Some(e.message);
+                job.error_status = Some(e.status);
+                None
+            }
+        };
+        drop(jobs);
+        if let Some(result) = completed {
+            if let Ok(mut finished) = worker_w.finished.lock() {
+                *finished = serde_json::to_value(&result).ok();
+            }
+            let _ = worker_w.done_tx.send_replace(true);
+        }
+        let _ = done_tx.send(());
+    });
+    if let Ok(mut workers) = w.workers.lock() {
+        workers.insert(job_id, handle);
+    }
+    done_rx
+}
+
 async fn step5_handler(
     State(w): State<Arc<SetupWizard>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let result = (|| -> Result<Response, WizardError> {
+    let prepared = (|| -> Result<(AuthCtx, bool, WizardState, PathBuf, String), WizardError> {
         validate_origin_referer(&headers, w.port())?;
         let (json_body, is_form) = parse_body(&headers, &body)?;
         let auth = authenticate(&w, &headers, &json_body)?;
@@ -2789,31 +3011,64 @@ async fn step5_handler(
             ));
         }
         let target = resolve_provision_target(&w, &state, &json_body)?;
-        let result = provision(&w, &state, &target)?;
-        w.remove_session(&auth.key);
-        let result_value = serde_json::to_value(&result)
-            .map_err(|e| WizardError::internal(format!("serialize provision result: {e}")))?;
-        {
-            let mut finished = w
-                .finished
-                .lock()
-                .map_err(|_| WizardError::internal("finished lock poisoned"))?;
-            *finished = Some(result_value.clone());
-        }
-        let _ = w.done_tx.send(true);
-        let mut res = if is_form {
-            Html(render_summary_html(&result)).into_response()
-        } else {
-            Json(result_value).into_response()
-        };
-        if let Ok(cookie) = HeaderValue::from_str(&clear_cookie_header()) {
-            res.headers_mut().insert(SET_COOKIE, cookie);
-        }
-        res.headers_mut()
-            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        Ok(res)
+        let job_id = format!("sync-{}", random_token_hex(12)?);
+        insert_provision_job(&w, &auth.key, &job_id)?;
+        Ok((auth, is_form, state, target, job_id))
     })();
-    result.unwrap_or_else(|e| e.into_response())
+    let (auth, is_form, state, target, job_id) = match prepared {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let done_rx = spawn_provision_job(&w, job_id.clone(), state, target);
+    let _ = tokio::time::timeout(Duration::from_secs(905), done_rx).await;
+    let job = w
+        .jobs
+        .lock()
+        .ok()
+        .and_then(|jobs| jobs.get(&job_id).cloned());
+    let result = match job {
+        Some(job) if job.status == "complete" => match job.result {
+            Some(result) => result,
+            None => return WizardError::internal("completed job has no result").into_response(),
+        },
+        Some(job) => {
+            return WizardError::new(
+                job.error_status.unwrap_or(502),
+                job.error_code.as_deref().unwrap_or("provision_failed"),
+                job.error_message.unwrap_or_else(|| job.message.clone()),
+            )
+            .into_response();
+        }
+        None => return WizardError::internal("provisioning job disappeared").into_response(),
+    };
+    w.remove_session(&auth.key);
+    let result_value = match serde_json::to_value(&result) {
+        Ok(v) => v,
+        Err(e) => {
+            return WizardError::internal(format!("serialize provision result: {e}"))
+                .into_response();
+        }
+    };
+    {
+        let mut finished = match w.finished.lock() {
+            Ok(finished) => finished,
+            Err(_) => return WizardError::internal("finished lock poisoned").into_response(),
+        };
+        *finished = Some(result_value.clone());
+    }
+    let _ = w.complete_tx.send_replace(true);
+    let _ = w.done_tx.send_replace(true);
+    let mut res = if is_form {
+        Html(render_summary_html(&result)).into_response()
+    } else {
+        Json(result_value).into_response()
+    };
+    if let Ok(cookie) = HeaderValue::from_str(&clear_cookie_header()) {
+        res.headers_mut().insert(SET_COOKIE, cookie);
+    }
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
 }
 
 fn update_job_progress(
@@ -2854,80 +3109,8 @@ async fn provision_start_handler(
         }
         let target = resolve_provision_target(&w, &state, &json_body)?;
         let job_id = random_token_hex(16)?;
-        {
-            let mut jobs = w
-                .jobs
-                .lock()
-                .map_err(|_| WizardError::internal("jobs lock poisoned"))?;
-            if jobs
-                .iter()
-                .any(|(_, job)| job.session_key == auth.key && !job.done)
-            {
-                return Err(WizardError::new(
-                    409,
-                    "provision_in_progress",
-                    "provisioning is already running",
-                ));
-            }
-            if jobs.len() > 128 {
-                jobs.retain(|_, job| !job.done);
-            }
-            jobs.insert(
-                job_id.clone(),
-                ProvisionJob {
-                    session_key: auth.key.clone(),
-                    status: "running".into(),
-                    progress: 0,
-                    current: 0,
-                    total: 0,
-                    message: "Preparing provisioning...".into(),
-                    done: false,
-                    result: None,
-                    error_code: None,
-                    error_message: None,
-                },
-            );
-        }
-        let worker_w = w.clone();
-        let worker_job = job_id.clone();
-        tokio::task::spawn_blocking(move || {
-            let run = provision_with_progress(
-                &worker_w,
-                &state,
-                &target,
-                &mut |percent, counter, message| {
-                    update_job_progress(&worker_w, &worker_job, percent, counter, message);
-                },
-            );
-            let mut jobs = match worker_w.jobs.lock() {
-                Ok(jobs) => jobs,
-                Err(_) => return,
-            };
-            let Some(job) = jobs.get_mut(&worker_job) else {
-                return;
-            };
-            match run {
-                Ok(result) => {
-                    job.status = "complete".into();
-                    job.progress = 100;
-                    job.message = "Provisioning complete".into();
-                    job.done = true;
-                    job.result = Some(result.clone());
-                    drop(jobs);
-                    if let Ok(mut finished) = worker_w.finished.lock() {
-                        *finished = serde_json::to_value(&result).ok();
-                    }
-                    let _ = worker_w.done_tx.send(true);
-                }
-                Err(e) => {
-                    job.status = "error".into();
-                    job.done = true;
-                    job.message = e.message.clone();
-                    job.error_code = Some(e.code.clone());
-                    job.error_message = Some(e.message);
-                }
-            }
-        });
+        insert_provision_job(&w, &auth.key, &job_id)?;
+        let _done_rx = spawn_provision_job(&w, job_id.clone(), state, target);
         Ok(Json(json!({"ok": true, "job": job_id})).into_response())
     })();
     result.unwrap_or_else(|e| e.into_response())
@@ -3063,6 +3246,7 @@ async fn complete_handler(
             .ok_or_else(|| WizardError::internal("completed job has no result"))?;
         let html = render_summary_html(&provision_result);
         w.remove_session(&key);
+        let _ = w.complete_tx.send_replace(true);
         let mut res = Html(html).into_response();
         if let Ok(cookie) = HeaderValue::from_str(&clear_cookie_header()) {
             res.headers_mut().insert(SET_COOKIE, cookie);
@@ -3079,31 +3263,88 @@ enum PickerOutcome {
     Picked(String),
     Cancelled,
     NoPicker,
+    TimedOut,
 }
 
-fn run_picker_command(cmd: &mut std::process::Command) -> std::io::Result<Option<String>> {
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let output = cmd.output()?;
-    if !output.status.success() {
-        return Ok(None);
+fn try_picker(cmd: &mut std::process::Command, timeout: Duration) -> Option<PickerOutcome> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok((!path.is_empty()).then_some(path))
-}
-
-fn try_picker(cmd: &mut std::process::Command) -> Option<PickerOutcome> {
-    match run_picker_command(cmd) {
-        Ok(Some(path)) => Some(PickerOutcome::Picked(path)),
-        Ok(None) => Some(PickerOutcome::Cancelled),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => Some(PickerOutcome::Cancelled),
+    let spawned = match cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(PickerOutcome::Cancelled),
+    };
+    let mut child = spawned;
+    #[cfg(unix)]
+    let pid = child.id();
+    let stdout = child.stdout.take();
+    let (reader_tx, reader_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(stdout) = stdout {
+            let mut limited = stdout.take(PICKER_OUTPUT_CAP_BYTES as u64);
+            let _ = limited.read_to_end(&mut out);
+        }
+        let _ = reader_tx.send(out);
+    });
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let mut success = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                success = status.success();
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    #[cfg(unix)]
+                    {
+                        let _ = nix::sys::signal::killpg(
+                            nix::unistd::Pid::from_raw(pid as i32),
+                            nix::sys::signal::Signal::SIGKILL,
+                        );
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break,
+        }
+    }
+    if timed_out {
+        return Some(PickerOutcome::TimedOut);
+    }
+    let bytes = reader_rx
+        .recv_timeout(Duration::from_millis(250))
+        .unwrap_or_default();
+    if !success {
+        return Some(PickerOutcome::Cancelled);
+    }
+    let path = String::from_utf8_lossy(&bytes).trim().to_string();
+    if path.is_empty()
+        || path.len() > PICKER_OUTPUT_CAP_BYTES
+        || path.chars().any(|c| c.is_control())
+    {
+        Some(PickerOutcome::Cancelled)
+    } else {
+        Some(PickerOutcome::Picked(path))
     }
 }
 
 #[cfg(target_os = "linux")]
-fn pick_directory_native() -> PickerOutcome {
+fn pick_directory_native(timeout: Duration) -> PickerOutcome {
     if std::env::var_os("CI").is_some()
         || (std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none())
     {
@@ -3115,37 +3356,37 @@ fn pick_directory_native() -> PickerOutcome {
         "--directory",
         "--title=Choose Sunrise Server Folder",
     ]);
-    if let Some(outcome) = try_picker(&mut zenity) {
+    if let Some(outcome) = try_picker(&mut zenity, timeout) {
         return outcome;
     }
     let mut kdialog = std::process::Command::new("kdialog");
     kdialog.arg("--getexistingdirectory");
-    try_picker(&mut kdialog).unwrap_or(PickerOutcome::NoPicker)
+    try_picker(&mut kdialog, timeout).unwrap_or(PickerOutcome::NoPicker)
 }
 
 #[cfg(target_os = "macos")]
-fn pick_directory_native() -> PickerOutcome {
+fn pick_directory_native(timeout: Duration) -> PickerOutcome {
     let mut osascript = std::process::Command::new("osascript");
     osascript.args([
         "-e",
         "POSIX path of (choose folder with prompt \"Choose Sunrise Server Folder\")",
     ]);
-    try_picker(&mut osascript).unwrap_or(PickerOutcome::NoPicker)
+    try_picker(&mut osascript, timeout).unwrap_or(PickerOutcome::NoPicker)
 }
 
 #[cfg(target_os = "windows")]
-fn pick_directory_native() -> PickerOutcome {
+fn pick_directory_native(timeout: Duration) -> PickerOutcome {
     let mut powershell = std::process::Command::new("powershell");
     powershell.args([
         "-NoProfile",
         "-Command",
         "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Choose Sunrise Server Folder'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }",
     ]);
-    try_picker(&mut powershell).unwrap_or(PickerOutcome::NoPicker)
+    try_picker(&mut powershell, timeout).unwrap_or(PickerOutcome::NoPicker)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn pick_directory_native() -> PickerOutcome {
+fn pick_directory_native(_timeout: Duration) -> PickerOutcome {
     PickerOutcome::NoPicker
 }
 
@@ -3163,13 +3404,37 @@ async fn pick_directory_handler(
     if let Err(e) = auth {
         return e.into_response();
     }
-    let outcome = tokio::task::spawn_blocking(pick_directory_native)
-        .await
-        .unwrap_or(PickerOutcome::NoPicker);
+    let permit = match w.picker_gate.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"ok": false, "code": "picker_busy", "error": "picker_busy"})),
+            )
+                .into_response();
+        }
+    };
+    let timeout_ms = w.options.picker_timeout_ms.max(1);
+    let outcome = match tokio::time::timeout(
+        Duration::from_millis(timeout_ms.saturating_add(1_000)),
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            pick_directory_native(Duration::from_millis(timeout_ms))
+        }),
+    )
+    .await
+    {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_)) => PickerOutcome::NoPicker,
+        Err(_) => PickerOutcome::TimedOut,
+    };
     let value = match outcome {
         PickerOutcome::Picked(path) => json!({"ok": true, "path": path}),
         PickerOutcome::Cancelled => json!({"ok": false, "error": "cancelled"}),
         PickerOutcome::NoPicker => json!({"ok": false, "error": "no_gui_picker"}),
+        PickerOutcome::TimedOut => {
+            json!({"ok": false, "code": "picker_timeout", "error": "picker_timeout"})
+        }
     };
     Json(value).into_response()
 }
@@ -4051,7 +4316,9 @@ fn load_smod_artifact(
     w: &SetupWizard,
     plugin: &CatalogPlugin,
     on_phase: &mut dyn FnMut(&str),
+    cancel: &AtomicBool,
 ) -> Result<Vec<u8>, WizardError> {
+    check_provision_cancel(cancel)?;
     validate_catalog_id(&plugin.id)?;
     validate_catalog_id(&plugin.canonical_id)?;
     validate_catalog_id(plugin.manifest_id())?;
@@ -4124,11 +4391,14 @@ fn load_smod_artifact(
                     format!("offline artifact {name} exceeds the 64 MiB cap"),
                 ));
             }
+            check_provision_cancel(cancel)?;
             let bytes = fs::read(&path).map_err(|e| {
                 WizardError::bad_request("offline_artifact_unreadable", e.to_string())
             })?;
+            check_provision_cancel(cancel)?;
             on_phase(&format!("Verifying SHA-256 for {}...", plugin.name));
             let actual = sha256_hex(&bytes);
+            check_provision_cancel(cancel)?;
             if !actual.eq_ignore_ascii_case(&plugin.sha256) {
                 return Err(WizardError::bad_request(
                     "sha256_mismatch",
@@ -4191,6 +4461,7 @@ fn load_smod_artifact(
     let mut last_err = None;
     on_phase(&format!("Downloading {}...", plugin.name));
     for url in &candidate_urls {
+        check_provision_cancel(cancel)?;
         match resourcepacks::fetch_external_archive(url, &allowlist, MAX_MAP_UPLOAD_BYTES) {
             Ok((bytes, _)) => {
                 fetched = Some(bytes);
@@ -4211,8 +4482,10 @@ fn load_smod_artifact(
             ),
         )
     })?;
+    check_provision_cancel(cancel)?;
     on_phase(&format!("Verifying SHA-256 for {}...", plugin.name));
     let actual = sha256_hex(&bytes);
+    check_provision_cancel(cancel)?;
     if !actual.eq_ignore_ascii_case(&plugin.sha256) {
         return Err(WizardError::bad_request(
             "sha256_mismatch",
@@ -4261,20 +4534,25 @@ fn collect_extracted_files(
     Ok(())
 }
 
-fn provision(
-    w: &SetupWizard,
-    state: &WizardState,
-    target: &Path,
-) -> Result<ProvisionResult, WizardError> {
-    provision_with_progress(w, state, target, &mut |_, _, _| {})
+fn check_provision_cancel(cancel: &AtomicBool) -> Result<(), WizardError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(WizardError::new(
+            409,
+            "cancelled",
+            "setup provisioning was cancelled",
+        ));
+    }
+    Ok(())
 }
 
-fn provision_with_progress(
+fn provision_with_cancel(
     w: &SetupWizard,
     state: &WizardState,
     target: &Path,
     progress: ProvisionProgress<'_>,
+    cancel: &AtomicBool,
 ) -> Result<ProvisionResult, WizardError> {
+    check_provision_cancel(cancel)?;
     progress(2, None, "Preparing provisioning...");
     let cfg = state
         .config
@@ -4322,6 +4600,7 @@ fn provision_with_progress(
     let mut smod_files: Vec<(String, Vec<u8>)> = Vec::new();
     let plugin_total = selected_plugins.len();
     for (idx, plugin) in selected_plugins.iter().enumerate() {
+        check_provision_cancel(cancel)?;
         let pct = 5 + ((idx * 50) / plugin_total.max(1)) as u8;
         let counter = Some((idx + 1, plugin_total));
         progress(
@@ -4334,11 +4613,18 @@ fn provision_with_progress(
                 plugin_total
             ),
         );
-        let bytes = load_smod_artifact(w, plugin, &mut |phase| {
-            progress(pct, counter, phase);
-        })?;
+        let bytes = load_smod_artifact(
+            w,
+            plugin,
+            &mut |phase| {
+                progress(pct, counter, phase);
+            },
+            cancel,
+        )?;
+        check_provision_cancel(cancel)?;
         smod_files.push((format!("sunrise-mods/{}.smod", plugin.manifest_id()), bytes));
     }
+    check_provision_cancel(cancel)?;
     progress(60, None, "Rendering configuration files...");
     let properties = build_server_properties(world, cfg)?;
     let server_toml = build_server_toml(world, cfg)?;
@@ -4397,10 +4683,19 @@ fn provision_with_progress(
         }
     }
 
+    check_provision_cancel(cancel)?;
     progress(64, None, "Writing provisioned files...");
     let mut provisioned = atomic_provision_dir_with_progress(target, &files, progress)?;
+    if let Err(e) = check_provision_cancel(cancel) {
+        let _ = fs::remove_dir_all(target);
+        return Err(e);
+    }
     let mut admin_token = None;
     if cfg.panel_enabled && cfg.panel_auth_mode == PanelAuthMode::Token {
+        if let Err(e) = check_provision_cancel(cancel) {
+            let _ = fs::remove_dir_all(target);
+            return Err(e);
+        }
         progress(88, None, "Writing panel.sqlite...");
         let db_path = target.join("data").join("panel.sqlite");
         let issued = (|| -> Result<String, String> {

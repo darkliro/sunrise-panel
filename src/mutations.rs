@@ -62,6 +62,7 @@ use crate::wire::{
 use std::collections::BTreeMap;
 
 pub const IDEMPOTENCY_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+pub const MAX_IDEMPOTENCY_ENTRIES: usize = 2048;
 
 #[derive(Debug, Clone)]
 pub struct ContainerState {
@@ -148,6 +149,14 @@ pub struct AnnouncementRecord {
     pub message_sha256: String,
     pub actor_id: String,
     pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct IdempotencyCacheKey {
+    principal: String,
+    action: String,
+    server_id: String,
+    key: String,
 }
 
 #[derive(Debug, Clone)]
@@ -317,10 +326,29 @@ struct PreparedAction {
     diff_after: String,
 }
 
+type StateOp = Box<dyn FnOnce(&mut MutationEngine)>;
+
+enum AppliedEffect {
+    ConfigFile {
+        path: PathBuf,
+        previous: Option<String>,
+    },
+    ServerFile {
+        server_id: String,
+        path: String,
+        previous: Option<String>,
+    },
+    BackupArchive {
+        root: PathBuf,
+        server_id: String,
+        backup_id: String,
+    },
+}
+
 pub struct MutationEngine {
     containers: HashMap<String, ContainerState>,
     revisions: HashMap<String, u64>,
-    idempotency: HashMap<(String, String), CachedOutcome>,
+    idempotency: HashMap<IdempotencyCacheKey, CachedOutcome>,
     lifecycle: HashMap<String, LifecycleState>,
     broadcasts: Vec<CountdownBroadcast>,
     cron_jobs: HashMap<String, CronJob>,
@@ -1351,13 +1379,17 @@ fn prepare_restore_destination(
     Ok(dest)
 }
 
-fn restore_backup_archive(
+struct ValidatedRestoreArchive {
+    manifest: BackupManifest,
+    archived: Vec<(String, Vec<u8>)>,
+}
+
+fn validate_restore_archive(
     root: &std::path::Path,
     server_id: &str,
     backup_id: &str,
-    pre_snapshot_id: &str,
     expected_manifest_sha256: &str,
-) -> Result<(), String> {
+) -> Result<ValidatedRestoreArchive, String> {
     let backup = backup_dir(root, server_id, backup_id);
     let raw = std::fs::read(backup.join("manifest.json")).map_err(|e| e.to_string())?;
     if sha256_hex(&raw) != expected_manifest_sha256 {
@@ -1381,23 +1413,21 @@ fn restore_backup_archive(
         }
         archived.push((entry.path.clone(), bytes));
     }
-    let server_root = root.join(server_id);
-    let (current_entries, current_files) = collect_backup_entries(&server_root)?;
-    let (pre_manifest, _) =
-        build_backup_manifest(server_id, now_ms(), current_entries).map_err(|e| e.message)?;
-    write_backup_archive(
-        root,
-        server_id,
-        pre_snapshot_id,
-        &pre_manifest,
-        &current_files,
-    )?;
-    for (rel, bytes) in &archived {
-        let dest = prepare_restore_destination(&server_root, rel)?;
+    Ok(ValidatedRestoreArchive { manifest, archived })
+}
+
+fn apply_restore_files(
+    server_root: &std::path::Path,
+    files: &[(String, Vec<u8>)],
+    keep: &std::collections::HashSet<&str>,
+) -> Result<(), String> {
+    for (rel, bytes) in files {
+        if !safe_backup_rel(rel) {
+            return Err("unsafe restore path".into());
+        }
+        let dest = prepare_restore_destination(server_root, rel)?;
         std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
     }
-    let keep: std::collections::HashSet<&str> =
-        manifest.files.iter().map(|e| e.path.as_str()).collect();
     fn prune(
         base: &std::path::Path,
         dir: &std::path::Path,
@@ -1418,6 +1448,12 @@ fn restore_backup_archive(
             }
             if md.is_dir() {
                 prune(base, &path, keep)?;
+                if std::fs::read_dir(&path)
+                    .map(|mut r| r.next().is_none())
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_dir(&path);
+                }
                 continue;
             }
             if !md.is_file() {
@@ -1438,7 +1474,77 @@ fn restore_backup_archive(
         }
         Ok(())
     }
-    prune(&server_root, &server_root, &keep)?;
+    prune(server_root, server_root, keep)?;
+    Ok(())
+}
+
+fn restore_backup_archive(
+    root: &std::path::Path,
+    server_id: &str,
+    backup_id: &str,
+    pre_snapshot_id: &str,
+    expected_manifest_sha256: &str,
+    supervisor: Option<&ProcessSupervisor>,
+) -> Result<(), String> {
+    let validated = validate_restore_archive(root, server_id, backup_id, expected_manifest_sha256)?;
+    let server_root = root.join(server_id);
+    let (current_entries, current_files) = collect_backup_entries(&server_root)?;
+    let (pre_manifest, _) = build_backup_manifest(server_id, now_ms(), current_entries.clone())
+        .map_err(|e| e.message)?;
+    write_backup_archive(
+        root,
+        server_id,
+        pre_snapshot_id,
+        &pre_manifest,
+        &current_files,
+    )?;
+    let was_running = supervisor.map(|s| s.is_running(server_id)).unwrap_or(false);
+    if was_running
+        && let Some(sup) = supervisor
+        && let Err(e) = sup.stop_graceful(server_id)
+    {
+        return Err(format!(
+            "failed to stop server before restore (fail closed): {}",
+            e.message
+        ));
+    }
+    let keep: std::collections::HashSet<&str> = validated
+        .manifest
+        .files
+        .iter()
+        .map(|e| e.path.as_str())
+        .collect();
+    let apply_res = apply_restore_files(&server_root, &validated.archived, &keep);
+    if let Err(e) = apply_res {
+        let pre_keep: std::collections::HashSet<&str> =
+            current_entries.iter().map(|e| e.path.as_str()).collect();
+        let rollback = apply_restore_files(&server_root, &current_files, &pre_keep);
+        if was_running && let Some(sup) = supervisor {
+            let _ = sup.start(server_id);
+        }
+        return Err(match rollback {
+            Ok(()) => format!("backup restore failed: {e}; rolled back to pre-change snapshot"),
+            Err(re) => format!("backup restore failed: {e}; rollback failed: {re}"),
+        });
+    }
+    if was_running
+        && let Some(sup) = supervisor
+        && let Err(e) = sup.start(server_id)
+    {
+        let pre_keep: std::collections::HashSet<&str> =
+            current_entries.iter().map(|e| e.path.as_str()).collect();
+        let rollback = apply_restore_files(&server_root, &current_files, &pre_keep);
+        return Err(match rollback {
+            Ok(()) => format!(
+                "server restart failed after restore: {}; rolled back to pre-change snapshot",
+                e.message
+            ),
+            Err(re) => format!(
+                "server restart failed after restore: {}; rollback failed: {re}",
+                e.message
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -1813,11 +1919,23 @@ impl MutationEngine {
 
         // Idempotency replay check happens before step-up consumption and execution.
         let req_hash = request_hash(request);
-        let cache_key = (principal.actor_id.clone(), request.idempotency_key.clone());
+        let server_key = {
+            let target = target_server_id(&request.target);
+            if target.is_empty() {
+                step_up_server_id(request)
+            } else {
+                target
+            }
+        };
+        let cache_key = IdempotencyCacheKey {
+            principal: principal.actor_id.clone(),
+            action: action_kind_name(request.kind).to_string(),
+            server_id: server_key,
+            key: request.idempotency_key.clone(),
+        };
+        self.evict_expired_idempotency(now);
         if let Some(cached) = self.idempotency.get(&cache_key).cloned() {
-            if cached.expires_at_ms <= now {
-                self.idempotency.remove(&cache_key);
-            } else if cached.request_hash != req_hash {
+            if cached.request_hash != req_hash {
                 let err = MutationError::new(
                     409,
                     ErrorCode::IdempotencyConflict,
@@ -2067,70 +2185,144 @@ impl MutationEngine {
             }
         };
 
+        let mut state_ops: Vec<StateOp> = Vec::new();
+        let mut applied: Vec<AppliedEffect> = Vec::new();
         for mutation in prepared.mutations {
             match mutation {
                 StateMutation::SetContainer { key, state } => {
-                    self.containers.insert(key, state);
+                    state_ops.push(Box::new(move |engine| {
+                        engine.containers.insert(key, state);
+                    }));
                 }
                 StateMutation::SetRevision { key, revision } => {
-                    self.revisions.insert(key, revision);
+                    state_ops.push(Box::new(move |engine| {
+                        engine.revisions.insert(key, revision);
+                    }));
                 }
                 StateMutation::PutCron { job } => {
-                    self.cron_jobs.insert(job.job_id.clone(), job);
+                    state_ops.push(Box::new(move |engine| {
+                        engine.cron_jobs.insert(job.job_id.clone(), job);
+                    }));
                 }
                 StateMutation::RemoveCron { job_id } => {
-                    self.cron_jobs.remove(&job_id);
+                    state_ops.push(Box::new(move |engine| {
+                        engine.cron_jobs.remove(&job_id);
+                    }));
                 }
                 StateMutation::PutBackup { backup } => {
-                    self.backups.insert(backup.backup_id.clone(), backup);
+                    state_ops.push(Box::new(move |engine| {
+                        engine.backups.insert(backup.backup_id.clone(), backup);
+                    }));
                 }
                 StateMutation::RemoveBackup { backup_id, .. } => {
-                    self.backups.remove(&backup_id);
+                    state_ops.push(Box::new(move |engine| {
+                        engine.backups.remove(&backup_id);
+                    }));
                 }
                 StateMutation::PushBroadcast { broadcast } => {
-                    self.broadcasts.push(broadcast);
-                    if self.broadcasts.len() > 200 {
-                        let excess = self.broadcasts.len() - 200;
-                        self.broadcasts.drain(0..excess);
-                    }
+                    state_ops.push(Box::new(move |engine| {
+                        engine.broadcasts.push(broadcast);
+                        if engine.broadcasts.len() > 200 {
+                            let excess = engine.broadcasts.len() - 200;
+                            engine.broadcasts.drain(0..excess);
+                        }
+                    }));
                 }
                 StateMutation::PushAnnouncement { record } => {
-                    self.announcements.push(record);
-                    if self.announcements.len() > 500 {
-                        let excess = self.announcements.len() - 500;
-                        self.announcements.drain(0..excess);
-                    }
+                    state_ops.push(Box::new(move |engine| {
+                        engine.announcements.push(record);
+                        if engine.announcements.len() > 500 {
+                            let excess = engine.announcements.len() - 500;
+                            engine.announcements.drain(0..excess);
+                        }
+                    }));
                 }
                 StateMutation::PushPunishment { punishment } => {
-                    self.punishments.push(punishment);
-                    if self.punishments.len() > 2000 {
-                        let excess = self.punishments.len() - 2000;
-                        self.punishments.drain(0..excess);
-                    }
+                    state_ops.push(Box::new(move |engine| {
+                        engine.punishments.push(punishment);
+                        if engine.punishments.len() > 2000 {
+                            let excess = engine.punishments.len() - 2000;
+                            engine.punishments.drain(0..excess);
+                        }
+                    }));
                 }
                 StateMutation::SetLifecycle { state } => {
-                    self.lifecycle.insert(state.server_id.clone(), state);
+                    state_ops.push(Box::new(move |engine| {
+                        engine.lifecycle.insert(state.server_id.clone(), state);
+                    }));
                 }
                 StateMutation::SetRollbackState { server_id, state } => {
-                    self.rollback_states.insert(server_id, state);
+                    state_ops.push(Box::new(move |engine| {
+                        engine.rollback_states.insert(server_id, state);
+                    }));
                 }
                 StateMutation::SetPermissionTree { server_id, state } => {
-                    self.permission_trees.insert(server_id, state);
+                    state_ops.push(Box::new(move |engine| {
+                        engine.permission_trees.insert(server_id, state);
+                    }));
                 }
                 StateMutation::PutPermissionSnapshot { record } => {
-                    self.permission_snapshots.insert(record.id.clone(), record);
+                    state_ops.push(Box::new(move |engine| {
+                        engine
+                            .permission_snapshots
+                            .insert(record.id.clone(), record);
+                    }));
                 }
                 StateMutation::PutConfigSnapshot { record } => {
-                    self.config_snapshots.insert(record.id.clone(), record);
+                    state_ops.push(Box::new(move |engine| {
+                        engine.config_snapshots.insert(record.id.clone(), record);
+                    }));
+                }
+                StateMutation::PutReport { report } => {
+                    state_ops.push(Box::new(move |engine| {
+                        engine.reports.insert(report.report_id.clone(), *report);
+                    }));
+                }
+                StateMutation::PutAnticheatDecision { record } => {
+                    state_ops.push(Box::new(move |engine| {
+                        engine
+                            .anticheat_decisions
+                            .insert(record.group_key.clone(), record);
+                    }));
+                }
+                StateMutation::PutEconomyCase { case } => {
+                    state_ops.push(Box::new(move |engine| {
+                        engine.economy.cases.insert(case.case_id.clone(), case);
+                    }));
+                }
+                StateMutation::SetStaffHandover { handover } => {
+                    state_ops.push(Box::new(move |engine| {
+                        engine.staff_handover = Some(handover);
+                    }));
+                }
+                StateMutation::PutAppeal { appeal } => {
+                    state_ops.push(Box::new(move |engine| {
+                        engine.appeals.insert(appeal.appeal_id.clone(), appeal);
+                    }));
+                }
+                StateMutation::PutLiveOps { schedule } => {
+                    state_ops.push(Box::new(move |engine| {
+                        engine
+                            .liveops
+                            .insert(schedule.schedule_id.clone(), schedule);
+                    }));
+                }
+                StateMutation::PutUnmask { key, record } => {
+                    let audit_event_id = audit.event_id.clone();
+                    state_ops.push(Box::new(move |engine| {
+                        let mut record = record;
+                        record.audit_event_id = audit_event_id;
+                        engine.unmask_records.insert(key, record);
+                    }));
                 }
                 StateMutation::WriteConfigFile { path, content } => {
-                    let parent = path.parent().map(|p| p.to_path_buf());
                     let root = self.config_root.clone();
                     let rel = path
                         .strip_prefix(&root)
                         .ok()
                         .and_then(|p| p.to_str())
                         .map(str::to_string);
+                    let previous = std::fs::read_to_string(&path).ok();
                     let res = if let Some(rel) = rel {
                         crate::files::FileJail::open(&root).and_then(|jail| {
                             jail.write_text_atomic(&rel, &content)
@@ -2140,12 +2332,12 @@ impl MutationEngine {
                                 })
                         })
                     } else {
-                        let _ = parent;
                         Err(crate::files::FileError::Io(
                             "config path outside root".into(),
                         ))
                     };
                     if let Err(e) = res {
+                        self.rollback_effects(applied);
                         return self.audit_append_failed(
                             store,
                             &audit,
@@ -2153,6 +2345,7 @@ impl MutationEngine {
                             &request.action_id,
                         );
                     }
+                    applied.push(AppliedEffect::ConfigFile { path, previous });
                 }
                 StateMutation::PutEvidence { evidence, body } => {
                     if let Err(e) = store.put_evidence_with_id(
@@ -2164,6 +2357,7 @@ impl MutationEngine {
                         &body,
                         evidence.collected_at_ms,
                     ) {
+                        self.rollback_effects(applied);
                         return self.audit_append_failed(
                             store,
                             &audit,
@@ -2175,6 +2369,7 @@ impl MutationEngine {
                 StateMutation::PersistProxy { proxy } => {
                     let json_state = serde_json::to_string(&proxy).unwrap_or_else(|_| "{}".into());
                     if let Err(e) = store.put_proxy(&proxy.proxy_id, &json_state, proxy.revision) {
+                        self.rollback_effects(applied);
                         return self.audit_append_failed(
                             store,
                             &audit,
@@ -2182,13 +2377,16 @@ impl MutationEngine {
                             &request.action_id,
                         );
                     }
-                    self.proxies.insert(proxy.proxy_id.clone(), proxy);
+                    state_ops.push(Box::new(move |engine| {
+                        engine.proxies.insert(proxy.proxy_id.clone(), proxy);
+                    }));
                 }
                 StateMutation::PersistRolling { run } => {
                     let json_state = serde_json::to_string(&run).unwrap_or_else(|_| "{}".into());
                     if let Err(e) =
                         store.put_rolling_restart(&run.run_id, &json_state, run.revision)
                     {
+                        self.rollback_effects(applied);
                         return self.audit_append_failed(
                             store,
                             &audit,
@@ -2196,50 +2394,35 @@ impl MutationEngine {
                             &request.action_id,
                         );
                     }
-                    self.rolling_runs.insert(run.run_id.clone(), run);
-                }
-                StateMutation::PutReport { report } => {
-                    self.reports.insert(report.report_id.clone(), *report);
-                }
-                StateMutation::PutAnticheatDecision { record } => {
-                    self.anticheat_decisions
-                        .insert(record.group_key.clone(), record);
-                }
-                StateMutation::PutEconomyCase { case } => {
-                    self.economy.cases.insert(case.case_id.clone(), case);
-                }
-                StateMutation::SetStaffHandover { handover } => {
-                    self.staff_handover = Some(handover);
-                }
-                StateMutation::PutAppeal { appeal } => {
-                    self.appeals.insert(appeal.appeal_id.clone(), appeal);
-                }
-                StateMutation::PutLiveOps { schedule } => {
-                    self.liveops.insert(schedule.schedule_id.clone(), schedule);
-                }
-                StateMutation::PutUnmask { key, mut record } => {
-                    record.audit_event_id = audit.event_id.clone();
-                    self.unmask_records.insert(key, record);
+                    state_ops.push(Box::new(move |engine| {
+                        engine.rolling_runs.insert(run.run_id.clone(), run);
+                    }));
                 }
                 StateMutation::ApplyMods { plan } => {
                     if let Err(e) = self.mods.apply_plan(&plan) {
+                        self.rollback_effects(applied);
                         return self.mods_apply_failed(store, &audit, &e, &request.action_id);
                     }
                     if let ModsPlan::FleetRollout { targets, .. } = &plan {
-                        for target in targets {
-                            let key = format!("mods:{target}");
-                            let current = self.revisions.get(&key).copied().unwrap_or(1);
-                            self.revisions.insert(key, current + 1);
-                        }
+                        let targets = targets.clone();
+                        state_ops.push(Box::new(move |engine| {
+                            for target in targets {
+                                let key = format!("mods:{target}");
+                                let current = engine.revisions.get(&key).copied().unwrap_or(1);
+                                engine.revisions.insert(key, current + 1);
+                            }
+                        }));
                     }
                 }
                 StateMutation::ApplyDatapacks { plan } => {
                     if let Err(e) = self.datapacks.apply_plan(&plan) {
+                        self.rollback_effects(applied);
                         return self.datapacks_apply_failed(store, &audit, &e, &request.action_id);
                     }
                 }
                 StateMutation::ApplyResourcepacks { plan } => {
                     if let Err(e) = self.resourcepacks.apply_plan(&plan) {
+                        self.rollback_effects(applied);
                         return self.resourcepacks_apply_failed(
                             store,
                             &audit,
@@ -2254,6 +2437,7 @@ impl MutationEngine {
                             .send_console(&server_id, &command)
                             .map_err(map_supervisor_error)
                     {
+                        self.rollback_effects(applied);
                         return self.audit_append_failed(
                             store,
                             &audit,
@@ -2274,6 +2458,7 @@ impl MutationEngine {
                             .apply_lifecycle(&server_id, op)
                             .map_err(map_supervisor_error)
                     {
+                        self.rollback_effects(applied);
                         return self.audit_append_failed(
                             store,
                             &audit,
@@ -2288,9 +2473,18 @@ impl MutationEngine {
                     content,
                 } => {
                     let root = self.server_root_for(&server_id);
-                    let res = crate::files::FileJail::open(&root)
-                        .and_then(|jail| jail.write_text_atomic(&path, &content).map(|_| ()));
+                    let jail = crate::files::FileJail::open(&root);
+                    let previous = jail
+                        .as_ref()
+                        .ok()
+                        .and_then(|j| j.read_text(&path).ok().map(|r| r.content));
+                    let res = jail.and_then(|jail| {
+                        jail.write_text_atomic(&path, &content)
+                            .map(|_| ())
+                            .map_err(|_| crate::files::FileError::Io("file write failed".into()))
+                    });
                     if let Err(e) = res {
+                        self.rollback_effects(applied);
                         return self.audit_append_failed(
                             store,
                             &audit,
@@ -2298,6 +2492,11 @@ impl MutationEngine {
                             &request.action_id,
                         );
                     }
+                    applied.push(AppliedEffect::ServerFile {
+                        server_id,
+                        path,
+                        previous,
+                    });
                 }
                 StateMutation::WriteBackupArchive {
                     server_id,
@@ -2312,6 +2511,7 @@ impl MutationEngine {
                         &manifest_json,
                         &files,
                     ) {
+                        self.rollback_effects(applied);
                         return self.audit_append_failed(
                             store,
                             &audit,
@@ -2319,6 +2519,11 @@ impl MutationEngine {
                             &request.action_id,
                         );
                     }
+                    applied.push(AppliedEffect::BackupArchive {
+                        root: self.files_root.clone(),
+                        server_id,
+                        backup_id,
+                    });
                 }
                 StateMutation::RestoreBackupArchive {
                     server_id,
@@ -2326,13 +2531,16 @@ impl MutationEngine {
                     pre_snapshot_id,
                     manifest_sha256,
                 } => {
-                    if let Err(e) = restore_backup_archive(
+                    let restore = restore_backup_archive(
                         &self.files_root,
                         &server_id,
                         &backup_id,
                         &pre_snapshot_id,
                         &manifest_sha256,
-                    ) {
+                        self.supervisor.as_deref(),
+                    );
+                    if let Err(e) = restore {
+                        self.rollback_effects(applied);
                         return self.audit_append_failed(
                             store,
                             &audit,
@@ -2342,6 +2550,9 @@ impl MutationEngine {
                     }
                 }
             }
+        }
+        for op in state_ops {
+            op(self);
         }
         self.consume_preview_for_request(request);
 
@@ -2365,14 +2576,77 @@ impl MutationEngine {
         self.cache_and_return(cache_key, req_hash, now, outcome)
     }
 
+    fn rollback_effects(&mut self, applied: Vec<AppliedEffect>) {
+        for effect in applied.into_iter().rev() {
+            match effect {
+                AppliedEffect::ConfigFile { path, previous } => {
+                    if let Some(content) = previous {
+                        let _ = std::fs::write(&path, content);
+                    } else {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+                AppliedEffect::ServerFile {
+                    server_id,
+                    path,
+                    previous,
+                } => {
+                    let root = self.server_root_for(&server_id);
+                    if let Ok(jail) = crate::files::FileJail::open(&root) {
+                        match previous {
+                            Some(content) => {
+                                let _ = jail.write_text_atomic(&path, &content);
+                            }
+                            None => {
+                                let _ = jail.remove_file(&path);
+                            }
+                        }
+                    }
+                }
+                AppliedEffect::BackupArchive {
+                    root,
+                    server_id,
+                    backup_id,
+                } => {
+                    let _ = std::fs::remove_dir_all(backup_dir(&root, &server_id, &backup_id));
+                }
+            }
+        }
+    }
+
+    fn evict_expired_idempotency(&mut self, now: u64) {
+        self.idempotency
+            .retain(|_, entry| entry.expires_at_ms > now);
+    }
+
+    fn bound_idempotency_cache(&mut self, now: u64) {
+        self.evict_expired_idempotency(now);
+        while self.idempotency.len() >= MAX_IDEMPOTENCY_ENTRIES {
+            let oldest = self
+                .idempotency
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at_ms)
+                .map(|(key, _)| key.clone());
+            let Some(oldest) = oldest else {
+                break;
+            };
+            self.idempotency.remove(&oldest);
+        }
+    }
+
+    pub fn idempotency_cache_len(&self) -> usize {
+        self.idempotency.len()
+    }
+
     fn cache_and_return(
         &mut self,
-        cache_key: (String, String),
+        cache_key: IdempotencyCacheKey,
         req_hash: String,
         now: u64,
         outcome: MutationHttpOutcome,
     ) -> MutationHttpOutcome {
         if outcome.status == 200 {
+            self.bound_idempotency_cache(now);
             self.idempotency.insert(
                 cache_key,
                 CachedOutcome {
@@ -4941,15 +5215,15 @@ impl MutationEngine {
                     revision: new_revision,
                 },
                 StateMutation::PutBackup { backup: restored },
-                StateMutation::PutEvidence {
-                    evidence,
-                    body: evidence_body,
-                },
                 StateMutation::RestoreBackupArchive {
                     server_id: server_id.to_string(),
                     backup_id: backup_id.to_string(),
                     pre_snapshot_id,
                     manifest_sha256: backup.manifest_sha256.clone(),
+                },
+                StateMutation::PutEvidence {
+                    evidence,
+                    body: evidence_body,
                 },
             ],
             diff_before: before_json,
@@ -8872,11 +9146,70 @@ impl AppState {
         };
         let node_id = Some(server.node_id.clone());
         let now = now_ms();
-        let mut guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
-        let mut engine = std::mem::take(&mut *guard);
-        let result = engine.create_preview(&self.store, principal, req, node_id, now);
-        *guard = engine;
+        self.with_engine(|engine| engine.create_preview(&self.store, principal, req, node_id, now))
+    }
+
+    fn with_engine<R>(&self, f: impl FnOnce(&mut MutationEngine) -> R) -> R {
+        let _gate = self.mutation_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let mut engine = {
+            let mut guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let result = f(&mut engine);
+        {
+            let mut guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = engine;
+        }
         result
+    }
+
+    pub async fn create_preview_async(
+        self: &Arc<Self>,
+        principal: Principal,
+        req: PreviewRequest,
+    ) -> Result<PreviewResponse, MutationHttpOutcome> {
+        let state = self.clone();
+        match crate::blocking::run_blocking(crate::blocking::CATALOG_BLOCKING_TIMEOUT, move || {
+            state.create_preview(&principal, &req)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(message) => Err(MutationHttpOutcome {
+                status: 504,
+                body: json!({
+                    "schema_version": 1,
+                    "ok": false,
+                    "code": "blocking_timeout",
+                    "message": message,
+                }),
+            }),
+        }
+    }
+
+    pub async fn execute_mutation_async(
+        self: &Arc<Self>,
+        principal: Principal,
+        request: ActionRequest,
+        plugin: Option<PluginActionClaim>,
+    ) -> MutationHttpOutcome {
+        let state = self.clone();
+        match crate::blocking::run_blocking(crate::blocking::MUTATION_BLOCKING_TIMEOUT, move || {
+            state.execute_mutation_with_plugin(&principal, &request, plugin.as_ref())
+        })
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(message) => MutationHttpOutcome {
+                status: 504,
+                body: json!({
+                    "schema_version": 1,
+                    "ok": false,
+                    "code": "blocking_timeout",
+                    "message": message,
+                }),
+            },
+        }
     }
 
     pub fn expire_preview(&self, preview_id: &str) -> bool {
@@ -8960,14 +9293,10 @@ impl AppState {
                 };
             }
         }
-        let outcome = {
-            let mut guard = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
-            let mut engine = std::mem::take(&mut *guard);
+        let outcome = self.with_engine(|engine| {
             let resolve = |server_id: &str| self.server(server_id).map(|s| s.node_id.clone());
-            let outcome = engine.execute(&self.store, principal, request, &resolve, plugin);
-            *guard = engine;
-            outcome
-        };
+            engine.execute(&self.store, principal, request, &resolve, plugin)
+        });
         if let Some(server_id) = &backup_lock_key {
             self.backup_locks
                 .lock()

@@ -580,28 +580,52 @@ impl ProcessSupervisor {
             return Ok(());
         }
         let slot = self.slot(server_id);
+        {
+            let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+            Self::refresh_slot(&mut guard);
+            if guard.state == ProcessState::Stopped {
+                return Ok(());
+            }
+            if guard.state == ProcessState::Stopping {
+                return Err(SupervisorError::conflict("server is already stopping"));
+            }
+            guard.state = ProcessState::Stopping;
+            if let Some(stdin) = guard.stdin.as_mut() {
+                let _ = stdin.write_all(b"stop\n");
+                let _ = stdin.flush();
+            }
+            guard.stdin = None;
+        }
+        let deadline = Instant::now() + self.stop_timeout;
+        loop {
+            let done = {
+                let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+                match guard.child.as_mut() {
+                    Some(child) => match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => true,
+                        Ok(None) => false,
+                    },
+                    None => true,
+                }
+            };
+            if done || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
         let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
-        Self::refresh_slot(&mut guard);
-        if guard.state == ProcessState::Stopped {
-            return Ok(());
-        }
-        if guard.state == ProcessState::Stopping {
-            return Err(SupervisorError::conflict("server is already stopping"));
-        }
-        guard.state = ProcessState::Stopping;
-        if let Some(stdin) = guard.stdin.as_mut() {
-            let _ = stdin.write_all(b"stop\n");
-            let _ = stdin.flush();
-        }
-        guard.stdin = None;
-        let exited = match guard.child.as_mut() {
-            Some(child) => wait_bounded(child, self.stop_timeout),
-            None => true,
+        let still_running = match guard.child.as_mut() {
+            Some(child) => !matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+            None => false,
         };
-        if !exited {
-            let pid = guard.pid.unwrap_or(0);
+        if still_running {
+            let stored_pid = guard.pid.unwrap_or(0);
             if let Some(child) = guard.child.as_mut() {
-                let pid = if pid == 0 { child.id() } else { pid };
+                let pid = if stored_pid == 0 {
+                    child.id()
+                } else {
+                    stored_pid
+                };
                 kill_tree(pid, child);
             }
         }
@@ -610,6 +634,62 @@ impl ProcessSupervisor {
         guard.pid = None;
         guard.state = ProcessState::Stopped;
         Ok(())
+    }
+
+    pub fn shutdown_all(&self) {
+        let slots: Vec<Arc<Mutex<ServerSlot>>> = {
+            let map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+            map.values().cloned().collect()
+        };
+        for slot in &slots {
+            let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+            Self::refresh_slot(&mut guard);
+            if guard.state == ProcessState::Running {
+                guard.state = ProcessState::Stopping;
+                if let Some(stdin) = guard.stdin.as_mut() {
+                    let _ = stdin.write_all(b"stop\n");
+                    let _ = stdin.flush();
+                }
+                guard.stdin = None;
+            }
+        }
+        let deadline = Instant::now() + self.stop_timeout.min(Duration::from_secs(5));
+        loop {
+            let mut all_done = true;
+            for slot in &slots {
+                let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+                if matches!(guard.state, ProcessState::Stopping)
+                    && let Some(child) = guard.child.as_mut()
+                    && !matches!(child.try_wait(), Ok(Some(_)) | Err(_))
+                {
+                    all_done = false;
+                }
+            }
+            if all_done || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        for slot in &slots {
+            let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+            let stored_pid = guard.pid.unwrap_or(0);
+            if let Some(child) = guard.child.as_mut() {
+                let pid = if stored_pid == 0 {
+                    child.id()
+                } else {
+                    stored_pid
+                };
+                kill_tree(pid, child);
+            }
+            guard.child = None;
+            guard.stdin = None;
+            guard.pid = None;
+            guard.state = ProcessState::Stopped;
+        }
+    }
+
+    pub fn shutdown_and_reap(&self) {
+        self.shutdown_all();
     }
 
     pub fn stop(&self, server_id: &str) -> Result<(), SupervisorError> {
@@ -846,21 +926,6 @@ fn read_bounded_lines<R: Read>(mut reader: R, mut on_line: impl FnMut(String)) {
             text.push_str(" [truncated]");
         }
         on_line(text);
-    }
-}
-
-fn wait_bounded(child: &mut Child, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return true,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    return false;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
     }
 }
 

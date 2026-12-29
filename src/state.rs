@@ -80,6 +80,7 @@ pub struct AppState {
     pub catalog: CatalogClient,
     pub auth_limiter: Mutex<FailureLimiter>,
     pub backup_locks: Mutex<HashSet<String>>,
+    pub mutation_gate: Mutex<()>,
     pub supervisor: Arc<ProcessSupervisor>,
 }
 
@@ -215,6 +216,7 @@ impl AppState {
             catalog,
             auth_limiter: Mutex::new(FailureLimiter::new()),
             backup_locks: Mutex::new(HashSet::new()),
+            mutation_gate: Mutex::new(()),
             supervisor,
         });
 
