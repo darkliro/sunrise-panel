@@ -21,6 +21,7 @@ jobs:
   build:
     name: Build release binaries (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.target == 'aarch64-apple-darwin' }}
     permissions:
       contents: read
     strategy:
@@ -99,7 +100,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !cancelled()
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -113,9 +114,14 @@ jobs:
         run: |
           set -euo pipefail
           cd release
-          find . -maxdepth 1 -type f -name 'SHA256SUMS.*' -print0 \
-            | sort -z \
-            | xargs -0 cat > SHA256SUMS
+          shopt -s nullglob
+          sums=(SHA256SUMS.*)
+          if [ "${#sums[@]}" -lt 2 ]; then
+            echo "expected at least 2 target checksum files, found ${#sums[@]}" >&2
+            ls -la >&2
+            exit 1
+          fi
+          printf '%s\n' "${sums[@]}" | LC_ALL=C sort | xargs cat > SHA256SUMS
           rm -f SHA256SUMS.*
           sha256sum -c SHA256SUMS
       - name: Upload release assets

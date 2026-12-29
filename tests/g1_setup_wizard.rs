@@ -1501,9 +1501,11 @@ async fn g1_step1_page_has_target_browse_and_step5_progress_markup() {
     let (cookie, csrf) = bootstrap(&app, &token).await;
     let (status, _, body) = get_req(&app, "/wizard", Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("Target directory"));
+    assert!(body.contains("Parent directory"));
+    assert!(body.contains("Server folder name"));
     assert!(body.contains("Browse..."));
-    assert!(body.contains("data-pick-directory=\"target-dir-step1\""));
+    assert!(body.contains("data-pick-directory=\"parent-dir-step1\""));
+    assert!(body.contains("data-destination-preview"));
     assert!(!body.contains("onclick="));
 
     // JS wires the browse button and streaming progress without inline handlers.
@@ -1555,9 +1557,131 @@ async fn g1_step1_page_has_target_browse_and_step5_progress_markup() {
     assert!(body.contains("id=\"provision-form\""));
     assert!(body.contains("id=\"provision-progress\""));
     assert!(body.contains("id=\"provision-bar\""));
-    assert!(body.contains("data-pick-directory=\"target-dir-provision\""));
+    assert!(body.contains("data-pick-directory=\"parent-dir-provision\""));
+    assert!(body.contains("destination-preview-provision"));
     assert!(body.contains("Browse..."));
     assert!(!body.contains("onclick="));
+}
+
+#[tokio::test]
+async fn g1_parent_dir_folder_name_join_validation_and_existing_error() {
+    let dir = TempDir::new("g1-folder-name");
+    let (_wizard, app, token) = default_wizard(&dir);
+    let (cookie, csrf) = bootstrap(&app, &token).await;
+
+    let (status, _, page) = get_req(&app, "/wizard", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("name=\"parent_dir\""));
+    assert!(page.contains("name=\"folder_name\""));
+    assert!(page.contains("value=\"my-sunrise-server\""));
+    assert!(page.contains("destination-preview-step1"));
+
+    for bad in [
+        "", ".", "..", "../evil", "a/b", "a\\b", ".hidden", "bad name", "foo..bar",
+    ] {
+        let (status, _, v) = post_json(
+            &app,
+            &cookie,
+            &csrf,
+            "/api/setup/step/1",
+            json!({
+                "profile": "small",
+                "mode": "vanilla",
+                "parent_dir": dir.0.display().to_string(),
+                "folder_name": bad
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}: {v}");
+        assert_eq!(v["code"], "invalid_folder_name", "{bad:?}: {v}");
+    }
+    assert!(!dir.0.join("evil").exists());
+
+    let expected = dir.0.join("my-sunrise-server");
+    let (status, _, v) = post_json(
+        &app,
+        &cookie,
+        &csrf,
+        "/api/setup/step/1",
+        json!({
+            "profile": "small",
+            "mode": "vanilla",
+            "parent_dir": dir.0.display().to_string(),
+            "folder_name": "my-sunrise-server"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["parent_dir"], dir.0.display().to_string());
+    assert_eq!(v["folder_name"], "my-sunrise-server");
+    assert_eq!(v["target_dir"], expected.display().to_string());
+
+    let (status, _, v) = post_json(
+        &app,
+        &cookie,
+        &csrf,
+        "/api/setup/step/2",
+        json!({"plugins": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, _, v) = post_json(
+        &app,
+        &cookie,
+        &csrf,
+        "/api/setup/step/3",
+        json!({"kind": "new", "level_name": "world"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, _, v) = post_json(
+        &app,
+        &cookie,
+        &csrf,
+        "/api/setup/step/4",
+        json!({"server_name": "Folder Join Server"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+
+    let taken = dir.0.join("taken");
+    std::fs::create_dir_all(&taken).unwrap();
+    std::fs::write(taken.join("keep.txt"), b"keep").unwrap();
+    let (status, _, v) = post_json(
+        &app,
+        &cookie,
+        &csrf,
+        "/api/setup/step/5",
+        json!({
+            "parent_dir": dir.0.display().to_string(),
+            "folder_name": "taken"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["code"], "target_exists");
+    let message = v["error"].as_str().unwrap();
+    assert!(message.contains("already exists"), "{message}");
+    assert!(message.contains("Server folder name"), "{message}");
+    assert_eq!(std::fs::read(taken.join("keep.txt")).unwrap(), b"keep");
+
+    let empty = dir.0.join("empty-folder");
+    std::fs::create_dir_all(&empty).unwrap();
+    let (status, _, v) = post_json(
+        &app,
+        &cookie,
+        &csrf,
+        "/api/setup/step/5",
+        json!({
+            "parent_dir": dir.0.display().to_string(),
+            "folder_name": "empty-folder"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["target_dir"], empty.display().to_string());
+    assert!(empty.join("sunrise-server.toml").is_file());
+    assert!(empty.join("data").join("panel.sqlite").is_file());
 }
 
 #[tokio::test]
