@@ -308,6 +308,120 @@ async fn l2_configured_server_dir_routes_backups_restore_and_properties() {
 }
 
 #[tokio::test]
+async fn l2_wizard_layout_backup_restore_excludes_panel_paths() {
+    let dir = TempDir::new("l2-wizard-layout");
+    let target = dir.0.join("server");
+    let data_dir = target.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(target.join("world")).unwrap();
+    let panel_toml_path = target.join("panel.toml");
+    let panel_toml = "data_dir = \"data\"\ndev_mode = false\nfixtures = false\ncatalog_online = false\n\
+         server_data_root = \"data\"\nconfig_root = \".\"\nserver_binary_allowlist = [\".\"]\n\
+         [[servers]]\nid = \"smp-main\"\nname = \"SMP Main\"\ndir = \".\"\nport = 25565\n";
+    std::fs::write(&panel_toml_path, panel_toml).unwrap();
+    let legacy_sentinel = data_dir.join("backups").join("legacy.txt");
+    std::fs::create_dir_all(legacy_sentinel.parent().unwrap()).unwrap();
+    std::fs::write(&legacy_sentinel, "legacy-panel-backup").unwrap();
+    let world_file = target.join("world").join("level.dat");
+    std::fs::write(&world_file, "original-world").unwrap();
+    std::fs::write(target.join("server.properties"), "motd=Original\n").unwrap();
+
+    let cfg = Config::load(panel_toml_path.to_str().unwrap()).unwrap();
+    let state = AppState::new(cfg, "test-build").unwrap();
+    assert_eq!(
+        state.server_dir("smp-main"),
+        std::fs::canonicalize(&target).unwrap()
+    );
+    let app = router(state.clone());
+    let admin = bearer_token(&state, "admin", "server", "smp-main");
+
+    let (backup_id, manifest, rev1) =
+        create_backup(&app, &admin, 1, "l2-wizard-layout-create").await;
+    let backup_dir = data_dir.join("backups/smp-main").join(&backup_id);
+    let backup_files = backup_dir.join("files");
+    assert!(backup_files.join("world/level.dat").is_file());
+    assert!(
+        !backup_files.join("data").exists(),
+        "backup must not include panel data dir"
+    );
+    assert!(
+        !backup_files.join("panel.toml").exists(),
+        "backup must not include panel.toml"
+    );
+    let manifest_raw = std::fs::read_to_string(backup_dir.join("manifest.json")).unwrap();
+    assert!(
+        !manifest_raw.contains("data/panel.sqlite"),
+        "{manifest_raw}"
+    );
+    assert!(!manifest_raw.contains("data/backups"), "{manifest_raw}");
+    assert!(!manifest_raw.contains("panel.toml"), "{manifest_raw}");
+
+    let (post_token, _) = state
+        .store
+        .issue_scoped_token("post-backup-marker", "admin", "network", "", 3600)
+        .unwrap();
+    std::fs::write(&panel_toml_path, format!("{panel_toml}# post-backup\n")).unwrap();
+    let post_sentinel = data_dir.join("backups").join("post-backup.txt");
+    std::fs::write(&post_sentinel, "post-backup").unwrap();
+    std::fs::write(&world_file, "changed-world").unwrap();
+    let extra_world = target.join("world").join("extra.dat");
+    std::fs::write(&extra_world, "extra").unwrap();
+
+    let (status, resp) = restore_backup(
+        &app,
+        &state,
+        &admin,
+        &backup_id,
+        &manifest,
+        rev1,
+        "l2-wizard-layout-restore",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(
+        std::fs::read_to_string(&world_file).unwrap(),
+        "original-world"
+    );
+    assert!(!extra_world.exists(), "restore should prune world extras");
+    assert_eq!(
+        std::fs::read_to_string(&panel_toml_path).unwrap(),
+        format!("{panel_toml}# post-backup\n")
+    );
+    assert!(data_dir.join("panel.sqlite").is_file());
+    assert!(
+        state.store.verify_scoped_token(&post_token).is_some(),
+        "restore must not roll back panel.sqlite"
+    );
+    assert!(
+        legacy_sentinel.is_file(),
+        "restore must not prune data/backups"
+    );
+    assert!(
+        post_sentinel.is_file(),
+        "restore must not prune data/backups"
+    );
+    assert!(
+        backup_files.join("world/level.dat").is_file(),
+        "restore must not prune backup archives"
+    );
+
+    let pre_snapshot = resp["result"]["pre_change_snapshot_id"].as_str().unwrap();
+    let pre_dir = data_dir.join("backups/smp-main").join(pre_snapshot);
+    assert!(pre_dir.join("manifest.json").is_file());
+    assert_eq!(
+        std::fs::read_to_string(pre_dir.join("files/world/level.dat")).unwrap(),
+        "changed-world"
+    );
+    let pre_manifest = std::fs::read_to_string(pre_dir.join("manifest.json")).unwrap();
+    assert!(
+        !pre_manifest.contains("data/panel.sqlite"),
+        "{pre_manifest}"
+    );
+    assert!(!pre_manifest.contains("data/backups"), "{pre_manifest}");
+    assert!(!pre_manifest.contains("panel.toml"), "{pre_manifest}");
+}
+
+#[tokio::test]
 async fn l2_backup_restore_stops_restarts_and_rolls_back_without_revision_advance() {
     let (_dir, state) = fixture_state("l2-restore");
     let app = router(state.clone());

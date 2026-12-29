@@ -374,6 +374,7 @@ pub struct MutationEngine {
     unmask_records: HashMap<String, UnmaskRecord>,
     files_root: PathBuf,
     config_root: PathBuf,
+    panel_data_dir: Option<PathBuf>,
     server_dirs: HashMap<String, PathBuf>,
     supervisor: Option<Arc<ProcessSupervisor>>,
     mods: ModsManager,
@@ -425,6 +426,7 @@ impl Default for MutationEngine {
             unmask_records: HashMap::new(),
             files_root: PathBuf::from("data/server"),
             config_root: PathBuf::from("data/server/config"),
+            panel_data_dir: None,
             server_dirs: HashMap::new(),
             supervisor: None,
             mods: ModsManager::default(),
@@ -1066,10 +1068,57 @@ fn canonical_backup_root(server_root: &Path, server_id: &str) -> Result<PathBuf,
     std::fs::canonicalize(server_root).map_err(|e| e.to_string())
 }
 
-fn collect_backup_entries(root: &Path) -> Result<(Vec<BackupFileEntry>, BackupFileBytes), String> {
+fn backup_rel_path(base: &Path, path: &Path) -> Option<String> {
+    path.strip_prefix(base)
+        .ok()
+        .and_then(|p| p.to_str())
+        .map(|p| p.replace('\\', "/"))
+}
+
+fn backup_path_excluded(rel: &str, excluded: &[String]) -> bool {
+    excluded.iter().any(|ex| {
+        rel == ex
+            || rel
+                .strip_prefix(ex)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn panel_excluded_rel_paths(
+    server_root: &Path,
+    archive_root: &Path,
+    data_dir: Option<&Path>,
+) -> Vec<String> {
+    let base = std::fs::canonicalize(server_root).unwrap_or_else(|_| server_root.to_path_buf());
+    let mut out = vec!["panel.toml".to_string()];
+    let mut add = |path: &Path| {
+        let candidate = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let Ok(rel) = candidate.strip_prefix(&base) else {
+            return;
+        };
+        let Some(rel) = rel.to_str().map(|s| s.replace('\\', "/")) else {
+            return;
+        };
+        if safe_backup_rel(&rel) && !out.contains(&rel) {
+            out.push(rel);
+        }
+    };
+    add(archive_root);
+    add(&archive_root.join("backups"));
+    if let Some(data_dir) = data_dir {
+        add(data_dir);
+    }
+    out
+}
+
+fn collect_backup_entries(
+    root: &Path,
+    excluded: &[String],
+) -> Result<(Vec<BackupFileEntry>, BackupFileBytes), String> {
     fn walk(
         base: &Path,
         dir: &Path,
+        excluded: &[String],
         entries: &mut Vec<BackupFileEntry>,
         files: &mut Vec<(String, Vec<u8>)>,
         total: &mut u64,
@@ -1080,12 +1129,18 @@ fn collect_backup_entries(root: &Path) -> Result<(Vec<BackupFileEntry>, BackupFi
         };
         for entry in rd.flatten() {
             let path = entry.path();
+            let Some(rel) = backup_rel_path(base, &path) else {
+                return Err("backup path is not valid UTF-8".into());
+            };
+            if backup_path_excluded(&rel, excluded) {
+                continue;
+            }
             let md = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
             if md.file_type().is_symlink() || backup_is_reparse(&md) {
                 return Err("backup refuses symlinks/reparse points".into());
             }
             if md.is_dir() {
-                walk(base, &path, entries, files, total)?;
+                walk(base, &path, excluded, entries, files, total)?;
                 continue;
             }
             if !md.is_file() {
@@ -1104,12 +1159,6 @@ fn collect_backup_entries(root: &Path) -> Result<(Vec<BackupFileEntry>, BackupFi
             if *total > MAX_BACKUP_TOTAL_BYTES {
                 return Err("backup total size cap exceeded".into());
             }
-            let rel = path
-                .strip_prefix(base)
-                .ok()
-                .and_then(|p| p.to_str())
-                .map(|p| p.replace('\\', "/"))
-                .ok_or_else(|| "backup path is not valid UTF-8".to_string())?;
             if !safe_backup_rel(&rel) {
                 return Err("backup contains unsafe relative path".into());
             }
@@ -1141,7 +1190,14 @@ fn collect_backup_entries(root: &Path) -> Result<(Vec<BackupFileEntry>, BackupFi
         Err(e) => return Err(e.to_string()),
     }
     let canonical = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
-    walk(&canonical, &canonical, &mut entries, &mut files, &mut total)?;
+    walk(
+        &canonical,
+        &canonical,
+        excluded,
+        &mut entries,
+        &mut files,
+        &mut total,
+    )?;
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok((entries, files))
@@ -1409,10 +1465,14 @@ fn apply_restore_files(
     server_root: &std::path::Path,
     files: &[(String, Vec<u8>)],
     keep: &std::collections::HashSet<&str>,
+    excluded: &[String],
 ) -> Result<(), String> {
     for (rel, bytes) in files {
         if !safe_backup_rel(rel) {
             return Err("unsafe restore path".into());
+        }
+        if backup_path_excluded(rel, excluded) {
+            continue;
         }
         let dest = prepare_restore_destination(server_root, rel)?;
         std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
@@ -1421,6 +1481,7 @@ fn apply_restore_files(
         base: &std::path::Path,
         dir: &std::path::Path,
         keep: &std::collections::HashSet<&str>,
+        excluded: &[String],
     ) -> Result<(), String> {
         let rd = match std::fs::read_dir(dir) {
             Ok(rd) => rd,
@@ -1428,6 +1489,12 @@ fn apply_restore_files(
         };
         for entry in rd.flatten() {
             let path = entry.path();
+            let Some(rel) = backup_rel_path(base, &path) else {
+                continue;
+            };
+            if backup_path_excluded(&rel, excluded) {
+                continue;
+            }
             let md = match std::fs::symlink_metadata(&path) {
                 Ok(m) => m,
                 Err(_) => continue,
@@ -1436,7 +1503,7 @@ fn apply_restore_files(
                 continue;
             }
             if md.is_dir() {
-                prune(base, &path, keep)?;
+                prune(base, &path, keep, excluded)?;
                 if std::fs::read_dir(&path)
                     .map(|mut r| r.next().is_none())
                     .unwrap_or(false)
@@ -1448,25 +1515,17 @@ fn apply_restore_files(
             if !md.is_file() {
                 continue;
             }
-            let rel = match path
-                .strip_prefix(base)
-                .ok()
-                .and_then(|p| p.to_str())
-                .map(|p| p.replace('\\', "/"))
-            {
-                Some(rel) => rel,
-                None => continue,
-            };
             if !keep.contains(rel.as_str()) {
                 std::fs::remove_file(&path).map_err(|e| e.to_string())?;
             }
         }
         Ok(())
     }
-    prune(server_root, server_root, keep)?;
+    prune(server_root, server_root, keep, excluded)?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn restore_backup_archive(
     archive_root: &std::path::Path,
     server_root: &std::path::Path,
@@ -1474,11 +1533,12 @@ fn restore_backup_archive(
     backup_id: &str,
     pre_snapshot_id: &str,
     expected_manifest_sha256: &str,
+    excluded: &[String],
     supervisor: Option<&ProcessSupervisor>,
 ) -> Result<(), String> {
     let validated =
         validate_restore_archive(archive_root, server_id, backup_id, expected_manifest_sha256)?;
-    let (current_entries, current_files) = collect_backup_entries(server_root)?;
+    let (current_entries, current_files) = collect_backup_entries(server_root, excluded)?;
     let (pre_manifest, _) = build_backup_manifest(server_id, now_ms(), current_entries.clone())
         .map_err(|e| e.message)?;
     write_backup_archive(
@@ -1504,11 +1564,11 @@ fn restore_backup_archive(
         .iter()
         .map(|e| e.path.as_str())
         .collect();
-    let apply_res = apply_restore_files(server_root, &validated.archived, &keep);
+    let apply_res = apply_restore_files(server_root, &validated.archived, &keep, excluded);
     if let Err(e) = apply_res {
         let pre_keep: std::collections::HashSet<&str> =
             current_entries.iter().map(|e| e.path.as_str()).collect();
-        let rollback = apply_restore_files(server_root, &current_files, &pre_keep);
+        let rollback = apply_restore_files(server_root, &current_files, &pre_keep, excluded);
         if was_running && let Some(sup) = supervisor {
             let _ = sup.start(server_id);
         }
@@ -1523,7 +1583,7 @@ fn restore_backup_archive(
     {
         let pre_keep: std::collections::HashSet<&str> =
             current_entries.iter().map(|e| e.path.as_str()).collect();
-        let rollback = apply_restore_files(server_root, &current_files, &pre_keep);
+        let rollback = apply_restore_files(server_root, &current_files, &pre_keep, excluded);
         return Err(match rollback {
             Ok(()) => format!(
                 "server restart failed after restore: {}; rolled back to pre-change snapshot",
@@ -2521,13 +2581,20 @@ impl MutationEngine {
                     pre_snapshot_id,
                     manifest_sha256,
                 } => {
+                    let server_root = self.server_root_for(&server_id);
+                    let excluded = panel_excluded_rel_paths(
+                        &server_root,
+                        &self.files_root,
+                        self.panel_data_dir.as_deref(),
+                    );
                     let restore = restore_backup_archive(
                         &self.files_root,
-                        &self.server_root_for(&server_id),
+                        &server_root,
                         &server_id,
                         &backup_id,
                         &pre_snapshot_id,
                         &manifest_sha256,
+                        &excluded,
                         self.supervisor.as_deref(),
                     );
                     if let Err(e) = restore {
@@ -4993,13 +5060,15 @@ impl MutationEngine {
     fn snapshot_world(&self, server_id: &str, now: u64) -> Result<BackupSnapshot, MutationError> {
         let dir = canonical_backup_root(&self.server_root_for(server_id), server_id)
             .map_err(MutationError::invalid)?;
+        let excluded =
+            panel_excluded_rel_paths(&dir, &self.files_root, self.panel_data_dir.as_deref());
         let save_on_owed = match &self.supervisor {
             Some(supervisor) => supervisor
                 .begin_backup(server_id)
                 .map_err(map_supervisor_error)?,
             None => false,
         };
-        let collected = collect_backup_entries(&dir);
+        let collected = collect_backup_entries(&dir, &excluded);
         if let Some(supervisor) = &self.supervisor {
             let end = supervisor.end_backup(server_id, save_on_owed);
             if collected.is_ok()
@@ -6463,6 +6532,10 @@ impl MutationEngine {
             .get(server_id)
             .cloned()
             .unwrap_or_else(|| self.files_root.join(server_id))
+    }
+
+    pub fn configure_panel_data_dir(&mut self, data_dir: PathBuf) {
+        self.panel_data_dir = Some(data_dir);
     }
 
     pub fn configure_roots(&mut self, files_root: PathBuf, config_root: PathBuf) {

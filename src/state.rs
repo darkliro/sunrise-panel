@@ -371,6 +371,7 @@ impl AppState {
                 .unwrap_or_else(|| server_root.join("config"));
             let _ = std::fs::create_dir_all(&server_root);
             let _ = std::fs::create_dir_all(&config_root);
+            engine.configure_panel_data_dir(std::path::PathBuf::from(&state.cfg.data_dir));
             engine.configure_roots(server_root, config_root);
             let mut server_dirs = HashMap::new();
             for configured in &state.cfg.servers {
