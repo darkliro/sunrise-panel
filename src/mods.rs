@@ -489,18 +489,14 @@ pub fn validate_smod_archive(bytes: &[u8]) -> Result<ValidatedSmod, ModsError> {
         .entries
         .iter()
         .find(|e| {
-            if e.is_dir || e.path.contains('/') {
+            if e.is_dir {
                 return false;
             }
             let lower = e.path.to_ascii_lowercase();
-            let ext_ok =
-                lower.ends_with(".so") || lower.ends_with(".dylib") || lower.ends_with(".dll");
-            ext_ok
+            lower.ends_with(".so") || lower.ends_with(".dylib") || lower.ends_with(".dll")
         })
         .map(|e| e.path.clone())
-        .ok_or_else(|| {
-            ModsError::invalid("missing root native cdylib artifact (libsunrise_*.so/.dylib/.dll)")
-        })?;
+        .ok_or_else(|| ModsError::invalid("missing native cdylib artifact (*.so/.dylib/.dll)"))?;
     Ok(ValidatedSmod {
         mod_id,
         manifest,
