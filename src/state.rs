@@ -374,9 +374,9 @@ impl AppState {
             engine.configure_roots(server_root, config_root);
             let mut server_dirs = HashMap::new();
             for configured in &state.cfg.servers {
-                if let Ok(canon) = std::fs::canonicalize(&configured.dir) {
-                    server_dirs.insert(configured.id.clone(), canon);
-                }
+                let dir = std::fs::canonicalize(&configured.dir)
+                    .unwrap_or_else(|_| std::path::PathBuf::from(&configured.dir));
+                server_dirs.insert(configured.id.clone(), dir);
             }
             engine.configure_server_dirs(server_dirs);
             engine.configure_supervisor(state.supervisor.clone());

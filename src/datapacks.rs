@@ -926,6 +926,7 @@ pub struct DatapacksOutcome {
 pub struct DatapacksManager {
     root: PathBuf,
     canonical_root: Option<PathBuf>,
+    server_dirs: HashMap<String, PathBuf>,
     runtime: HashMap<String, DatapackRuntime>,
 }
 
@@ -934,6 +935,7 @@ impl Default for DatapacksManager {
         Self {
             root: PathBuf::from("data/server"),
             canonical_root: None,
+            server_dirs: HashMap::new(),
             runtime: HashMap::new(),
         }
     }
@@ -1037,29 +1039,50 @@ impl DatapacksManager {
         self.canonical_root = Some(fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
     }
 
+    pub fn configure_server_dirs(&mut self, server_dirs: HashMap<String, PathBuf>) {
+        self.server_dirs = server_dirs;
+    }
+
     pub fn root(&self) -> PathBuf {
         self.canonical_root
             .clone()
             .unwrap_or_else(|| self.root.clone())
     }
 
+    fn server_worlds_root(&self, server_id: &str) -> PathBuf {
+        if let Some(dir) = self.server_dirs.get(server_id) {
+            return dir.clone();
+        }
+        self.root().join("worlds").join(server_id)
+    }
+
     pub fn manifest_revisions(&self) -> Vec<((String, String), u64)> {
         let mut out = Vec::new();
+        let mut servers: Vec<(String, PathBuf)> = self
+            .server_dirs
+            .iter()
+            .map(|(id, dir)| (id.clone(), dir.clone()))
+            .collect();
         let root = self.root().join("worlds");
-        let Ok(servers) = fs::read_dir(&root) else {
-            return out;
-        };
-        for server_entry in servers.flatten() {
-            let Ok(server_ty) = server_entry.file_type() else {
-                continue;
-            };
-            if !server_ty.is_dir() || server_ty.is_symlink() {
-                continue;
+        if let Ok(entries) = fs::read_dir(&root) {
+            for server_entry in entries.flatten() {
+                let Ok(server_ty) = server_entry.file_type() else {
+                    continue;
+                };
+                if !server_ty.is_dir() || server_ty.is_symlink() {
+                    continue;
+                }
+                let Some(server_id) = server_entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if self.server_dirs.contains_key(&server_id) {
+                    continue;
+                }
+                servers.push((server_id, server_entry.path()));
             }
-            let Some(server_id) = server_entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            let Ok(worlds) = fs::read_dir(server_entry.path()) else {
+        }
+        for (server_id, server_root) in servers {
+            let Ok(worlds) = fs::read_dir(&server_root) else {
                 continue;
             };
             for world_entry in worlds.flatten() {
@@ -1101,7 +1124,7 @@ impl DatapacksManager {
     }
 
     pub fn worlds_for(&self, server_id: &str) -> Vec<String> {
-        let root = self.root().join("worlds").join(server_id);
+        let root = self.server_worlds_root(server_id);
         let mut worlds = Vec::new();
         if let Ok(meta) = fs::symlink_metadata(&root)
             && meta.is_dir()
@@ -1146,15 +1169,26 @@ impl DatapacksManager {
             return Err(DatapacksError::invalid("invalid server_id"));
         }
         let world = canonical_world_id(world_id)?;
-        let root = self.root();
-        let worlds_dir = root.join("worlds");
-        let server_dir = worlds_dir.join(server_id);
-        let world_dir = server_dir.join(&world);
-        let datapacks_dir = world_dir.join("datapacks");
-        reject_symlink_component(&worlds_dir, "worlds root")?;
-        reject_symlink_component(&server_dir, "server worlds directory")?;
-        reject_symlink_component(&world_dir, "world directory")?;
-        reject_symlink_component(&datapacks_dir, "world datapacks directory")?;
+        let (world_dir, datapacks_dir) = if let Some(server_root) = self.server_dirs.get(server_id)
+        {
+            let world_dir = server_root.join(&world);
+            let datapacks_dir = world_dir.join("datapacks");
+            reject_symlink_component(server_root, "server directory")?;
+            reject_symlink_component(&world_dir, "world directory")?;
+            reject_symlink_component(&datapacks_dir, "world datapacks directory")?;
+            (world_dir, datapacks_dir)
+        } else {
+            let root = self.root();
+            let worlds_dir = root.join("worlds");
+            let server_dir = worlds_dir.join(server_id);
+            let world_dir = server_dir.join(&world);
+            let datapacks_dir = world_dir.join("datapacks");
+            reject_symlink_component(&worlds_dir, "worlds root")?;
+            reject_symlink_component(&server_dir, "server worlds directory")?;
+            reject_symlink_component(&world_dir, "world directory")?;
+            reject_symlink_component(&datapacks_dir, "world datapacks directory")?;
+            (world_dir, datapacks_dir)
+        };
         Ok((server_id.to_string(), world, world_dir, datapacks_dir))
     }
 

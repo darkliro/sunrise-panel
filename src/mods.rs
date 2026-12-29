@@ -864,6 +864,7 @@ pub fn catalog_badge(kind: &str) -> (&'static str, &'static str) {
 pub struct ModsManager {
     server_root: PathBuf,
     canonical_root: Option<PathBuf>,
+    server_dirs: HashMap<String, PathBuf>,
     catalog: PinnedCatalog,
     catalog_path: Option<PathBuf>,
     servers: HashMap<String, ServerModsState>,
@@ -877,6 +878,7 @@ impl Default for ModsManager {
         Self {
             server_root: PathBuf::from("data/server"),
             canonical_root: None,
+            server_dirs: HashMap::new(),
             catalog: PinnedCatalog::builtin(),
             catalog_path: None,
             servers: HashMap::new(),
@@ -895,6 +897,10 @@ impl ModsManager {
         self.canonical_root = Some(canonical.clone());
         self.reload_catalog();
         self.reload_from_disk();
+    }
+
+    pub fn configure_server_dirs(&mut self, server_dirs: HashMap<String, PathBuf>) {
+        self.server_dirs = server_dirs;
     }
 
     pub fn set_catalog_path(&mut self, path: Option<PathBuf>) {
@@ -952,6 +958,9 @@ impl ModsManager {
     }
 
     fn files_dir(&self, server_id: &str) -> PathBuf {
+        if let Some(dir) = self.server_dirs.get(server_id) {
+            return dir.join("mods");
+        }
         self.server_dir(server_id).join("files")
     }
 

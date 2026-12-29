@@ -2767,14 +2767,35 @@ async fn cancel_handler(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    let active_jobs: Vec<String> = match w.jobs.lock() {
-        Ok(jobs) => jobs
-            .iter()
-            .filter(|(_, job)| job.session_key == auth.key && !job.done)
-            .map(|(id, _)| id.clone())
-            .collect(),
-        Err(_) => return WizardError::internal("jobs lock poisoned").into_response(),
-    };
+    let (active_jobs, finalized_result): (Vec<String>, Option<ProvisionResult>) =
+        match w.jobs.lock() {
+            Ok(jobs) => {
+                let active = jobs
+                    .iter()
+                    .filter(|(_, job)| job.session_key == auth.key && !job.done)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                let finalized = jobs
+                    .values()
+                    .filter(|job| job.session_key == auth.key && job.result.is_some())
+                    .find_map(|job| job.result.clone());
+                (active, finalized)
+            }
+            Err(_) => return WizardError::internal("jobs lock poisoned").into_response(),
+        };
+    if active_jobs.is_empty() && finalized_result.is_some() {
+        w.remove_session(&auth.key);
+        let mut res = if is_form {
+            Html("<p>Provisioning already completed; the target directory was kept. You may close this window.</p>")
+                .into_response()
+        } else {
+            Json(json!({"ok": true, "cancelled": false, "already_completed": true})).into_response()
+        };
+        if let Ok(cookie) = HeaderValue::from_str(&clear_cookie_header()) {
+            res.headers_mut().insert(SET_COOKIE, cookie);
+        }
+        return res;
+    }
     if let Ok(flags) = w.cancel_flags.lock() {
         for id in &active_jobs {
             if let Some(flag) = flags.get(id) {
@@ -2782,16 +2803,70 @@ async fn cancel_handler(
             }
         }
     }
+    if let Ok(mut jobs) = w.jobs.lock() {
+        for id in &active_jobs {
+            if let Some(job) = jobs.get_mut(id)
+                && !job.done
+            {
+                job.status = "cancelling".into();
+                job.message = "Cancelling provisioning...".into();
+            }
+        }
+    }
+    let mut timed_out = false;
     for id in &active_jobs {
         let handle = w
             .workers
             .lock()
             .ok()
             .and_then(|mut workers| workers.remove(id));
-        if let Some(handle) = handle {
-            let _ =
-                tokio::time::timeout(Duration::from_millis(CANCEL_JOIN_TIMEOUT_MS), handle).await;
+        if let Some(mut handle) = handle {
+            let joined =
+                tokio::time::timeout(Duration::from_millis(CANCEL_JOIN_TIMEOUT_MS), &mut handle)
+                    .await;
+            if joined.is_err() {
+                timed_out = true;
+                if let Ok(mut workers) = w.workers.lock() {
+                    workers.insert(id.clone(), handle);
+                }
+            }
         }
+    }
+    if timed_out {
+        let mut res = if is_form {
+            Html("<p>Cancellation requested. Provisioning is still stopping; the scratch and target directories will be removed when the worker exits.</p>")
+                .into_response()
+        } else {
+            Json(json!({"ok": true, "cancelled": false, "cancelling": true})).into_response()
+        };
+        *res.status_mut() = StatusCode::ACCEPTED;
+        res.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return res;
+    }
+    let completed_result: Option<ProvisionResult> = w.jobs.lock().ok().and_then(|jobs| {
+        jobs.values()
+            .filter(|job| job.session_key == auth.key && job.result.is_some())
+            .find_map(|job| job.result.clone())
+    });
+    if let Some(result) = completed_result {
+        w.remove_session(&auth.key);
+        if let Ok(mut finished) = w.finished.lock()
+            && finished.is_none()
+        {
+            *finished = serde_json::to_value(&result).ok();
+        }
+        let _ = w.done_tx.send_replace(true);
+        let mut res = if is_form {
+            Html("<p>Provisioning already completed; the target directory was kept. You may close this window.</p>")
+                .into_response()
+        } else {
+            Json(json!({"ok": true, "cancelled": false, "already_completed": true})).into_response()
+        };
+        if let Ok(cookie) = HeaderValue::from_str(&clear_cookie_header()) {
+            res.headers_mut().insert(SET_COOKIE, cookie);
+        }
+        return res;
     }
     w.remove_session(&auth.key);
     {
@@ -2916,6 +2991,7 @@ fn insert_provision_job(
 fn spawn_provision_job(
     w: &Arc<SetupWizard>,
     job_id: String,
+    session_key: String,
     state: WizardState,
     target: PathBuf,
 ) -> tokio::sync::oneshot::Receiver<()> {
@@ -2930,6 +3006,8 @@ fn spawn_provision_job(
         let ww = worker_w.clone();
         let jj = worker_job.clone();
         let cancel_flag = cancel.clone();
+        let cleanup_target = target.clone();
+        let session_key_cleanup = session_key.clone();
         let run =
             crate::blocking::run_blocking(crate::blocking::PROVISION_BLOCKING_TIMEOUT, move || {
                 provision_with_cancel(
@@ -2944,18 +3022,40 @@ fn spawn_provision_job(
             })
             .await
             .unwrap_or_else(|e| Err(WizardError::new(503, "blocking_timeout", e)));
+        let run = match run {
+            Ok(_result) if cancel.load(Ordering::SeqCst) => {
+                let _ = fs::remove_dir_all(&cleanup_target);
+                Err(cancelled_wizard_error())
+            }
+            other => other,
+        };
+        let cancelled = cancel.load(Ordering::SeqCst)
+            || run
+                .as_ref()
+                .err()
+                .map(|e| e.code == "cancelled")
+                .unwrap_or(false);
+        if cancelled {
+            let _ = fs::remove_dir_all(&cleanup_target);
+        }
         if let Ok(mut flags) = worker_w.cancel_flags.lock() {
             flags.remove(&worker_job);
         }
         let mut jobs = match worker_w.jobs.lock() {
             Ok(jobs) => jobs,
             Err(_) => {
+                if cancelled {
+                    worker_w.cleanup_session_scratch(&session_key_cleanup);
+                }
                 let _ = done_tx.send(());
                 return;
             }
         };
         let Some(job) = jobs.get_mut(&worker_job) else {
             drop(jobs);
+            if cancelled {
+                worker_w.cleanup_session_scratch(&session_key_cleanup);
+            }
             let _ = done_tx.send(());
             return;
         };
@@ -2979,6 +3079,9 @@ fn spawn_provision_job(
             }
         };
         drop(jobs);
+        if cancelled {
+            worker_w.cleanup_session_scratch(&session_key_cleanup);
+        }
         if let Some(result) = completed {
             if let Ok(mut finished) = worker_w.finished.lock() {
                 *finished = serde_json::to_value(&result).ok();
@@ -3019,7 +3122,7 @@ async fn step5_handler(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    let done_rx = spawn_provision_job(&w, job_id.clone(), state, target);
+    let done_rx = spawn_provision_job(&w, job_id.clone(), auth.key.clone(), state, target);
     let _ = tokio::time::timeout(Duration::from_secs(905), done_rx).await;
     let job = w
         .jobs
@@ -3110,7 +3213,7 @@ async fn provision_start_handler(
         let target = resolve_provision_target(&w, &state, &json_body)?;
         let job_id = random_token_hex(16)?;
         insert_provision_job(&w, &auth.key, &job_id)?;
-        let _done_rx = spawn_provision_job(&w, job_id.clone(), state, target);
+        let _done_rx = spawn_provision_job(&w, job_id.clone(), auth.key.clone(), state, target);
         Ok(Json(json!({"ok": true, "job": job_id})).into_response())
     })();
     result.unwrap_or_else(|e| e.into_response())
@@ -4534,13 +4637,13 @@ fn collect_extracted_files(
     Ok(())
 }
 
+fn cancelled_wizard_error() -> WizardError {
+    WizardError::new(409, "cancelled", "setup provisioning was cancelled")
+}
+
 fn check_provision_cancel(cancel: &AtomicBool) -> Result<(), WizardError> {
     if cancel.load(Ordering::SeqCst) {
-        return Err(WizardError::new(
-            409,
-            "cancelled",
-            "setup provisioning was cancelled",
-        ));
+        return Err(cancelled_wizard_error());
     }
     Ok(())
 }
@@ -4758,6 +4861,10 @@ fn provision_with_cancel(
             .then(|| format!("http://127.0.0.1:{}/login", cfg.panel_port)),
         summary,
     };
+    if cancel.load(Ordering::SeqCst) {
+        let _ = fs::remove_dir_all(target);
+        return Err(cancelled_wizard_error());
+    }
     progress(100, None, "Provisioning complete");
     Ok(result)
 }

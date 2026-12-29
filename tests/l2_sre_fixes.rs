@@ -198,6 +198,116 @@ async fn restore_backup(
 }
 
 #[tokio::test]
+async fn l2_configured_server_dir_routes_backups_restore_and_properties() {
+    let dir = TempDir::new("l2-configured-roots");
+    let cfg_dir = dir.0.join("cfg");
+    let configured_dir = cfg_dir.join("custom-srv");
+    let fallback_dir = cfg_dir.join("smp-main");
+    std::fs::create_dir_all(&configured_dir).unwrap();
+    std::fs::create_dir_all(&fallback_dir).unwrap();
+    let cfg_path = cfg_dir.join("panel.toml");
+    std::fs::write(
+        &cfg_path,
+        "data_dir = \"data\"\ndev_mode = false\nfixtures = false\ncatalog_online = false\n\
+         server_data_root = \".\"\nconfig_root = \".\"\n\
+         [[servers]]\nid = \"smp-main\"\nname = \"SMP Main\"\ndir = \"custom-srv\"\nport = 25565\n",
+    )
+    .unwrap();
+    let cfg = Config::load(cfg_path.to_str().unwrap()).unwrap();
+    let state = AppState::new(cfg, "test-build").unwrap();
+    assert_eq!(
+        state.server_dir("smp-main"),
+        std::fs::canonicalize(&configured_dir).unwrap()
+    );
+    let app = router(state.clone());
+    let admin = bearer_token(&state, "admin", "server", "smp-main");
+
+    let configured_props = configured_dir.join("server.properties");
+    let fallback_props = fallback_dir.join("server.properties");
+    let original = "motd=Configured\n";
+    std::fs::write(&configured_props, original).unwrap();
+    std::fs::write(&fallback_props, "motd=FallbackDecoy\n").unwrap();
+
+    let (backup_id, manifest, rev1) = create_backup(&app, &admin, 1, "l2-configured-create").await;
+    let archive_file = cfg_dir
+        .join("backups/smp-main")
+        .join(&backup_id)
+        .join("files/server.properties");
+    assert_eq!(std::fs::read_to_string(&archive_file).unwrap(), original);
+    assert!(!configured_dir.join("backups").exists());
+
+    std::fs::write(&configured_props, "motd=Changed\n").unwrap();
+    std::fs::write(&fallback_props, "motd=FallbackChanged\n").unwrap();
+    let (status, resp) = restore_backup(
+        &app,
+        &state,
+        &admin,
+        &backup_id,
+        &manifest,
+        rev1,
+        "l2-configured-restore",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(
+        std::fs::read_to_string(&configured_props).unwrap(),
+        original
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fallback_props).unwrap(),
+        "motd=FallbackChanged\n"
+    );
+    let pre_snapshot = resp["result"]["pre_change_snapshot_id"].as_str().unwrap();
+    let pre_file = cfg_dir
+        .join("backups/smp-main")
+        .join(pre_snapshot)
+        .join("files/server.properties");
+    assert_eq!(
+        std::fs::read_to_string(&pre_file).unwrap(),
+        "motd=Changed\n"
+    );
+
+    let view = state.server_properties_view("smp-main").unwrap();
+    assert_eq!(
+        view["path"].as_str().unwrap(),
+        configured_props.display().to_string()
+    );
+    let base_sha = view["base_sha256"].as_str().unwrap().to_string();
+    let rev = state.revision_for("config:smp-main:server.properties");
+    let step_up = issue_stepup(
+        &state,
+        &admin,
+        "server_properties_apply",
+        "smp-main",
+        rev,
+        "server.properties",
+    );
+    let (status, out) = post(
+        &app,
+        "/api/v1/servers/smp-main/config/properties",
+        &json!({
+            "content": "motd=Applied\n",
+            "base_sha256": base_sha,
+            "reason": "l2 configured properties",
+            "expected_revision": rev,
+            "idempotency_key": "l2-configured-props",
+            "step_up_token": step_up,
+        }),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&configured_props).unwrap(),
+        "motd=Applied\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fallback_props).unwrap(),
+        "motd=FallbackChanged\n"
+    );
+}
+
+#[tokio::test]
 async fn l2_backup_restore_stops_restarts_and_rolls_back_without_revision_advance() {
     let (_dir, state) = fixture_state("l2-restore");
     let app = router(state.clone());
@@ -710,6 +820,88 @@ async fn l2_wizard_grace_and_cancel_and_active_job_rejection() {
         started.elapsed()
     );
     let _ = job;
+}
+
+#[tokio::test]
+async fn l2_wizard_cancel_cleans_scratch_and_target_atomically() {
+    let artifact = vec![b'z'; 32 * 1024 * 1024];
+    let catalog = custom_catalog(&artifact, "l2-big-cancel");
+    let dir = TempDir::new("l2-cancel-atomic");
+    let offline = dir.0.join("offline");
+    std::fs::create_dir_all(&offline).unwrap();
+    std::fs::write(offline.join("l2-big-cancel.smod"), &artifact).unwrap();
+    let work = dir.0.join("work");
+    let mut opts = SetupOptions::new(PORT, &work);
+    opts.catalog = catalog.clone();
+    opts.offline_catalog_dir = Some(offline.clone());
+    opts.completion_grace_ms = 80;
+    let (wizard, app, token) = new_wizard(opts);
+    let (cookie, csrf) = bootstrap(&app, &token).await;
+    advance_to_step4(&app, &cookie, &csrf, json!(["l2-big-cancel"])).await;
+
+    let cookie_token = cookie.split_once('=').unwrap().1;
+    let session_key = sha256_hex(cookie_token.as_bytes());
+    let scratch = work.join("sessions").join(&session_key[..16]);
+    std::fs::create_dir_all(scratch.join("world")).unwrap();
+    std::fs::write(scratch.join("world/level.dat"), b"scratch").unwrap();
+
+    let target = dir.0.join("out-cancel");
+    let (status, _, v) = wiz_post(
+        &app,
+        &cookie,
+        &csrf,
+        "/wizard/provision-start",
+        json!({"target_dir": target.display().to_string()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let _job = v["job"].as_str().unwrap().to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !scratch.join("world/level.dat").exists() {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (status, _, cancelled) =
+        wiz_post(&app, &cookie, &csrf, "/api/setup/cancel", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["cancelled"], true);
+    assert!(!target.exists(), "cancelled provisioning left target dir");
+    assert!(
+        !scratch.exists(),
+        "cancelled provisioning left session scratch"
+    );
+
+    // Cancelling after a target was finalized must not delete it or claim nothing was provisioned.
+    let mut opts2 = SetupOptions::new(PORT, dir.0.join("work2"));
+    opts2.catalog = catalog;
+    opts2.offline_catalog_dir = Some(offline);
+    let (wizard2, app2, token2) = new_wizard(opts2);
+    let (cookie2, csrf2) = bootstrap(&app2, &token2).await;
+    advance_to_step4(&app2, &cookie2, &csrf2, json!(["l2-big-cancel"])).await;
+    let target2 = dir.0.join("out-finalized");
+    let (status, _, v) = wiz_post(
+        &app2,
+        &cookie2,
+        &csrf2,
+        "/wizard/provision-start",
+        json!({"target_dir": target2.display().to_string()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let job2 = v["job"].as_str().unwrap().to_string();
+    let last = wait_job_done(&app2, &cookie2, &csrf2, &job2).await;
+    assert_eq!(last["status"], "complete", "{last}");
+    assert!(target2.exists());
+    let (status, _, late) = wiz_post(&app2, &cookie2, &csrf2, "/api/setup/cancel", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{late}");
+    assert_eq!(late["cancelled"], false, "{late}");
+    assert_eq!(late["already_completed"], true, "{late}");
+    assert!(
+        target2.exists(),
+        "cancel after completion must not delete finalized target"
+    );
+    let _ = wizard2;
+    let _ = wizard.wait_finished().await;
 }
 
 #[tokio::test]

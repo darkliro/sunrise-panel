@@ -1047,7 +1047,7 @@ fn sync_backup_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn canonical_backup_root(root: &Path, server_id: &str) -> Result<PathBuf, String> {
+fn canonical_backup_root(server_root: &Path, server_id: &str) -> Result<PathBuf, String> {
     if server_id.is_empty()
         || server_id.len() > 64
         || server_id == "."
@@ -1058,23 +1058,12 @@ fn canonical_backup_root(root: &Path, server_id: &str) -> Result<PathBuf, String
     {
         return Err("invalid server id".into());
     }
-    std::fs::create_dir_all(root).map_err(|e| format!("create server data root: {e}"))?;
-    let root_md = std::fs::symlink_metadata(root).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(server_root).map_err(|e| format!("create server root: {e}"))?;
+    let root_md = std::fs::symlink_metadata(server_root).map_err(|e| e.to_string())?;
     if root_md.file_type().is_symlink() || backup_is_reparse(&root_md) || !root_md.is_dir() {
-        return Err("server data root must be a real directory".into());
+        return Err("server root must be a real directory".into());
     }
-    let base = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
-    let dir = base.join(server_id);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("create server directory: {e}"))?;
-    let md = std::fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
-    if md.file_type().is_symlink() || backup_is_reparse(&md) || !md.is_dir() {
-        return Err("world directory must be a real directory inside server root".into());
-    }
-    let canonical = std::fs::canonicalize(&dir).map_err(|e| e.to_string())?;
-    if !canonical.starts_with(&base) {
-        return Err("world directory escapes server root".into());
-    }
-    Ok(canonical)
+    std::fs::canonicalize(server_root).map_err(|e| e.to_string())
 }
 
 fn collect_backup_entries(root: &Path) -> Result<(Vec<BackupFileEntry>, BackupFileBytes), String> {
@@ -1479,20 +1468,21 @@ fn apply_restore_files(
 }
 
 fn restore_backup_archive(
-    root: &std::path::Path,
+    archive_root: &std::path::Path,
+    server_root: &std::path::Path,
     server_id: &str,
     backup_id: &str,
     pre_snapshot_id: &str,
     expected_manifest_sha256: &str,
     supervisor: Option<&ProcessSupervisor>,
 ) -> Result<(), String> {
-    let validated = validate_restore_archive(root, server_id, backup_id, expected_manifest_sha256)?;
-    let server_root = root.join(server_id);
-    let (current_entries, current_files) = collect_backup_entries(&server_root)?;
+    let validated =
+        validate_restore_archive(archive_root, server_id, backup_id, expected_manifest_sha256)?;
+    let (current_entries, current_files) = collect_backup_entries(server_root)?;
     let (pre_manifest, _) = build_backup_manifest(server_id, now_ms(), current_entries.clone())
         .map_err(|e| e.message)?;
     write_backup_archive(
-        root,
+        archive_root,
         server_id,
         pre_snapshot_id,
         &pre_manifest,
@@ -1514,11 +1504,11 @@ fn restore_backup_archive(
         .iter()
         .map(|e| e.path.as_str())
         .collect();
-    let apply_res = apply_restore_files(&server_root, &validated.archived, &keep);
+    let apply_res = apply_restore_files(server_root, &validated.archived, &keep);
     if let Err(e) = apply_res {
         let pre_keep: std::collections::HashSet<&str> =
             current_entries.iter().map(|e| e.path.as_str()).collect();
-        let rollback = apply_restore_files(&server_root, &current_files, &pre_keep);
+        let rollback = apply_restore_files(server_root, &current_files, &pre_keep);
         if was_running && let Some(sup) = supervisor {
             let _ = sup.start(server_id);
         }
@@ -1533,7 +1523,7 @@ fn restore_backup_archive(
     {
         let pre_keep: std::collections::HashSet<&str> =
             current_entries.iter().map(|e| e.path.as_str()).collect();
-        let rollback = apply_restore_files(&server_root, &current_files, &pre_keep);
+        let rollback = apply_restore_files(server_root, &current_files, &pre_keep);
         return Err(match rollback {
             Ok(()) => format!(
                 "server restart failed after restore: {}; rolled back to pre-change snapshot",
@@ -2533,6 +2523,7 @@ impl MutationEngine {
                 } => {
                     let restore = restore_backup_archive(
                         &self.files_root,
+                        &self.server_root_for(&server_id),
                         &server_id,
                         &backup_id,
                         &pre_snapshot_id,
@@ -5000,8 +4991,8 @@ impl MutationEngine {
     }
 
     fn snapshot_world(&self, server_id: &str, now: u64) -> Result<BackupSnapshot, MutationError> {
-        let dir =
-            canonical_backup_root(&self.files_root, server_id).map_err(MutationError::invalid)?;
+        let dir = canonical_backup_root(&self.server_root_for(server_id), server_id)
+            .map_err(MutationError::invalid)?;
         let save_on_owed = match &self.supervisor {
             Some(supervisor) => supervisor
                 .begin_backup(server_id)
@@ -6460,6 +6451,11 @@ impl MutationEngine {
 
     pub fn configure_server_dirs(&mut self, server_dirs: HashMap<String, PathBuf>) {
         self.server_dirs = server_dirs;
+        self.mods.configure_server_dirs(self.server_dirs.clone());
+        self.datapacks
+            .configure_server_dirs(self.server_dirs.clone());
+        self.resourcepacks
+            .configure_server_dirs(self.server_dirs.clone());
     }
 
     pub fn server_root_for(&self, server_id: &str) -> PathBuf {
@@ -6474,6 +6470,9 @@ impl MutationEngine {
         self.config_root = config_root;
         self.mods.configure(&self.files_root);
         self.datapacks.configure(&self.files_root);
+        self.mods.configure_server_dirs(self.server_dirs.clone());
+        self.datapacks
+            .configure_server_dirs(self.server_dirs.clone());
         for ((server_id, world_id), revision) in self.datapacks.manifest_revisions() {
             self.revisions
                 .entry(format!("datapacks:{server_id}:{world_id}"))
@@ -6525,6 +6524,8 @@ impl MutationEngine {
             external_fetch_enabled,
             external_hosts,
         );
+        self.resourcepacks
+            .configure_server_dirs(self.server_dirs.clone());
         for (server_id, revision) in self.resourcepacks.manifest_revisions() {
             self.revisions
                 .entry(format!("resourcepacks:{server_id}"))

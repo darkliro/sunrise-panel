@@ -1310,6 +1310,7 @@ pub struct ResourcepacksOutcome {
 #[derive(Debug)]
 pub struct ResourcepacksManager {
     root: PathBuf,
+    server_dirs: HashMap<String, PathBuf>,
     public_origin: String,
     external_fetch_enabled: bool,
     external_hosts: Vec<String>,
@@ -1319,6 +1320,7 @@ impl Default for ResourcepacksManager {
     fn default() -> Self {
         Self {
             root: PathBuf::from("data/server"),
+            server_dirs: HashMap::new(),
             public_origin: "http://127.0.0.1:8787".into(),
             external_fetch_enabled: false,
             external_hosts: vec!["github.com".into()],
@@ -1471,6 +1473,10 @@ impl ResourcepacksManager {
         let _ = fs::create_dir_all(root);
     }
 
+    pub fn configure_server_dirs(&mut self, server_dirs: HashMap<String, PathBuf>) {
+        self.server_dirs = server_dirs;
+    }
+
     pub fn root(&self) -> PathBuf {
         self.root.clone()
     }
@@ -1488,12 +1494,14 @@ impl ResourcepacksManager {
     }
 
     pub fn server_properties_path(&self, server_id: &str) -> Result<PathBuf, ResourcepacksError> {
-        let server_id = validate_server_id(server_id)?;
-        Ok(self.root.join(server_id).join("server.properties"))
+        Ok(self.server_dir(server_id)?.join("server.properties"))
     }
 
     fn server_dir(&self, server_id: &str) -> Result<PathBuf, ResourcepacksError> {
         let server_id = validate_server_id(server_id)?;
+        if let Some(dir) = self.server_dirs.get(&server_id) {
+            return Ok(dir.clone());
+        }
         Ok(self.root.join(server_id))
     }
 
