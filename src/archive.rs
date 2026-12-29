@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 pub const MAX_COMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_EXPANDED_BYTES: u64 = 128 * 1024 * 1024;
-pub const MAX_ENTRIES: usize = 4096;
+pub const MAX_ENTRIES: usize = 32_768;
 pub const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_COMPRESSION_RATIO: u64 = 100;
 pub const MAX_PATH_BYTES: usize = 512;
