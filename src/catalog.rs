@@ -324,11 +324,15 @@ impl OfficialCatalog {
                 mod_id: p.id.clone(),
                 kind: "native-mod".into(),
                 name: p.name,
-                summary: "Embedded pinned starter plugin".into(),
+                summary: if p.summary.is_empty() {
+                    "Embedded pinned starter plugin".into()
+                } else {
+                    p.summary
+                },
                 authors: Vec::new(),
                 license: String::new(),
                 icon: String::new(),
-                categories: Vec::new(),
+                categories: p.categories,
                 downloads: 0,
                 releases: vec![OfficialRelease {
                     version: p.version,
@@ -342,12 +346,20 @@ impl OfficialCatalog {
                 }],
             })
             .collect();
+        let categories = crate::plugin_catalog::categories()
+            .into_iter()
+            .map(|id| CatalogCategory {
+                id: id.to_string(),
+                icon: String::new(),
+                kinds: vec!["native-mod".into()],
+            })
+            .collect();
         Self {
             schema: 2,
             serial: 0,
             generated: "embedded".into(),
             builds: Vec::new(),
-            categories: Vec::new(),
+            categories,
             projects,
             revoked: Vec::new(),
         }

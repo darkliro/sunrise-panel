@@ -29,6 +29,14 @@ async fn e1a_route_inventory_read_only() {
     assert!(ROUTE_TABLE.iter().all(|(m, _)| *m == "GET"));
 
     let (_dir, state) = fixture_state("readonly");
+    state
+        .store
+        .upsert_plugin_snapshot(
+            "smp-main",
+            "sunrise-tickets",
+            r#"{"plugin":"sunrise-tickets","schema_version":1,"payload":{"plugin":"sunrise-tickets","total_tickets":0,"open_tickets":0,"claimed_tickets":0,"closed_tickets":0,"urgent_tickets":0,"high_tickets":0,"normal_tickets":0,"low_tickets":0,"total_comments":0,"reopened_tickets":0,"revision":1}}"#,
+        )
+        .unwrap();
     let (owner_token, _) = state
         .store
         .issue_scoped_token("readonly-sweep", "owner", "network", "", 3600)
@@ -96,6 +104,7 @@ async fn e1a_route_inventory_read_only() {
             .replace("{server_id}", "smp-main")
             .replace("{player_id}", "018f9f64-4e7a-7c1a-9f0d-111111111111")
             .replace("{panel_id}", "spark.tps")
+            .replace("{plugin_id}", "sunrise-tickets")
             .replace("{event_id}", &event_id)
             .replace("{id}", "0195f1f2-0000-7000-8000-0000000000a1")
             .replace("{cx}", "3")

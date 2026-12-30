@@ -535,8 +535,8 @@ async fn g1_profile_modded_auto_plugins_and_catalog() {
     let (status, _, body) = get_req(&app, "/api/setup/catalog", Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK);
     let catalog: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(catalog["plugin_count"], 23);
-    assert_eq!(catalog["plugins"].as_array().unwrap().len(), 23);
+    assert_eq!(catalog["plugin_count"], 40);
+    assert_eq!(catalog["plugins"].as_array().unwrap().len(), 40);
     assert!(
         catalog["certified_importers"]
             .as_array()

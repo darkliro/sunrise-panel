@@ -554,6 +554,12 @@ struct CatalogPluginRaw {
     sha256: String,
     #[serde(default)]
     api: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    categories: Vec<String>,
+    #[serde(default)]
+    panel_snapshot: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -578,6 +584,9 @@ pub struct CatalogPlugin {
     pub download_url: Option<String>,
     pub mod_id: Option<String>,
     pub official: bool,
+    pub category: String,
+    pub categories: Vec<String>,
+    pub panel_snapshot: bool,
 }
 
 impl CatalogPlugin {
@@ -592,7 +601,7 @@ pub struct PinnedCatalog {
     pub plugins: Vec<CatalogPlugin>,
 }
 
-const BUILTIN_CATALOG: [(&str, &str, &str, &str, &str); 23] = [
+const BUILTIN_CATALOG: [(&str, &str, &str, &str, &str); 40] = [
     (
         "sunrise-coreprotect",
         "Sunrise CoreProtect",
@@ -754,25 +763,152 @@ const BUILTIN_CATALOG: [(&str, &str, &str, &str, &str); 23] = [
         "bfaf9fe74661c8a180a1c9db7701bd79f86b1849e408a376b26070a54e1d68dd",
         "0.2",
     ),
+    (
+        "sunrise-discord",
+        "Sunrise Discord",
+        "0.1.0",
+        "ae49e69fe54c543b855d07fe2b0a56a46ff783d4fb4a1b7f1c640f3f4c754552",
+        "0.2",
+    ),
+    (
+        "sunrise-clans",
+        "Sunrise Clans",
+        "0.1.0",
+        "20a67072b755bd2b3c89f7a1f6754676da9f218b6c6449d994b2202fe17edeb4",
+        "0.2",
+    ),
+    (
+        "sunrise-friends",
+        "Sunrise Friends",
+        "0.1.0",
+        "e1bfaf993cedd103bd74743e8d22b56030afeabc52f5333d0bfc9a68dce7409e",
+        "0.2",
+    ),
+    (
+        "sunrise-mail",
+        "Sunrise Mail",
+        "0.1.0",
+        "a968742f741cf902744fef4f3ae40649ee7cfe769a9dbef4307b55dd23c51dda",
+        "0.2",
+    ),
+    (
+        "sunrise-voting",
+        "Sunrise Voting",
+        "0.1.0",
+        "4b5254d688100a2d1e874a5b7c605dbb016d8cdf064f349a8f4f3214ee7e3159",
+        "0.2",
+    ),
+    (
+        "sunrise-skills",
+        "Sunrise Skills",
+        "0.1.0",
+        "34990f4238468e543995839c19163515094ff71f1d530b46bbedc687b5f885da",
+        "0.2",
+    ),
+    (
+        "sunrise-jobs",
+        "Sunrise Jobs",
+        "0.1.0",
+        "0e9b2911063e0ca9c6587f2e19359984ad4e524c4328ee60f5ce6f9bb3b80f91",
+        "0.2",
+    ),
+    (
+        "sunrise-crates",
+        "Sunrise Crates",
+        "0.1.0",
+        "dcaf9c53549638f0af88e766d6149d3d98878dc35df3c9402708c08a585d09ab",
+        "0.2",
+    ),
+    (
+        "sunrise-quests",
+        "Sunrise Quests",
+        "0.1.0",
+        "898f3622d3854d1674fbb173d3a9e14ce22da5c8005e146e030ec741b6ef2a8f",
+        "0.2",
+    ),
+    (
+        "sunrise-chestshop",
+        "Sunrise ChestShop",
+        "0.1.0",
+        "778c69c2b758aae2ec66126d17bf98e7105759018554a1bdc7b2e53a4c8cb46c",
+        "0.2",
+    ),
+    (
+        "sunrise-rtp",
+        "Sunrise RTP",
+        "0.1.0",
+        "5cbdf3f65b75b31f5add415dd76d0f5a8f721db677195b5a03e5373c22772163",
+        "0.2",
+    ),
+    (
+        "sunrise-graves",
+        "Sunrise Graves",
+        "0.1.0",
+        "e3bec3a0743ae8b7bd9911c136abb2408ab9e6f47e92fc01cd123cc64888ea33",
+        "0.2",
+    ),
+    (
+        "sunrise-backpacks",
+        "Sunrise Backpacks",
+        "0.1.0",
+        "406ece7858f12d514a1e580b55187469f0b814fe0f6af3af69f5799f1cd27e3d",
+        "0.2",
+    ),
+    (
+        "sunrise-sleep",
+        "Sunrise Sleep",
+        "0.1.0",
+        "5574dcfc3dcd86a31ad81a0372a58d01ec85773f584e961483f15aabc0612262",
+        "0.2",
+    ),
+    (
+        "sunrise-holograms",
+        "Sunrise Holograms",
+        "0.1.0",
+        "0af3c0fb88050e9d2651b8cdeefae4ac1e3b46afa632baf48867fd86d08195ca",
+        "0.2",
+    ),
+    (
+        "sunrise-npcs",
+        "Sunrise NPCs",
+        "0.1.0",
+        "07d4191cf669226ad83a78d705269e729c5e12c472bda441df09ba835bcb7223",
+        "0.2",
+    ),
+    (
+        "sunrise-tickets",
+        "Sunrise Tickets",
+        "0.1.0",
+        "a25b802e30b7578c43f161bd8066c2a490711fc3e3026a2fcf6201bf8dfaca33",
+        "0.2",
+    ),
 ];
 
 impl PinnedCatalog {
     pub fn builtin() -> Self {
         let plugins = BUILTIN_CATALOG
             .iter()
-            .map(|(id, name, version, sha, api)| CatalogPlugin {
-                id: (*id).to_string(),
-                canonical_id: canonical_mod_id(id),
-                name: (*name).to_string(),
-                version: (*version).to_string(),
-                kind: "mod".to_string(),
-                sha256: (*sha).to_string(),
-                api: (*api).to_string(),
-                summary: String::new(),
-                icon: String::new(),
-                download_url: None,
-                mod_id: None,
-                official: false,
+            .map(|(id, name, version, sha, api)| {
+                let meta = crate::plugin_catalog::lookup(id);
+                CatalogPlugin {
+                    id: (*id).to_string(),
+                    canonical_id: canonical_mod_id(id),
+                    name: (*name).to_string(),
+                    version: (*version).to_string(),
+                    kind: "native-mod".to_string(),
+                    sha256: (*sha).to_string(),
+                    api: (*api).to_string(),
+                    summary: meta.map(|m| m.description.to_string()).unwrap_or_default(),
+                    icon: String::new(),
+                    download_url: None,
+                    mod_id: None,
+                    official: false,
+                    category: meta.map(|m| m.category.to_string()).unwrap_or_default(),
+                    categories: meta
+                        .map(|m| m.categories.iter().map(|c| (*c).to_string()).collect())
+                        .unwrap_or_default(),
+                    panel_snapshot: meta.is_some_and(|m| m.panel_snapshot),
+                }
             })
             .collect();
         Self {
@@ -830,6 +966,9 @@ impl PinnedCatalog {
                 download_url: None,
                 mod_id: None,
                 official: false,
+                category: p.category,
+                categories: p.categories,
+                panel_snapshot: p.panel_snapshot,
             });
         }
         Ok(Self {

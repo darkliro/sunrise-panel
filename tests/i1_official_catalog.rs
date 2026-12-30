@@ -434,11 +434,11 @@ async fn i1_icon_proxy_headers_and_rejections() {
 }
 
 #[tokio::test]
-async fn i1_offline_fallback_to_embedded_23_catalog() {
+async fn i1_offline_fallback_to_embedded_40_catalog() {
     let client = CatalogClient::offline();
     let (snapshot, source) = client.snapshot_with_source();
     assert_eq!(source, CatalogSource::Embedded);
-    assert_eq!(snapshot.projects.len(), 23);
+    assert_eq!(snapshot.projects.len(), 40);
     assert!(
         snapshot
             .projects
@@ -453,14 +453,14 @@ async fn i1_offline_fallback_to_embedded_23_catalog() {
     let (status, v, _) = get_json(&app, "/api/v1/catalog/mods", &viewer).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["source"], "embedded");
-    assert_eq!(v["count"], 23);
-    assert_eq!(v["mods"].as_array().unwrap().len(), 23);
+    assert_eq!(v["count"], 40);
+    assert_eq!(v["mods"].as_array().unwrap().len(), 40);
 
     let admin = bearer(&state, "admin", "server", "smp-main");
     let (status, _, page) = send(&app, get_req("/servers/smp-main/mods", Some(&admin))).await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("Official Sunrise Mods Catalog"));
-    assert!(page.contains("embedded 23-plugin fallback"));
+    assert!(page.contains("embedded 40-plugin fallback"));
     assert!(page.contains("mod-icon-fallback"));
     assert!(page.contains("sunrise-coreprotect"));
 }
@@ -519,7 +519,7 @@ async fn i1_setup_wizard_step2_merges_official_catalog_and_icons() {
     opts.catalog_client = client;
     opts.online_fetch = true;
     let wizard = Arc::new(SetupWizard::with_options(opts));
-    assert_eq!(wizard.catalog_plugins().len(), 26);
+    assert_eq!(wizard.catalog_plugins().len(), 43);
     let official_plugin = wizard
         .catalog_plugins()
         .into_iter()

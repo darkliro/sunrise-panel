@@ -2037,8 +2037,18 @@ fn wizard_page_inner(w: &SetupWizard, headers: &HeaderMap) -> Result<Response, W
                         format!("<span class=\"plugin-summary\">{}</span>", esc(&p.summary))
                     };
                     let (tone, label) = mods::catalog_badge(&p.kind);
+                    let meta_badges = p
+                        .categories
+                        .iter()
+                        .map(|c| format!(" <span class=\"badge badge-unknown\">{}</span>", esc(c)))
+                        .collect::<String>();
+                    let snapshot_badge = if p.panel_snapshot {
+                        " <span class=\"badge badge-ok\">panel snapshot</span>"
+                    } else {
+                        ""
+                    };
                     format!(
-                        "<label class=\"plugin-card\" title=\"SHA-256: {}\"><input type=\"checkbox\" name=\"plugins\" value=\"{}\"{}>{}<span class=\"plugin-meta\"><span class=\"plugin-name\">{}</span><span class=\"plugin-ver\">v{} · {}… · <span class=\"badge badge-{tone}\">{label}</span></span>{}</span></label>",
+                        "<label class=\"plugin-card\" title=\"SHA-256: {}\"><input type=\"checkbox\" name=\"plugins\" value=\"{}\"{}>{}<span class=\"plugin-meta\"><span class=\"plugin-name\">{}</span><span class=\"plugin-ver\">v{} · {}… · <span class=\"badge badge-{tone}\">{label}</span>{meta_badges}{snapshot_badge}</span>{}</span></label>",
                         esc(&p.sha256),
                         esc(&p.id),
                         checked,
@@ -2390,7 +2400,7 @@ async fn step2_handler(
             let Some(id) = canonical_index.get(&canonical) else {
                 return Err(WizardError::bad_request(
                     "unknown_plugin",
-                    format!("plugin {raw} is not in the pinned 23-plugin catalog"),
+                    format!("plugin {raw} is not in the pinned 40-plugin catalog"),
                 ));
             };
             selected.insert(id.clone());
@@ -4970,6 +4980,9 @@ pub fn merge_official_catalog(catalog: &mut PinnedCatalog, official: &OfficialCa
             download_url: Some(release.url.trim().to_string()),
             mod_id: Some(project.mod_id.clone()),
             official: true,
+            category: project.categories.first().cloned().unwrap_or_default(),
+            categories: project.categories.clone(),
+            panel_snapshot: false,
         });
     }
 }

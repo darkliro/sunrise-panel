@@ -19,6 +19,8 @@ pub mod mods;
 pub mod mutations;
 pub mod opener;
 pub mod permissions;
+pub mod plugin_catalog;
+pub mod plugin_snapshots;
 pub mod proxy;
 pub mod rbac;
 pub mod resourcepacks;

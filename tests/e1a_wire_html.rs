@@ -603,8 +603,8 @@ async fn e1a_no_raw_html_js_xss() {
     assert!(audit.contains("hash chain verified"));
     let (status, _, plugins) = get_text(&app, "/plugins").await;
     assert_eq!(status, StatusCode::OK);
-    assert!(plugins.contains("23-plugin catalog"));
-    assert_eq!(plugins.matches("<tr><td><code>sunrise-").count(), 23);
+    assert!(plugins.contains("40-plugin catalog"));
+    assert_eq!(plugins.matches("<tr><td><code>sunrise-").count(), 40);
     let (status, _, console) = get_text(&app, "/servers/smp-main/console").await;
     assert_eq!(status, StatusCode::OK);
     assert!(console.contains("data-stream=\"/api/v1/servers/smp-main/logs/stream"));

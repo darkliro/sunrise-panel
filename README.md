@@ -20,9 +20,12 @@ plugin ticks, chat, economy and world saves are unaffected.
   hash-chained audit log.
 - **No raw HTML/JS**: plugin `PanelDescriptor`/`PanelWidget` snapshots are validated against the closed
   9-variant widget enum and hard caps, then escaped server-side; control/ANSI/bidi characters are stripped.
-  Over-cap, malformed or unknown-descriptor snapshots are quarantined and never partially rendered. No inline
-  script/style, no CDN, CSP `default-src 'none'`, no `unsafe-inline`/`unsafe-eval`; the vendored `app.js`
-  builds DOM only with `createElement`/`textContent`.
+  Over-cap, malformed or unknown-descriptor snapshots are quarantined and never partially rendered. The 17
+  gameplay/social plugin snapshots (`POST /api/v1/servers/{server_id}/plugins/{plugin_id}/snapshot`) are
+  ingested through bounded JSON validation (64 KiB cap, depth/string/array/key caps, duplicate-key rejection,
+  typed per-plugin schemas, fail-closed schema versioning, secret-key rejection) and rendered read-only.
+  No inline script/style, no CDN, CSP `default-src 'none'`, no `unsafe-inline`/`unsafe-eval`; the vendored
+  `app.js` builds DOM only with `createElement`/`textContent`.
 - **Embedded SQLite WAL**: tokens, plugin panel snapshots, hash-chained audit mirror, bounded console rings;
   8 MiB page cache. Metrics and host samples live in bounded in-memory rings (≤ 720 / 4320).
 - **Resource ceiling**: single Rust binary, idle RSS well under `< 100 MiB` (measured ~16 MiB in the debug
@@ -44,8 +47,9 @@ plugin ticks, chat, economy and world saves are unaffected.
 | `/servers/{server_id}/chunks/{cx}/{cz}` | **ChunkReport** breakdown reconciling with census totals |
 | `/servers/{server_id}/players/{player_id}` | **Player 360** + read-only **InventoryGrid** (inventory, ender chest, armor, modded 256-slot, offline snapshot with evidence SHA; zero edit controls) |
 | `/servers/{server_id}/panels`, `/panels`, `/panels/{panel_id}` | **Plugin Panels** viewer for `PanelDescriptor` snapshots (all 9 widget variants, validation status, quarantine diagnostics) |
+| `/servers/{server_id}/plugins/{plugin_id}` | **Plugin Snapshot** viewer for bounded validated snapshots of the 17 new gameplay/social plugins |
 | `/audit`, `/audit/{event_id}` | **Audit Log** hash-chained timeline (+ chain verification status) |
-| `/plugins` | 23-plugin availability catalog |
+| `/plugins` | 40-plugin availability catalog with categories, panel-snapshot badges and search/filter |
 | `/api/v1/*`, `/api/v1/stream`, `/api/v1/servers/{id}/logs/stream` | JSON APIs and SSE streams (global metrics every 1 s, per-server log tail, max 8 concurrent SSE sessions) |
 | `/manifest.webmanifest`, `/sw.js`, `/static/*` | PWA shell only; service worker caches static assets, never API/authenticated data |
 
@@ -80,7 +84,7 @@ sunrise-panel setup [--bind 127.0.0.1:8137] [--output DIR] [--offline-catalog DI
 ### Guided setup wizard (`sunrise-panel setup` / `sunrise-setup`)
 
 A loopback-only (`127.0.0.1` / `[::1]`) five-step SSR + JSON wizard with no shell execution and
-`#![forbid(unsafe_code)]`: (1) profile & mode, (2) pinned 23-plugin catalog + Datapacks/Resource Packs toggles,
+`#![forbid(unsafe_code)]`: (1) profile & mode, (2) pinned 40-plugin catalog + Datapacks/Resource Packs toggles,
 (3) new world / validated map ZIP import / read-only Paper scan against the certified importers, (4)
 configuration + `panel.toml`, (5) deterministic atomic provisioning with rollback (no overwrite): sectioned
 `server.toml` (`[server]`, `[world]`, `[properties]`, `[engine]`) alongside lossless `server.properties`,

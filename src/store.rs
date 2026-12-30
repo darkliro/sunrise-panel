@@ -87,6 +87,14 @@ pub struct SnapshotRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginSnapshotRow {
+    pub server_id: String,
+    pub plugin_id: String,
+    pub json: String,
+    pub received_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvidenceRecord {
     pub id: String,
     pub kind: String,
@@ -224,6 +232,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS panel_snapshots(
                 panel_id TEXT PRIMARY KEY, plugin_id TEXT NOT NULL, node_id TEXT,
                 server_id TEXT, json TEXT NOT NULL, received_at_ms INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS plugin_snapshots(
+                server_id TEXT NOT NULL, plugin_id TEXT NOT NULL, json TEXT NOT NULL,
+                received_at_ms INTEGER NOT NULL, PRIMARY KEY(server_id, plugin_id));
              CREATE TABLE IF NOT EXISTS audit_events(
                 seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL,
                 ts_ms INTEGER NOT NULL, actor TEXT NOT NULL, action_kind TEXT NOT NULL,
@@ -1011,6 +1022,69 @@ impl Store {
                         server_id: r.get(3)?,
                         json: r.get(4)?,
                         received_at_ms: r.get::<_, i64>(5)? as u64,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn upsert_plugin_snapshot(
+        &self,
+        server_id: &str,
+        plugin_id: &str,
+        json: &str,
+    ) -> Result<(), String> {
+        self.lock()
+            .execute(
+                "INSERT INTO plugin_snapshots(server_id, plugin_id, json, received_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(server_id, plugin_id) DO UPDATE SET json=excluded.json,
+                   received_at_ms=excluded.received_at_ms",
+                params![server_id, plugin_id, json, now_ms() as i64],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("upsert plugin snapshot: {e}"))
+    }
+
+    pub fn list_plugin_snapshots(&self, server_id: &str) -> Vec<PluginSnapshotRow> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT server_id, plugin_id, json, received_at_ms FROM plugin_snapshots WHERE server_id=?1 ORDER BY plugin_id")
+            .ok();
+        let Some(stmt) = stmt.as_mut() else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map(params![server_id], |r| {
+            Ok(PluginSnapshotRow {
+                server_id: r.get(0)?,
+                plugin_id: r.get(1)?,
+                json: r.get(2)?,
+                received_at_ms: r.get::<_, i64>(3)? as u64,
+            })
+        });
+        match rows {
+            Ok(iter) => iter.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn get_plugin_snapshot(
+        &self,
+        server_id: &str,
+        plugin_id: &str,
+    ) -> Option<PluginSnapshotRow> {
+        self.lock()
+            .query_row(
+                "SELECT server_id, plugin_id, json, received_at_ms FROM plugin_snapshots WHERE server_id=?1 AND plugin_id=?2",
+                params![server_id, plugin_id],
+                |r| {
+                    Ok(PluginSnapshotRow {
+                        server_id: r.get(0)?,
+                        plugin_id: r.get(1)?,
+                        json: r.get(2)?,
+                        received_at_ms: r.get::<_, i64>(3)? as u64,
                     })
                 },
             )

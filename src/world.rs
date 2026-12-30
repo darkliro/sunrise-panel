@@ -553,28 +553,165 @@ pub fn fixture_panels(server_id: &str, now_ms: u64) -> Vec<PanelDescriptor> {
     vec![tps_panel, audit_panel]
 }
 
-pub const PLUGIN_CATALOG: [(&str, &str); 23] = [
-    ("sunrise-spark", "Performance diagnostics & tick hotspots"),
-    ("sunrise-coreprotect", "Rollback and grief auditing"),
-    ("sunrise-essentials", "Core player commands"),
-    ("sunrise-chat", "Chat formatting and channels"),
-    ("sunrise-moderation", "Moderation and punishments"),
-    ("sunrise-perms", "Permission groups"),
-    ("sunrise-vault", "Economy and item ledger"),
-    ("sunrise-market", "Player market"),
-    ("sunrise-claims", "Land claims"),
-    ("sunrise-papi", "Placeholder API"),
-    ("sunrise-menus", "Inventory menus"),
-    ("sunrise-tab", "Tab list and scoreboard"),
-    ("sunrise-backups", "World backups"),
-    ("sunrise-chunky", "Chunk pre-generation"),
-    ("sunrise-clearlag", "Entity and item cleanup"),
-    ("sunrise-banitem", "Banned item enforcement"),
-    ("sunrise-combatlog", "Combat logging protection"),
-    ("sunrise-multiverse", "Multiple worlds"),
-    ("sunrise-miningworlds", "Mining world resets"),
-    ("sunrise-plugins", "Plugin catalog and host"),
-    ("sunrise-sdk-bridge", "AdminConsoleHost bridge"),
-    ("sunrise-node-agent", "Outbound host telemetry agent"),
-    ("sunrise-panel", "Read-only control plane"),
+pub const PLUGIN_CATALOG: [(&str, &str); 40] = [
+    (
+        "sunrise-coreprotect",
+        "Clean-room block, container & entity logging with rollback, restore & preview, SDK 8.2 provenance and raw NBT (CoreProtect-compatible)",
+    ),
+    (
+        "sunrise-worldedit",
+        "Clean-room world editing, selections, schematics & brushes (WorldEdit-compatible)",
+    ),
+    (
+        "sunrise-worldguard",
+        "Clean-room region protection & flags (WorldGuard-compatible)",
+    ),
+    (
+        "sunrise-essentials",
+        "Clean-room core server commands, homes, warps & kits (EssentialsX-compatible)",
+    ),
+    (
+        "sunrise-vault",
+        "Clean-room economy & service bridge API (Vault-compatible)",
+    ),
+    (
+        "sunrise-claims",
+        "Clean-room land claiming & trust management (GriefPrevention-compatible)",
+    ),
+    (
+        "sunrise-tab",
+        "Clean-room tablist, header/footer & scoreboard formatting (TAB-compatible)",
+    ),
+    (
+        "sunrise-multiverse",
+        "Clean-room multi-world management & teleportation (Multiverse-Core-compatible)",
+    ),
+    (
+        "sunrise-menus",
+        "Clean-room inventory GUI menus (DeluxeMenus-compatible)",
+    ),
+    (
+        "sunrise-papi",
+        "Clean-room placeholder expansion engine (PlaceholderAPI-compatible)",
+    ),
+    (
+        "sunrise-chunky",
+        "Clean-room chunk pre-generation (Chunky-compatible)",
+    ),
+    (
+        "sunrise-perms",
+        "Clean-room permissions, groups, inheritance & meta (LuckPerms-compatible)",
+    ),
+    (
+        "sunrise-moderation",
+        "Clean-room bans, tempbans, mutes, warns, kicks & history (LiteBans-compatible)",
+    ),
+    (
+        "sunrise-spark",
+        "Clean-room TPS/MSPT diagnostics, host metrics, census hotspots, ping monitor, slow-tick alerts & admin panel (spark-compatible)",
+    ),
+    (
+        "sunrise-chunkloaders",
+        "Clean-room offline & force-loaded chunk manager with WorldLoad resync, quota rollback, freeze/unfreeze & top visibility",
+    ),
+    (
+        "sunrise-banitem",
+        "Clean-room hot-reloadable crash-item & dupe-item guard with NBT predicates, per-action/per-world rules & admin panel",
+    ),
+    (
+        "sunrise-clearlag",
+        "Clean-room adaptive budgeted entity/item cleanup with SDK 8.2 registry protection, tiered thresholds & admin panel",
+    ),
+    (
+        "sunrise-backups",
+        "Clean-room quiesced .tar.gz world snapshots with manifest v2, checksum verification, pinning, rotation & admin panel",
+    ),
+    (
+        "sunrise-chat",
+        "Clean-room channel-based chat with rich formatting, mentions, ignore, anti-spam & moderation hooks",
+    ),
+    (
+        "sunrise-watchtower",
+        "Clean-room SRE watchdog for plugin health, tick-budget overruns, graceful drain & audit alerts",
+    ),
+    (
+        "sunrise-market",
+        "Clean-room crash-safe auction house with escrow, atomic inventory locks & Vault economy integration",
+    ),
+    (
+        "sunrise-combatlog",
+        "Clean-room PvP combat tagging with anti-log penalties and command, pearl & elytra restrictions",
+    ),
+    (
+        "sunrise-miningworlds",
+        "Clean-room scheduled mining world provisioning, safe evacuation, seed rotation & audited resets",
+    ),
+    (
+        "sunrise-discord",
+        "Bidirectional Discord chat bridge with alerts, staff console and account linking",
+    ),
+    (
+        "sunrise-clans",
+        "Clans with roles, clan chat, allies, rivals and a shared clan bank",
+    ),
+    (
+        "sunrise-friends",
+        "Friend requests, online status and cooldown-limited friend teleports",
+    ),
+    (
+        "sunrise-mail",
+        "Offline player mail inbox and periodic server announcements",
+    ),
+    (
+        "sunrise-voting",
+        "NuVotifier-compatible vote intake with HMAC verification, rewards, streaks and vote parties",
+    ),
+    (
+        "sunrise-skills",
+        "RPG skills with XP curves, levels, active and passive perks, /skills and /mctop",
+    ),
+    (
+        "sunrise-jobs",
+        "Jobs with payouts, job levels and anti-farm rate limits for Miner, Woodcutter, Hunter, Farmer and Builder",
+    ),
+    (
+        "sunrise-crates",
+        "Virtual and physical keys, weighted loot crates, preview, broadcast announcements and open history",
+    ),
+    (
+        "sunrise-quests",
+        "Daily and weekly quests for break, kill, craft and visit objectives with rewards",
+    ),
+    (
+        "sunrise-chestshop",
+        "Player-to-player chest shops with prices, stock, owner protection, tax and /shop",
+    ),
+    (
+        "sunrise-rtp",
+        "Safe random teleport with configurable radius, world border, biome filters, cooldown, cost and /rtp",
+    ),
+    (
+        "sunrise-graves",
+        "Secure death graves with expiry timer, owner/unlock key access, item recovery and /grave",
+    ),
+    (
+        "sunrise-backpacks",
+        "Persistent permission-sized backpacks with item stacking, slot limits, persistence and /bp",
+    ),
+    (
+        "sunrise-sleep",
+        "Configurable sleep percentage with world filtering, AFK exclusion, broadcast messages and night skip",
+    ),
+    (
+        "sunrise-holograms",
+        "Persistent multi-line and paginated holograms with placeholder support, world coordinates and /holo",
+    ),
+    (
+        "sunrise-npcs",
+        "Interactive NPCs with skin and pose metadata, dialogue lines, click-to-run commands and /npc",
+    ),
+    (
+        "sunrise-tickets",
+        "In-game support tickets with staff triage priority, status workflow and panel snapshot export",
+    ),
 ];

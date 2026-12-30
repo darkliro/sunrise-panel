@@ -38,6 +38,7 @@ use crate::host;
 use crate::html;
 use crate::identity::{Identity, IdentitySource};
 use crate::permissions::PermissionTreePatch;
+use crate::plugin_snapshots;
 use crate::rbac::{Permission, PluginActionClaim, Role, Scope, TargetScope};
 use crate::rollback::PreviewRequest;
 use crate::state::{AppState, MAX_SSE_CONNECTIONS};
@@ -67,6 +68,11 @@ pub const ROUTE_TABLE: &[(&str, &str)] = &[
     ("GET", "/servers/{server_id}/backups"),
     ("GET", "/permissions"),
     ("GET", "/files"),
+    ("GET", "/servers/{server_id}/plugins/{plugin_id}"),
+    (
+        "GET",
+        "/api/v1/servers/{server_id}/plugins/{plugin_id}/snapshot",
+    ),
     ("GET", "/servers/{server_id}/mods"),
     ("GET", "/servers/{server_id}/datapacks"),
     ("GET", "/servers/{server_id}/resource-packs"),
@@ -131,6 +137,14 @@ pub fn app(state: Arc<AppState>) -> Router {
         )
         .route("/servers/{server_id}/files", get(server_files_page))
         .route("/servers/{server_id}/backups", get(backups_page))
+        .route(
+            "/servers/{server_id}/plugins/{plugin_id}",
+            get(plugin_snapshot_page),
+        )
+        .route(
+            "/api/v1/servers/{server_id}/plugins/{plugin_id}/snapshot",
+            get(api_plugin_snapshot_get).post(api_plugin_snapshot_ingest),
+        )
         .route("/servers/{server_id}/mods", get(mods_page))
         .route("/servers/{server_id}/datapacks", get(datapacks_page))
         .route(
@@ -421,6 +435,12 @@ fn is_h3_mutation_path(path: &str) -> bool {
             || (path.contains("/backups/") && path.ends_with("/preview")))
 }
 
+fn is_w5_snapshot_mutation_path(path: &str) -> bool {
+    path.starts_with("/api/v1/servers/")
+        && path.contains("/plugins/")
+        && path.ends_with("/snapshot")
+}
+
 fn is_h2_auth_mutation_path(path: &str) -> bool {
     matches!(
         path,
@@ -440,6 +460,7 @@ async fn method_guard(request: Request, next: Next) -> Response {
             || is_f2_datapacks_mutation_path(&path)
             || is_f3_resourcepacks_mutation_path(&path)
             || is_h3_mutation_path(&path)
+            || is_w5_snapshot_mutation_path(&path)
             || is_h2_auth_mutation_path(&path))
     {
         return next.run(request).await;
@@ -3285,6 +3306,37 @@ async fn server_detail(
     }
     let lifecycle = lifecycle_controls(&state, &principal, &server_id);
     let invite = invite_friends_card(&state, &principal, &server_id, server).await;
+    let plugin_snapshots_html = if can_at_server(
+        &state,
+        &principal,
+        Permission::PanelModsRead,
+        &server_id,
+    ) {
+        let snaps = state.store.list_plugin_snapshots(&server_id);
+        let mut items = String::new();
+        for snap in &snaps {
+            let name = crate::plugin_catalog::lookup(&snap.plugin_id)
+                .map(|m| m.name)
+                .unwrap_or(snap.plugin_id.as_str());
+            items.push_str(&format!(
+                "<li><a href=\"/servers/{sid}/plugins/{pid}\">{name}</a> <span class=\"muted\">received {}</span></li>",
+                html::esc(&html::fmt_ts(snap.received_at_ms)),
+                sid = html::esc(&server_id),
+                pid = html::esc(&snap.plugin_id),
+                name = html::clean(name, 80),
+            ));
+        }
+        if items.is_empty() {
+            items.push_str(
+                "<li class=\"muted\">No plugin snapshots ingested for this server yet.</li>",
+            );
+        }
+        format!(
+            "<section class=\"card\"><div class=\"card-head\"><h2>Plugin snapshots</h2><span class=\"muted\">bounded validated JSON · read-only</span></div><ul>{items}</ul></section>"
+        )
+    } else {
+        String::new()
+    };
     let content = format!(
         "<header class=\"page-head\"><h1>{label}</h1><p>{} · {}</p></header>{invite}\
 <div class=\"kpi-row\">{}</div>\
@@ -3293,7 +3345,7 @@ async fn server_detail(
 <section class=\"card\"><div class=\"card-head\"><h2>Quick links</h2></div>\
 <p>{quick_links}</p></section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Server Doctor</h2></div>{doctor}</section>\
-<section class=\"card\"><div class=\"card-head\"><h2>Players</h2></div><ul>{players}</ul></section>",
+<section class=\"card\"><div class=\"card-head\"><h2>Players</h2></div><ul>{players}</ul></section>{plugin_snapshots_html}",
         html::badge(&server.status, &server.status),
         html::clean(&server.version, 64),
         html::stat_card(
@@ -4078,55 +4130,125 @@ async fn audit_detail_page(
     .into_response()
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct PluginCatalogQuery {
+    q: Option<String>,
+    category: Option<String>,
+}
+
 async fn plugins_page(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
     Extension(principal): Extension<Principal>,
+    Query(query): Query<PluginCatalogQuery>,
 ) -> Response {
     if !can_at_network(&principal, Permission::PanelModsRead) {
         return forbidden_page(&state, &identity, "panel.mods.read is required");
     }
     let catalog = state.catalog_entries();
     let snapshots = state.store.list_snapshots();
+    let pinned = crate::mods::PinnedCatalog::builtin();
+    let needle = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_ascii_lowercase);
+    let selected_category = query
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .unwrap_or("");
+    let mut category_options = String::from("<option value=\"\">All categories</option>");
+    for category in crate::plugin_catalog::categories() {
+        let selected = if category == selected_category {
+            " selected"
+        } else {
+            ""
+        };
+        category_options.push_str(&format!(
+            "<option value=\"{}\"{selected}>{}</option>",
+            html::esc(category),
+            html::esc(category)
+        ));
+    }
     let mut rows = String::new();
-    for (name, desc) in crate::world::PLUGIN_CATALOG {
-        let installed = snapshots.iter().any(|s| s.plugin_id == name)
+    for meta in crate::plugin_catalog::PLUGINS {
+        if !selected_category.is_empty() && !meta.categories.contains(&selected_category) {
+            continue;
+        }
+        if let Some(q) = &needle {
+            let haystack = format!(
+                "{} {} {} {}",
+                meta.id,
+                meta.name,
+                meta.description,
+                meta.categories.join(" ")
+            )
+            .to_ascii_lowercase();
+            if !haystack.contains(q) {
+                continue;
+            }
+        }
+        let installed = snapshots.iter().any(|s| s.plugin_id == meta.id)
             || catalog
                 .iter()
-                .any(|c| c.canonical_id == crate::mods::canonical_mod_id(name) && c.installed);
+                .any(|c| c.canonical_id == crate::mods::canonical_mod_id(meta.id) && c.installed);
         let catalog_entry = catalog
             .iter()
-            .find(|c| c.canonical_id == crate::mods::canonical_mod_id(name));
+            .find(|c| c.canonical_id == crate::mods::canonical_mod_id(meta.id));
+        let pinned_entry = pinned.plugins.iter().find(|p| p.id == meta.id);
         let state_badge = if installed {
             html::badge("ok", "installed · panels present")
-        } else if name == "sunrise-panel"
-            || name == "sunrise-sdk-bridge"
-            || name == "sunrise-node-agent"
+        } else if meta.id == "sunrise-panel"
+            || meta.id == "sunrise-sdk-bridge"
+            || meta.id == "sunrise-node-agent"
         {
             html::badge("ok", "platform component")
         } else {
             html::badge("unknown", "not installed / no panels")
         };
-        let pinned = catalog_entry
-            .map(|c| {
-                format!(
-                    "{} · <code>{}</code>",
-                    html::clean(&c.version, 32),
-                    html::esc(&c.sha256)
-                )
-            })
-            .unwrap_or_else(|| "—".into());
+        let release = if let Some(c) = pinned_entry {
+            format!(
+                "{} · <code>{}</code>",
+                html::clean(&c.version, 32),
+                html::esc(&c.sha256)
+            )
+        } else if let Some(c) = catalog_entry {
+            format!(
+                "{} · <code>{}</code>",
+                html::clean(&c.version, 32),
+                html::esc(&c.sha256)
+            )
+        } else {
+            "—".into()
+        };
+        let category_badges = meta
+            .categories
+            .iter()
+            .map(|c| html::badge("unknown", c))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let snapshot_badge = if meta.panel_snapshot {
+            html::badge("ok", "panel snapshot")
+        } else {
+            html::badge("unknown", "no snapshot")
+        };
         rows.push_str(&format!(
-            "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            html::esc(name),
-            html::clean(desc, 120),
-            pinned,
+            "<tr><td><code>{}</code></td><td>{}<br><span class=\"muted\">{}</span></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            html::esc(meta.id),
+            html::clean(meta.name, 80),
+            html::clean(meta.description, 140),
+            category_badges,
+            snapshot_badge,
+            release,
             state_badge
         ));
     }
     if rows.is_empty() {
         rows.push_str(
-            "<tr><td colspan=\"4\" class=\"muted\">No catalog entries available.</td></tr>",
+            "<tr><td colspan=\"5\" class=\"muted\">No catalog entries match these filters.</td></tr>",
         );
     }
     let installed = state.global_installed_mods();
@@ -4164,9 +4286,16 @@ async fn plugins_page(
         out
     };
     let content = format!(
-        "<header class=\"page-head\"><h1>23-plugin catalog</h1><p class=\"muted\">Pinned catalog SHA-256 availability matrix with per-server .smod install state. Unknown/absent plugins are shown honestly.</p></header>\
-<section class=\"card\"><div class=\"card-head\"><h2>Pinned catalog</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Plugin ID</th><th scope=\"col\">Description</th><th scope=\"col\">Pinned release</th><th scope=\"col\">Availability</th></tr></thead><tbody>{rows}</tbody></table></div></section>\
-<section class=\"card\"><div class=\"card-head\"><h2>Installed .smods</h2></div>{installed_rows}</section>"
+        "<header class=\"page-head\"><h1>40-plugin catalog</h1><p class=\"muted\">Pinned catalog SHA-256 availability matrix with categories, panel snapshot metadata and per-server .smod install state. Unknown/absent plugins are shown honestly.</p></header>\
+<section class=\"card\"><div class=\"card-head\"><h2>Pinned catalog</h2></div>\
+<form class=\"catalog-filter\" method=\"get\" action=\"/plugins\">\
+<input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"Search plugins\" aria-label=\"Search plugins\">\
+<select name=\"category\" aria-label=\"Filter by category\">{}</select>\
+<button type=\"submit\" class=\"btn-secondary\">Filter</button></form>\
+<div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Plugin ID</th><th scope=\"col\">Name</th><th scope=\"col\">Categories</th><th scope=\"col\">Panel snapshot</th><th scope=\"col\">Pinned release</th><th scope=\"col\">Availability</th></tr></thead><tbody>{rows}</tbody></table></div></section>\
+<section class=\"card\"><div class=\"card-head\"><h2>Installed .smods</h2></div>{installed_rows}</section>",
+        html::esc(query.q.as_deref().unwrap_or("")),
+        category_options,
     );
     render(
         &state,
@@ -4177,6 +4306,197 @@ async fn plugins_page(
         &content,
     )
     .into_response()
+}
+
+async fn plugin_snapshot_page(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Extension(principal): Extension<Principal>,
+    Path((server_id, plugin_id)): Path<(String, String)>,
+) -> Response {
+    let Some(server) = state.server(&server_id) else {
+        return not_found_page(&state, &identity, &format!("unknown server {server_id}"));
+    };
+    let _ = server;
+    if !can_at_server(&state, &principal, Permission::PanelModsRead, &server_id) {
+        return forbidden_page(&state, &identity, "panel.mods.read is required");
+    }
+    let Some(meta) = crate::plugin_catalog::lookup(&plugin_id) else {
+        return not_found_page(&state, &identity, &format!("unknown plugin {plugin_id}"));
+    };
+    let Some(row) = state.store.get_plugin_snapshot(&server_id, &plugin_id) else {
+        return not_found_page(
+            &state,
+            &identity,
+            &format!("no snapshot for {plugin_id} on {server_id}"),
+        );
+    };
+    let body = match plugin_snapshots::validate_stored_snapshot(&plugin_id, &row.json) {
+        Ok(snapshot) => {
+            let mut rows = String::new();
+            for (key, value) in plugin_snapshots::snapshot_fields(&snapshot) {
+                rows.push_str(&format!(
+                    "<tr><th scope=\"row\">{}</th><td>{}</td></tr>",
+                    html::clean(&key, 64),
+                    html::clean(&value, 256)
+                ));
+            }
+            format!(
+                "<p class=\"muted\">Validated schema v{} · received {}</p><div class=\"table-scroll\"><table class=\"data-table\"><tbody>{rows}</tbody></table></div>",
+                snapshot.schema_version,
+                html::esc(&html::fmt_ts(row.received_at_ms))
+            )
+        }
+        Err(err) => format!(
+            "<div class=\"diagnostic-card\"><h2>Snapshot quarantined</h2><p>{}</p></div>",
+            html::clean(&err.message, 200)
+        ),
+    };
+    let content = format!(
+        "<header class=\"page-head\"><h1>Plugin snapshot · {name}</h1><p class=\"muted\">{id} on {sid} · read-only bounded ingestion</p></header>\
+<section class=\"card\">{body}</section>",
+        name = html::clean(meta.name, 80),
+        id = html::esc(&plugin_id),
+        sid = html::esc(&server_id),
+    );
+    render_server(
+        &state,
+        &identity,
+        &principal,
+        &format!("Plugin snapshot {}", plugin_id),
+        "servers",
+        &server_id,
+        "overview",
+        &content,
+    )
+    .into_response()
+}
+
+async fn api_plugin_snapshot_get(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path((server_id, plugin_id)): Path<(String, String)>,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if require_server_permission(&state, &principal, Permission::PanelModsRead, &server_id).is_err()
+    {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "panel.mods.read is required",
+        );
+    }
+    if !crate::plugin_catalog::is_snapshot_plugin(&plugin_id) {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "unknown snapshot plugin",
+        );
+    }
+    let Some(row) = state.store.get_plugin_snapshot(&server_id, &plugin_id) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "snapshot not found");
+    };
+    match plugin_snapshots::validate_stored_snapshot(&plugin_id, &row.json) {
+        Ok(snapshot) => (
+            StatusCode::OK,
+            Json(json!({
+                "schema_version": 1,
+                "server_id": server_id,
+                "plugin_id": plugin_id,
+                "received_at_ms": row.received_at_ms,
+                "snapshot": snapshot,
+            })),
+        )
+            .into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, err.code, &err.message),
+    }
+}
+
+async fn api_plugin_snapshot_ingest(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path((server_id, plugin_id)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    if state.server(&server_id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+    }
+    if let Err(res) =
+        require_server_permission(&state, &principal, Permission::PanelModsManage, &server_id)
+    {
+        return res;
+    }
+    if !crate::plugin_catalog::is_snapshot_plugin(&plugin_id) {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "unknown snapshot plugin",
+        );
+    }
+    if body.len() > plugin_snapshots::MAX_SNAPSHOT_BYTES {
+        return api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "snapshot exceeds the 64 KiB payload cap",
+        );
+    }
+    let raw = match std::str::from_utf8(&body) {
+        Ok(text) => text,
+        Err(_) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_snapshot",
+                "snapshot body must be UTF-8 JSON",
+            );
+        }
+    };
+    let snapshot = match plugin_snapshots::parse_plugin_snapshot(&plugin_id, raw) {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            return api_error(
+                StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_REQUEST),
+                err.code,
+                &err.message,
+            );
+        }
+    };
+    let canonical = match serde_json::to_string(&snapshot) {
+        Ok(value) => value,
+        Err(_) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_snapshot",
+                "snapshot normalization failed",
+            );
+        }
+    };
+    if let Err(err) = state
+        .store
+        .upsert_plugin_snapshot(&server_id, &plugin_id, &canonical)
+    {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &err);
+    }
+    let _ = state.store.append_audit(
+        &principal.actor_id,
+        "plugin.snapshot.ingest",
+        &format!("ingested {plugin_id} snapshot for {server_id}"),
+        Some(&format!("server:{server_id}/plugin:{plugin_id}")),
+        None,
+        None,
+        &json!({ "server_id": server_id, "plugin_id": plugin_id }).to_string(),
+    );
+    (
+        StatusCode::OK,
+        Json(json!({
+            "schema_version": 1,
+            "ok": true,
+            "server_id": server_id,
+            "plugin_id": plugin_id,
+        })),
+    )
+        .into_response()
 }
 
 async fn mods_page(
@@ -4502,7 +4822,7 @@ fn catalog_browser_section(
     );
     let source_label = match source {
         CatalogSource::Live => "live index",
-        CatalogSource::Embedded => "embedded 23-plugin fallback",
+        CatalogSource::Embedded => "embedded 40-plugin fallback",
     };
     let mut category_options = String::from("<option value=\"\">All categories</option>");
     let selected_cat = query.category.as_deref().unwrap_or("");
