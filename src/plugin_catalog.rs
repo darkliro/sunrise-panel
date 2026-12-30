@@ -115,7 +115,7 @@ pub const PLUGINS: [PluginMetadata; PLUGIN_COUNT] = [
         category: "moderation",
         categories: &["moderation"],
         description: "Clean-room bans, tempbans, mutes, warns, kicks & history (LiteBans-compatible)",
-        panel_snapshot: false,
+        panel_snapshot: true,
     },
     PluginMetadata {
         id: "sunrise-spark",
@@ -123,7 +123,7 @@ pub const PLUGINS: [PluginMetadata; PLUGIN_COUNT] = [
         category: "diagnostics",
         categories: &["diagnostics"],
         description: "Clean-room TPS/MSPT diagnostics, host metrics, census hotspots, ping monitor, slow-tick alerts & admin panel (spark-compatible)",
-        panel_snapshot: false,
+        panel_snapshot: true,
     },
     PluginMetadata {
         id: "sunrise-chunkloaders",
@@ -155,7 +155,7 @@ pub const PLUGINS: [PluginMetadata; PLUGIN_COUNT] = [
         category: "operations",
         categories: &["operations"],
         description: "Clean-room quiesced .tar.gz world snapshots with manifest v2, checksum verification, pinning, rotation & admin panel",
-        panel_snapshot: false,
+        panel_snapshot: true,
     },
     PluginMetadata {
         id: "sunrise-chat",
@@ -171,7 +171,7 @@ pub const PLUGINS: [PluginMetadata; PLUGIN_COUNT] = [
         category: "management",
         categories: &["management"],
         description: "Clean-room SRE watchdog for plugin health, tick-budget overruns, graceful drain & audit alerts",
-        panel_snapshot: false,
+        panel_snapshot: true,
     },
     PluginMetadata {
         id: "sunrise-market",

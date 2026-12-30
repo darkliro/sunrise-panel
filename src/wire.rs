@@ -698,8 +698,11 @@ pub enum ActionKind {
     FileRename,
     FileUploadCommit,
     BackupCreate,
+    #[serde(rename = "backup_restore", alias = "backup_rollback")]
     BackupRestore,
     BackupDelete,
+    BackupPin,
+    BackupUnpin,
     CronUpsert,
     CronDelete,
     CronRunNow,
@@ -1371,6 +1374,7 @@ pub enum ActionInput {
         server_id: String,
         label: Option<String>,
     },
+    #[serde(rename = "backup_restore", alias = "backup_rollback")]
     BackupRestore {
         server_id: String,
         backup_id: String,
@@ -1381,6 +1385,14 @@ pub enum ActionInput {
         preview_sha256: Option<String>,
     },
     BackupDelete {
+        server_id: String,
+        backup_id: String,
+    },
+    BackupPin {
+        server_id: String,
+        backup_id: String,
+    },
+    BackupUnpin {
         server_id: String,
         backup_id: String,
     },
@@ -1734,6 +1746,8 @@ impl ActionInput {
             Self::BackupCreate { .. } => ActionKind::BackupCreate,
             Self::BackupRestore { .. } => ActionKind::BackupRestore,
             Self::BackupDelete { .. } => ActionKind::BackupDelete,
+            Self::BackupPin { .. } => ActionKind::BackupPin,
+            Self::BackupUnpin { .. } => ActionKind::BackupUnpin,
             Self::CronUpsert { .. } => ActionKind::CronUpsert,
             Self::CronDelete { .. } => ActionKind::CronDelete,
             Self::CronRunNow { .. } => ActionKind::CronRunNow,

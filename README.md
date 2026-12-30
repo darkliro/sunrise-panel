@@ -21,7 +21,7 @@ plugin ticks, chat, economy and world saves are unaffected.
 - **No raw HTML/JS**: plugin `PanelDescriptor`/`PanelWidget` snapshots are validated against the closed
   9-variant widget enum and hard caps, then escaped server-side; control/ANSI/bidi characters are stripped.
   Over-cap, malformed or unknown-descriptor snapshots are quarantined and never partially rendered. The 17
-  gameplay/social plugin snapshots (`POST /api/v1/servers/{server_id}/plugins/{plugin_id}/snapshot`) are
+  24 plugin snapshots including backups, moderation, watchtower, spark, tickets, webmap and anticheat (`POST /api/v1/servers/{server_id}/plugins/{plugin_id}/snapshot`) are
   ingested through bounded JSON validation (64 KiB cap, depth/string/array/key caps, duplicate-key rejection,
   typed per-plugin schemas, fail-closed schema versioning, secret-key rejection) and rendered read-only.
   No inline script/style, no CDN, CSP `default-src 'none'`, no `unsafe-inline`/`unsafe-eval`; the vendored
@@ -47,9 +47,9 @@ plugin ticks, chat, economy and world saves are unaffected.
 | `/servers/{server_id}/chunks/{cx}/{cz}` | **ChunkReport** breakdown reconciling with census totals |
 | `/servers/{server_id}/players/{player_id}` | **Player 360** + read-only **InventoryGrid** (inventory, ender chest, armor, modded 256-slot, offline snapshot with evidence SHA; zero edit controls) |
 | `/servers/{server_id}/panels`, `/panels`, `/panels/{panel_id}` | **Plugin Panels** viewer for `PanelDescriptor` snapshots (all 9 widget variants, validation status, quarantine diagnostics) |
-| `/servers/{server_id}/plugins/{plugin_id}` | **Plugin Snapshot** viewer for bounded validated snapshots of the 20 snapshot-capable plugins |
+| `/servers/{server_id}/plugins/{plugin_id}` | **Plugin Snapshot** viewer for bounded validated snapshots of the 24 snapshot-capable plugins (backups, moderation, tickets, anticheat, watchtower, webmap, spark and gameplay/social) |
 | `/audit`, `/audit/{event_id}` | **Audit Log** hash-chained timeline (+ chain verification status) |
-| `/plugins` | 43-plugin availability catalog with categories, panel-snapshot badges and search/filter |
+| `/plugins` | 43-plugin availability catalog with categories, install status and search/filter; `/api/v1/plugins/catalog` JSON + 1-click pinned `catalog.json` installer on `/servers/{id}/mods` with SHA-256 verification and mods-dir confinement |
 | `/api/v1/*`, `/api/v1/stream`, `/api/v1/servers/{id}/logs/stream` | JSON APIs and SSE streams (global metrics every 1 s, per-server log tail, max 8 concurrent SSE sessions) |
 | `/manifest.webmanifest`, `/sw.js`, `/static/*` | PWA shell only; service worker caches static assets, never API/authenticated data |
 

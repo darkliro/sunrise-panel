@@ -96,6 +96,8 @@ pub const ROUTE_TABLE: &[(&str, &str)] = &[
     ("GET", "/api/v1/servers/{server_id}/logs"),
     ("GET", "/api/v1/servers/{server_id}/logs/stream"),
     ("GET", "/api/v1/servers/{server_id}/mods"),
+    ("GET", "/api/v1/plugins/catalog"),
+    ("GET", "/api/v1/catalog/plugins"),
     ("GET", "/api/v1/servers/{server_id}/datapacks"),
     ("GET", "/api/v1/servers/{server_id}/resource-packs"),
     ("GET", "/api/v1/servers/{server_id}/config/properties"),
@@ -304,6 +306,8 @@ pub fn app(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/servers/{server_id}/mods", get(api_mods_view))
         .route("/api/v1/catalog/mods", get(api_catalog_mods))
+        .route("/api/v1/plugins/catalog", get(api_plugins_catalog))
+        .route("/api/v1/catalog/plugins", get(api_plugins_catalog))
         .route(
             "/api/v1/catalog/icon/{project_id}",
             get(catalog_icon_handler),
@@ -2709,38 +2713,83 @@ async fn backups_page(
         .filter(|b| b.server_id == server_id)
     {
         let actions = if can_execute {
-            let input = json!({
+            let restore_input = json!({
                 "kind": "backup_restore",
                 "server_id": server_id,
                 "backup_id": backup.backup_id,
                 "confirm_sha256": backup.manifest_sha256,
             });
-            let confirm = format!(
+            let restore_confirm = format!(
                 "Preview and restore backup {}? A pre-change snapshot and checksum verification run first.",
                 backup.backup_id
             );
-            format!(
-                "<td>{}</td>",
-                action_button(
-                    "Preview & Restore",
+            let mut controls = action_button(
+                "Preview & Restore",
+                "btn-secondary btn-sm",
+                "backup.panel",
+                "restore",
+                "backup_restore",
+                &server_id,
+                revision,
+                restore_input,
+                None,
+                "required",
+                Some(&restore_confirm),
+                Some("backup_restore"),
+            );
+            controls.push(' ');
+            if backup.pinned {
+                controls.push_str(&action_button(
+                    "Unpin",
                     "btn-secondary btn-sm",
                     "backup.panel",
-                    "restore",
-                    "backup_restore",
+                    "unpin",
+                    "backup_unpin",
                     &server_id,
                     revision,
-                    input,
+                    json!({"kind": "backup_unpin", "server_id": server_id, "backup_id": backup.backup_id}),
+                    None,
+                    "optional",
+                    None,
+                    None,
+                ));
+            } else {
+                controls.push_str(&action_button(
+                    "Pin",
+                    "btn-secondary btn-sm",
+                    "backup.panel",
+                    "pin",
+                    "backup_pin",
+                    &server_id,
+                    revision,
+                    json!({"kind": "backup_pin", "server_id": server_id, "backup_id": backup.backup_id}),
+                    None,
+                    "optional",
+                    None,
+                    None,
+                ));
+                controls.push(' ');
+                controls.push_str(&action_button(
+                    "Delete",
+                    "btn-danger btn-sm",
+                    "backup.panel",
+                    "delete",
+                    "backup_delete",
+                    &server_id,
+                    revision,
+                    json!({"kind": "backup_delete", "server_id": server_id, "backup_id": backup.backup_id}),
                     None,
                     "required",
-                    Some(&confirm),
-                    Some("backup_restore"),
-                )
-            )
+                    Some("Delete this unpinned backup archive?"),
+                    None,
+                ));
+            }
+            format!("<td><div class=\"action-toolbar\">{controls}</div></td>")
         } else {
             "<td class=\"muted\">read-only</td>".into()
         };
         rows.push_str(&format!(
-            "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td>{actions}</tr>",
+            "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td>{actions}</tr>",
             html::esc(&backup.backup_id),
             html::clean(backup.label.as_deref().unwrap_or("—"), 100),
             html::esc(&html::fmt_ts(backup.created_at_ms)),
@@ -2754,13 +2803,14 @@ async fn backups_page(
                 },
                 &backup.status
             ),
+            html::badge(if backup.pinned { "warn" } else { "unknown" }, if backup.pinned { "pinned" } else { "unpinned" }),
             html::bytes_human(backup.size_bytes),
             html::esc(&backup.manifest_sha256),
         ));
     }
     if rows.is_empty() {
         rows.push_str(
-            "<tr><td colspan=\"7\" class=\"muted\">No backups recorded for this server yet.</td></tr>",
+            "<tr><td colspan=\"8\" class=\"muted\">No backups recorded for this server yet.</td></tr>",
         );
     }
     let create_form = if can_execute {
@@ -2790,10 +2840,10 @@ async fn backups_page(
         String::new()
     };
     let content = format!(
-        "<header class=\"page-head\"><h1>Backups · {sid}</h1><p class=\"muted\">Immutable backup archives and manifest checksums; restore verifies checksums, snapshots the pre-change state, locks the server and audits before applying.</p></header>\
+        "<header class=\"page-head\"><h1>Backups · {sid}</h1><p class=\"muted\">Immutable backup archives and manifest checksums; restore verifies checksums, snapshots the pre-change state, locks the server and audits before applying. Pinned backups are protected from deletion until unpinned.</p></header>\
 {create_form}\
 <section class=\"card\"><div class=\"card-head\"><h2>Backup records</h2></div>\
-<div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Backup</th><th scope=\"col\">Label</th><th scope=\"col\">Created</th><th scope=\"col\">Status</th><th scope=\"col\">Size</th><th scope=\"col\">Manifest SHA-256</th><th scope=\"col\">Actions</th></tr></thead><tbody>{rows}</tbody></table></div></section>",
+<div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Backup</th><th scope=\"col\">Label</th><th scope=\"col\">Created</th><th scope=\"col\">Status</th><th scope=\"col\">Pinned</th><th scope=\"col\">Size</th><th scope=\"col\">Manifest SHA-256</th><th scope=\"col\">Actions</th></tr></thead><tbody>{rows}</tbody></table></div></section>",
         sid = html::esc(&server_id)
     );
     render_server(
@@ -4134,6 +4184,8 @@ async fn audit_detail_page(
 struct PluginCatalogQuery {
     q: Option<String>,
     category: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
 }
 
 async fn plugins_page(
@@ -4147,7 +4199,7 @@ async fn plugins_page(
     }
     let catalog = state.catalog_entries();
     let snapshots = state.store.list_snapshots();
-    let pinned = crate::mods::PinnedCatalog::builtin();
+    let pinned = state.catalog_entries();
     let needle = query
         .q
         .as_deref()
@@ -4159,6 +4211,12 @@ async fn plugins_page(
         .as_deref()
         .map(str::trim)
         .filter(|c| !c.is_empty())
+        .unwrap_or("");
+    let selected_status = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| matches!(*s, "installed" | "available"))
         .unwrap_or("");
     let mut category_options = String::from("<option value=\"\">All categories</option>");
     for category in crate::plugin_catalog::categories() {
@@ -4195,19 +4253,39 @@ async fn plugins_page(
             || catalog
                 .iter()
                 .any(|c| c.canonical_id == crate::mods::canonical_mod_id(meta.id) && c.installed);
+        if selected_status == "installed" && !installed {
+            continue;
+        }
+        if selected_status == "available" && installed {
+            continue;
+        }
         let catalog_entry = catalog
             .iter()
             .find(|c| c.canonical_id == crate::mods::canonical_mod_id(meta.id));
-        let pinned_entry = pinned.plugins.iter().find(|p| p.id == meta.id);
+        let pinned_entry = pinned
+            .iter()
+            .find(|p| p.canonical_id == crate::mods::canonical_mod_id(meta.id));
+        let installed_on = catalog_entry
+            .map(|c| c.installed_servers.join(", "))
+            .unwrap_or_default();
         let state_badge = if installed {
-            html::badge("ok", "installed · panels present")
+            let suffix = if installed_on.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", html::clean(&installed_on, 120))
+            };
+            format!(
+                "{}<span class=\"muted\">{}</span>",
+                html::badge("ok", "installed"),
+                suffix
+            )
         } else if meta.id == "sunrise-panel"
             || meta.id == "sunrise-sdk-bridge"
             || meta.id == "sunrise-node-agent"
         {
-            html::badge("ok", "platform component")
+            html::badge("ok", "platform component").to_string()
         } else {
-            html::badge("unknown", "not installed / no panels")
+            html::badge("unknown", "available · not installed").to_string()
         };
         let release = if let Some(c) = pinned_entry {
             format!(
@@ -4291,11 +4369,25 @@ async fn plugins_page(
 <form class=\"catalog-filter\" method=\"get\" action=\"/plugins\">\
 <input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"Search plugins\" aria-label=\"Search plugins\">\
 <select name=\"category\" aria-label=\"Filter by category\">{}</select>\
+<select name=\"status\" aria-label=\"Filter by install status\">\
+<option value=\"\">All statuses</option>\
+<option value=\"installed\"{}>Installed</option>\
+<option value=\"available\"{}>Available</option></select>\
 <button type=\"submit\" class=\"btn-secondary\">Filter</button></form>\
 <div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Plugin ID</th><th scope=\"col\">Name</th><th scope=\"col\">Categories</th><th scope=\"col\">Panel snapshot</th><th scope=\"col\">Pinned release</th><th scope=\"col\">Availability</th></tr></thead><tbody>{rows}</tbody></table></div></section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Installed .smods</h2></div>{installed_rows}</section>",
         html::esc(query.q.as_deref().unwrap_or("")),
         category_options,
+        if selected_status == "installed" {
+            " selected"
+        } else {
+            ""
+        },
+        if selected_status == "available" {
+            " selected"
+        } else {
+            ""
+        },
     );
     render(
         &state,
@@ -4306,6 +4398,145 @@ async fn plugins_page(
         &content,
     )
     .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PinnedCatalogApiQuery {
+    q: Option<String>,
+    category: Option<String>,
+    status: Option<String>,
+    server_id: Option<String>,
+}
+
+async fn api_plugins_catalog(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Query(query): Query<PinnedCatalogApiQuery>,
+) -> Response {
+    let server_id = query
+        .server_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(sid) = &server_id {
+        if state.server(sid).is_none() {
+            return api_error(StatusCode::NOT_FOUND, "not_found", "unknown server");
+        }
+        if let Err(res) =
+            require_server_permission(&state, &principal, Permission::PanelModsRead, sid)
+        {
+            return res;
+        }
+    } else if !can_at_network(&principal, Permission::PanelModsRead) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "panel.mods.read is required",
+        );
+    }
+    let status = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("all");
+    if !matches!(status, "all" | "installed" | "available") {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "status must be all, installed or available",
+        );
+    }
+    let needle = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_ascii_lowercase);
+    let selected_category = query
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .unwrap_or("");
+    let entries = state.catalog_entries();
+    let total = entries.len();
+    let mut plugins: Vec<Value> = Vec::new();
+    let mut available_categories: Vec<String> = Vec::new();
+    for entry in &entries {
+        for c in &entry.categories {
+            if !available_categories.contains(c) {
+                available_categories.push(c.clone());
+            }
+        }
+        if !available_categories.contains(&entry.category) && !entry.category.is_empty() {
+            available_categories.push(entry.category.clone());
+        }
+    }
+    available_categories.sort();
+    for entry in &entries {
+        if !selected_category.is_empty()
+            && !entry.categories.iter().any(|c| c == selected_category)
+            && entry.category != selected_category
+        {
+            continue;
+        }
+        if let Some(q) = &needle {
+            let haystack = format!(
+                "{} {} {} {} {}",
+                entry.id,
+                entry.name,
+                entry.description,
+                entry.category,
+                entry.categories.join(" ")
+            )
+            .to_ascii_lowercase();
+            if !haystack.contains(q) {
+                continue;
+            }
+        }
+        let installed_for_scope = server_id.as_ref().map_or(entry.installed, |sid| {
+            entry.installed_servers.iter().any(|s| s == sid)
+        });
+        if status == "installed" && !installed_for_scope {
+            continue;
+        }
+        if status == "available" && installed_for_scope {
+            continue;
+        }
+        plugins.push(json!({
+            "id": entry.id,
+            "canonical_id": entry.canonical_id,
+            "name": entry.name,
+            "version": entry.version,
+            "sha256": entry.sha256,
+            "api": entry.api,
+            "category": entry.category,
+            "categories": entry.categories,
+            "description": entry.description,
+            "panel_snapshot": entry.panel_snapshot,
+            "installed": installed_for_scope,
+            "installed_servers": entry.installed_servers,
+        }));
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "schema_version": 1,
+            "total": total,
+            "count": plugins.len(),
+            "categories": available_categories,
+            "query": {
+                "q": query.q.as_deref().unwrap_or("").trim(),
+                "category": selected_category,
+                "status": status,
+                "server_id": server_id,
+            },
+            "plugins": plugins,
+        })),
+    )
+        .into_response()
 }
 
 async fn plugin_snapshot_page(
@@ -4741,9 +4972,20 @@ async fn mods_page(
         can_manage,
         &catalog_query,
     );
+    let pinned_entries = state.catalog_entries();
+    let installed_ids: Vec<String> = view.installed.iter().map(|m| m.mod_id.clone()).collect();
+    let pinned_html = pinned_catalog_section(
+        &pinned_entries,
+        &server_id,
+        revision,
+        can_manage,
+        &installed_ids,
+        &catalog_query,
+    );
     let content = format!(
         "<header class=\"page-head\"><h1>.smod Manager · {sid}</h1><p>{label} · desired vs applied {pending}</p></header>\
 {controls_html}\
+{pinned_html}\
 {catalog_html}\
 <section class=\"card\"><div class=\"card-head\"><h2>Desired mods</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Mod</th><th scope=\"col\">Version</th><th scope=\"col\">API</th><th scope=\"col\">Side</th><th scope=\"col\">Install</th><th scope=\"col\">Provenance</th><th scope=\"col\">SHA-256</th><th scope=\"col\">State</th><th scope=\"col\">Actions</th></tr></thead><tbody>{desired_rows}</tbody></table></div></section>\
 <section class=\"card\"><div class=\"card-head\"><h2>Applied runtime</h2></div><div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Mod</th><th scope=\"col\">Version</th><th scope=\"col\">SHA-256</th><th scope=\"col\">Provenance</th></tr></thead><tbody>{applied_rows}</tbody></table></div></section>\
@@ -4803,6 +5045,162 @@ fn catalog_query_string(query: &CatalogQuery) -> String {
     format!(
         "q={q}&category={category}&kind={kind}&build={}",
         query.build.as_deref().unwrap_or("")
+    )
+}
+
+fn pinned_catalog_section(
+    entries: &[crate::mods::CatalogEntryView],
+    server_id: &str,
+    revision: u64,
+    can_manage: bool,
+    installed_ids: &[String],
+    query: &CatalogQuery,
+) -> String {
+    let needle = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_ascii_lowercase);
+    let selected_cat = query
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .unwrap_or("");
+    let mut category_options = String::from("<option value=\"\">All categories</option>");
+    let mut all_categories: Vec<String> = entries
+        .iter()
+        .flat_map(|e| e.categories.iter().cloned())
+        .collect();
+    all_categories.sort();
+    all_categories.dedup();
+    for category in &all_categories {
+        let selected = if category == selected_cat {
+            " selected"
+        } else {
+            ""
+        };
+        category_options.push_str(&format!(
+            "<option value=\"{}\"{}>{}</option>",
+            html::esc(category),
+            selected,
+            html::esc(category)
+        ));
+    }
+    let mut rows = String::new();
+    let mut shown = 0usize;
+    for entry in entries {
+        if !selected_cat.is_empty()
+            && !entry.categories.iter().any(|c| c == selected_cat)
+            && entry.category != selected_cat
+        {
+            continue;
+        }
+        if let Some(q) = &needle {
+            let haystack = format!(
+                "{} {} {} {} {}",
+                entry.id,
+                entry.name,
+                entry.description,
+                entry.category,
+                entry.categories.join(" ")
+            )
+            .to_ascii_lowercase();
+            if !haystack.contains(q) {
+                continue;
+            }
+        }
+        shown += 1;
+        let installed =
+            installed_ids.contains(&entry.canonical_id) || installed_ids.contains(&entry.id);
+        let action = if can_manage {
+            if installed {
+                action_button(
+                    "Update",
+                    "btn-secondary btn-sm",
+                    "mods.panel",
+                    "update",
+                    "mod_update",
+                    server_id,
+                    revision,
+                    json!({
+                        "kind": "mod_update",
+                        "server_id": server_id,
+                        "mod_id": entry.id,
+                        "sha256": entry.sha256,
+                    }),
+                    None,
+                    "required",
+                    Some("Update this installed mod from the pinned catalog?"),
+                    None,
+                )
+            } else {
+                action_button(
+                    "Install",
+                    "btn-primary btn-sm",
+                    "mods.panel",
+                    "install-pinned",
+                    "mod_install_catalog",
+                    server_id,
+                    revision,
+                    json!({
+                        "kind": "mod_install_catalog",
+                        "server_id": server_id,
+                        "mod_id": entry.id,
+                        "sha256": entry.sha256,
+                    }),
+                    None,
+                    "required",
+                    Some("Install this mod from the pinned catalog.json?"),
+                    None,
+                )
+            }
+        } else {
+            "<span class=\"muted\">read-only</span>".to_string()
+        };
+        let categories = if entry.categories.is_empty() {
+            html::clean(&entry.category, 32)
+        } else {
+            entry
+                .categories
+                .iter()
+                .map(|c| html::badge("unknown", c))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        rows.push_str(&format!(
+            "<tr><td><code>{}</code></td><td>{}<br><span class=\"muted\">{}</span></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td></tr>",
+            html::esc(&entry.id),
+            html::clean(&entry.name, 80),
+            html::clean(&entry.description, 180),
+            categories,
+            html::clean(&entry.version, 32),
+            html::badge(if entry.panel_snapshot { "ok" } else { "unknown" }, if entry.panel_snapshot { "panel snapshot" } else { "no snapshot" }),
+            html::badge(if installed { "ok" } else { "unknown" }, if installed { "installed" } else { "available" }),
+            html::esc(&entry.sha256),
+            action
+        ));
+    }
+    if rows.is_empty() {
+        rows.push_str(
+            "<tr><td colspan=\"8\" class=\"muted\">No pinned catalog plugins match these filters.</td></tr>",
+        );
+    }
+    format!(
+        "<section class=\"card\"><div class=\"card-head\"><h2>Pinned catalog.json · 1-click installer</h2><span class=\"muted\">{} plugin(s) matching · {} pinned by SHA-256</span></div>\
+<form class=\"catalog-filter\" method=\"get\" action=\"/servers/{}/mods\">\
+<input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"Search pinned plugins\" aria-label=\"Search pinned plugins\">\
+<select name=\"category\" aria-label=\"Filter pinned plugins by category\">{}</select>\
+<button type=\"submit\" class=\"btn-secondary\">Filter</button></form>\
+<p class=\"muted\">Source: local catalog.json (or builtin 43-plugin fallback). Every install/update verifies the exact pinned SHA-256, confines extraction to the server mods directory and refuses path traversal or symlinks.</p>\
+<div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Plugin ID</th><th scope=\"col\">Name / description</th><th scope=\"col\">Categories</th><th scope=\"col\">Version</th><th scope=\"col\">Panel</th><th scope=\"col\">Status</th><th scope=\"col\">SHA-256</th><th scope=\"col\">Action</th></tr></thead><tbody>{}</tbody></table></div></section>",
+        shown,
+        entries.len(),
+        html::esc(server_id),
+        html::esc(query.q.as_deref().unwrap_or("")),
+        category_options,
+        rows
     )
 }
 

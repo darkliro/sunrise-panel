@@ -1212,10 +1212,8 @@ async fn g1_offline_smod_sha_mismatch_symlink_and_traversal_rejected() {
     assert_eq!(v["code"], "symlink_refused");
     assert!(!target2.exists());
 
-    // Traversal plugin id in catalog rejected at provisioning.
+    // Traversal plugin id in catalog is rejected at load before any wizard path can use it.
     let dir3 = TempDir::new("g1-smod-trav");
-    let offline3 = dir3.0.join("offline");
-    std::fs::create_dir_all(&offline3).unwrap();
     let raw = json!({
         "schema_version": 1,
         "plugins": [{
@@ -1224,60 +1222,9 @@ async fn g1_offline_smod_sha_mismatch_symlink_and_traversal_rejected() {
             "sha256": sha256_hex(artifact)
         }]
     });
-    let bad_catalog = sunrise_panel::mods::PinnedCatalog::load_from_str(&raw.to_string()).unwrap();
-    let mut opts3 = SetupOptions::new(PORT, dir3.0.join("work"));
-    opts3.catalog = bad_catalog;
-    opts3.offline_catalog_dir = Some(offline3);
-    let (_w3, app3, token3) = new_wizard(&dir3, opts3);
-    let (cookie3, csrf3) = bootstrap(&app3, &token3).await;
-    let (status, _, v) = post_json(
-        &app3,
-        &cookie3,
-        &csrf3,
-        "/api/setup/step/1",
-        json!({"profile": "small", "mode": "vanilla"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    let (status, _, v) = post_json(
-        &app3,
-        &cookie3,
-        &csrf3,
-        "/api/setup/step/2",
-        json!({"plugins": ["../evil"]}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    let (status, _, _) = post_json(
-        &app3,
-        &cookie3,
-        &csrf3,
-        "/api/setup/step/3",
-        json!({"kind": "new"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _, _) = post_json(
-        &app3,
-        &cookie3,
-        &csrf3,
-        "/api/setup/step/4",
-        json!({"server_name": "Traversal"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let target3 = dir3.0.join("out-trav");
-    let (status, _, v) = post_json(
-        &app3,
-        &cookie3,
-        &csrf3,
-        "/api/setup/step/5",
-        json!({"target_dir": target3.to_str().unwrap()}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
-    assert_eq!(v["code"], "invalid_catalog_id");
-    assert!(!target3.exists());
+    let err = sunrise_panel::mods::PinnedCatalog::load_from_str(&raw.to_string()).unwrap_err();
+    assert!(err.message.contains("unsafe"), "{err:?}");
+    assert!(!dir3.0.join("out-trav").exists());
 }
 
 #[tokio::test]

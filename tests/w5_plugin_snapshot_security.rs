@@ -83,8 +83,12 @@ fn w5_catalog_lists_all_43_plugins_and_new_snapshot_plugins() {
         .filter(|p| p.panel_snapshot)
         .map(|p| p.id)
         .collect();
-    assert_eq!(snapshots.len(), 20);
+    assert_eq!(snapshots.len(), 24);
     for id in [
+        "sunrise-backups",
+        "sunrise-moderation",
+        "sunrise-watchtower",
+        "sunrise-spark",
         "sunrise-tickets",
         "sunrise-clans",
         "sunrise-jobs",

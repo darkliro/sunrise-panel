@@ -126,6 +126,8 @@ pub struct BackupRecord {
     pub created_at_ms: u64,
     pub status: String,
     pub restored_at_ms: Option<u64>,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -487,6 +489,8 @@ pub fn action_kind_name(kind: ActionKind) -> &'static str {
         ActionKind::BackupCreate => "backup_create",
         ActionKind::BackupRestore => "backup_restore",
         ActionKind::BackupDelete => "backup_delete",
+        ActionKind::BackupPin => "backup_pin",
+        ActionKind::BackupUnpin => "backup_unpin",
         ActionKind::CronUpsert => "cron_upsert",
         ActionKind::CronDelete => "cron_delete",
         ActionKind::CronRunNow => "cron_run_now",
@@ -619,7 +623,9 @@ pub fn step_up_resource_for_input(input: &ActionInput) -> String {
         ActionInput::FileRename { path, new_path } => format!("{path}->{new_path}"),
         ActionInput::BackupCreate { server_id, .. } => server_id.clone(),
         ActionInput::BackupRestore { backup_id, .. }
-        | ActionInput::BackupDelete { backup_id, .. } => backup_id.clone(),
+        | ActionInput::BackupDelete { backup_id, .. }
+        | ActionInput::BackupPin { backup_id, .. }
+        | ActionInput::BackupUnpin { backup_id, .. } => backup_id.clone(),
         ActionInput::CronUpsert { job_id, name, .. } => {
             job_id.clone().unwrap_or_else(|| name.clone())
         }
@@ -732,6 +738,8 @@ pub fn step_up_server_id(request: &ActionRequest) -> String {
         | ActionInput::BackupCreate { server_id, .. }
         | ActionInput::BackupRestore { server_id, .. }
         | ActionInput::BackupDelete { server_id, .. }
+        | ActionInput::BackupPin { server_id, .. }
+        | ActionInput::BackupUnpin { server_id, .. }
         | ActionInput::ConfigApply { server_id, .. }
         | ActionInput::ConfigUndo { server_id, .. }
         | ActionInput::PermissionTreeApply { server_id, .. }
@@ -2783,6 +2791,14 @@ impl MutationEngine {
                 server_id,
                 backup_id,
             } => self.prepare_backup_delete(request, server_id, backup_id, target_scope, now),
+            ActionInput::BackupPin {
+                server_id,
+                backup_id,
+            } => self.prepare_backup_pin(request, server_id, backup_id, true, target_scope, now),
+            ActionInput::BackupUnpin {
+                server_id,
+                backup_id,
+            } => self.prepare_backup_pin(request, server_id, backup_id, false, target_scope, now),
             ActionInput::AnnouncementSend { scope, message } => {
                 self.prepare_announcement(request, scope, message, principal, now)
             }
@@ -5029,6 +5045,7 @@ impl MutationEngine {
                 created_at_ms: now,
                 status: "available".into(),
                 restored_at_ms: None,
+                pinned: false,
             };
             backup_id = Some(id.clone());
             mutations.push(StateMutation::WriteBackupArchive {
@@ -5136,6 +5153,7 @@ impl MutationEngine {
             created_at_ms: now,
             status: "available".into(),
             restored_at_ms: None,
+            pinned: false,
         };
         let after_json = serde_json::to_string(&record).unwrap_or_default();
         let result = json!({
@@ -5318,6 +5336,13 @@ impl MutationEngine {
                 "backup not found",
             ));
         }
+        if backup.pinned {
+            return Err(MutationError::new(
+                409,
+                ErrorCode::Conflict,
+                "pinned backup must be unpinned before deletion",
+            ));
+        }
         let key = format!("backups:{server_id}");
         let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
         let before_json = serde_json::to_string(backup).unwrap_or_default();
@@ -5342,6 +5367,64 @@ impl MutationEngine {
             ],
             diff_before: before_json,
             diff_after: "{}".into(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_backup_pin(
+        &self,
+        request: &ActionRequest,
+        server_id: &str,
+        backup_id: &str,
+        pinned: bool,
+        target_scope: &TargetScope,
+        _now: u64,
+    ) -> Result<PreparedAction, MutationError> {
+        if let TargetScope::Server { server_id: s, .. } = target_scope
+            && s != server_id
+        {
+            return Err(MutationError::invalid("target scope mismatch"));
+        }
+        let Some(backup) = self.backups.get(backup_id) else {
+            return Err(MutationError::new(
+                404,
+                ErrorCode::NotFound,
+                "backup not found",
+            ));
+        };
+        if backup.server_id != server_id {
+            return Err(MutationError::new(
+                404,
+                ErrorCode::NotFound,
+                "backup not found",
+            ));
+        }
+        let key = format!("backups:{server_id}");
+        let new_revision = next_revision(&self.revisions, &key, request.expected_revision)?;
+        let before_json = serde_json::to_string(backup).unwrap_or_default();
+        let mut updated = backup.clone();
+        updated.pinned = pinned;
+        let after_json = serde_json::to_string(&updated).unwrap_or_default();
+        let result = json!({
+            "server_id": server_id,
+            "backup_id": backup_id,
+            "pinned": pinned,
+            "revision": new_revision,
+        });
+        Ok(PreparedAction {
+            before_sha: sha256_hex(before_json.as_bytes()),
+            after_sha: sha256_hex(after_json.as_bytes()),
+            new_revision,
+            result,
+            mutations: vec![
+                StateMutation::SetRevision {
+                    key,
+                    revision: new_revision,
+                },
+                StateMutation::PutBackup { backup: updated },
+            ],
+            diff_before: before_json,
+            diff_after: after_json,
         })
     }
 
@@ -8991,7 +9074,9 @@ fn resolve_request_scope(
         | ActionInput::CronRunNow { .. }
         | ActionInput::BackupCreate { .. }
         | ActionInput::BackupRestore { .. }
-        | ActionInput::BackupDelete { .. } => match &request.target {
+        | ActionInput::BackupDelete { .. }
+        | ActionInput::BackupPin { .. }
+        | ActionInput::BackupUnpin { .. } => match &request.target {
             ActionTarget::Server { server_id } => Ok(TargetScope::Server {
                 server_id: server_id.clone(),
                 node_id: resolve_node(server_id),
@@ -9343,10 +9428,14 @@ impl AppState {
         let backup_lock_key = match request.kind {
             crate::wire::ActionKind::BackupCreate
             | crate::wire::ActionKind::BackupRestore
-            | crate::wire::ActionKind::BackupDelete => match &request.input {
+            | crate::wire::ActionKind::BackupDelete
+            | crate::wire::ActionKind::BackupPin
+            | crate::wire::ActionKind::BackupUnpin => match &request.input {
                 crate::wire::ActionInput::BackupCreate { server_id, .. }
                 | crate::wire::ActionInput::BackupRestore { server_id, .. }
-                | crate::wire::ActionInput::BackupDelete { server_id, .. } => {
+                | crate::wire::ActionInput::BackupDelete { server_id, .. }
+                | crate::wire::ActionInput::BackupPin { server_id, .. }
+                | crate::wire::ActionInput::BackupUnpin { server_id, .. } => {
                     Some(server_id.clone())
                 }
                 _ => None,

@@ -1,4 +1,4 @@
-//! Bounded, fail-closed plugin snapshot ingestion for the 20 snapshot-capable plugins.
+//! Bounded, fail-closed plugin snapshot ingestion for the 24 snapshot-capable plugins.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -500,7 +500,32 @@ struct TicketsSnapshot {
     low_tickets: usize,
     total_comments: u64,
     reopened_tickets: usize,
+    #[serde(default)]
+    tickets: Vec<TicketEntrySnapshot>,
     revision: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TicketEntrySnapshot {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    player_id: String,
+    #[serde(default)]
+    subject: String,
+    #[serde(default)]
+    priority: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    assigned_to: String,
+    #[serde(default)]
+    comments: usize,
+    #[serde(default)]
+    created_at_ms: u64,
+    #[serde(default)]
+    updated_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -515,7 +540,51 @@ struct WebmapSnapshot {
     players_visible: usize,
     total_tile_marks: u64,
     total_dirty_flushes: u64,
+    #[serde(default)]
+    link: Option<String>,
+    #[serde(default)]
+    tile_details: Vec<WebmapTileSnapshot>,
+    #[serde(default)]
+    marker_details: Vec<WebmapMarkerSnapshot>,
     revision: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WebmapTileSnapshot {
+    #[serde(default)]
+    world: String,
+    #[serde(default)]
+    x: i32,
+    #[serde(default)]
+    z: i32,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    dirty: bool,
+    #[serde(default)]
+    updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WebmapMarkerSnapshot {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    world: String,
+    #[serde(default)]
+    x: f64,
+    #[serde(default)]
+    y: f64,
+    #[serde(default)]
+    z: f64,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    visible: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -532,7 +601,49 @@ struct AnticheatSnapshot {
     bans_issued: u64,
     alerts_enabled: bool,
     pending_alerts: usize,
+    #[serde(default)]
+    alerts: Vec<AnticheatAlertSnapshot>,
+    #[serde(default)]
+    profiles: Vec<AnticheatProfileSnapshot>,
     revision: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AnticheatAlertSnapshot {
+    #[serde(default)]
+    alert_id: String,
+    #[serde(default)]
+    player_id: String,
+    #[serde(default)]
+    check: String,
+    #[serde(default)]
+    severity: String,
+    #[serde(default)]
+    detail: String,
+    #[serde(default)]
+    violations: u32,
+    #[serde(default)]
+    created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AnticheatProfileSnapshot {
+    #[serde(default)]
+    player_id: String,
+    #[serde(default)]
+    violations: u64,
+    #[serde(default)]
+    vl: f64,
+    #[serde(default)]
+    movements: u64,
+    #[serde(default)]
+    combats: u64,
+    #[serde(default)]
+    last_violation_at_ms: u64,
+    #[serde(default)]
+    status: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -545,6 +656,197 @@ struct CustomItemsSnapshot {
     pack_files: usize,
     pack_digest: String,
     total_reloads: u64,
+    revision: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BackupEntrySnapshot {
+    #[serde(default)]
+    backup_id: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    created_at_ms: u64,
+    #[serde(default)]
+    size_bytes: u64,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    manifest_sha256: String,
+    #[serde(default)]
+    restored_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BackupsSnapshot {
+    plugin: String,
+    #[serde(default)]
+    total_backups: usize,
+    #[serde(default)]
+    pinned_backups: usize,
+    #[serde(default)]
+    available_backups: usize,
+    #[serde(default)]
+    restored_backups: usize,
+    #[serde(default)]
+    failed_backups: usize,
+    #[serde(default)]
+    total_size_bytes: u64,
+    #[serde(default)]
+    last_backup_at_ms: u64,
+    #[serde(default)]
+    backups: Vec<BackupEntrySnapshot>,
+    #[serde(default)]
+    revision: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ModerationEntrySnapshot {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    player_id: String,
+    #[serde(default)]
+    op: String,
+    #[serde(default)]
+    duration_secs: Option<u32>,
+    #[serde(default)]
+    created_at_ms: u64,
+    #[serde(default)]
+    expires_at_ms: Option<u64>,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    actor_id: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ModerationSnapshot {
+    plugin: String,
+    #[serde(default)]
+    active_bans: usize,
+    #[serde(default)]
+    active_mutes: usize,
+    #[serde(default)]
+    total_bans: u64,
+    #[serde(default)]
+    total_tempbans: u64,
+    #[serde(default)]
+    total_mutes: u64,
+    #[serde(default)]
+    total_warns: u64,
+    #[serde(default)]
+    total_kicks: u64,
+    #[serde(default)]
+    bans: Vec<ModerationEntrySnapshot>,
+    #[serde(default)]
+    mutes: Vec<ModerationEntrySnapshot>,
+    #[serde(default)]
+    history: Vec<ModerationEntrySnapshot>,
+    #[serde(default)]
+    revision: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WatchtowerHealthEntry {
+    #[serde(default)]
+    plugin_id: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    ticks_missed: u64,
+    #[serde(default)]
+    last_check_at_ms: u64,
+    #[serde(default)]
+    detail: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WatchtowerEventSnapshot {
+    #[serde(default)]
+    event_id: String,
+    #[serde(default)]
+    plugin_id: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    severity: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    ts_ms: u64,
+    #[serde(default)]
+    acknowledged: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WatchtowerSnapshot {
+    plugin: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    monitored_plugins: usize,
+    #[serde(default)]
+    healthy_plugins: usize,
+    #[serde(default)]
+    degraded_plugins: usize,
+    #[serde(default)]
+    event_count: u64,
+    #[serde(default)]
+    last_check_at_ms: u64,
+    #[serde(default)]
+    health: Vec<WatchtowerHealthEntry>,
+    #[serde(default)]
+    events: Vec<WatchtowerEventSnapshot>,
+    #[serde(default)]
+    revision: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SparkProviderSnapshot {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    samples: u64,
+    #[serde(default)]
+    share: f64,
+    #[serde(default)]
+    mspt: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SparkSnapshot {
+    plugin: String,
+    #[serde(default)]
+    tps: f64,
+    #[serde(default)]
+    mspt_avg: f64,
+    #[serde(default)]
+    mspt_p95: f64,
+    #[serde(default)]
+    mspt_max: f64,
+    #[serde(default)]
+    players_online: usize,
+    #[serde(default)]
+    uptime_ms: u64,
+    #[serde(default)]
+    profiler_running: bool,
+    #[serde(default)]
+    profiler_samples: u64,
+    #[serde(default)]
+    profiler_top: Vec<SparkProviderSnapshot>,
+    #[serde(default)]
     revision: u64,
 }
 
@@ -579,6 +881,10 @@ fn typed_payload(plugin_id: &str, value: &Value) -> Result<Value, SnapshotError>
         "sunrise-webmap" => parse!(WebmapSnapshot),
         "sunrise-anticheat" => parse!(AnticheatSnapshot),
         "sunrise-customitems" => parse!(CustomItemsSnapshot),
+        "sunrise-backups" => parse!(BackupsSnapshot),
+        "sunrise-moderation" => parse!(ModerationSnapshot),
+        "sunrise-watchtower" => parse!(WatchtowerSnapshot),
+        "sunrise-spark" => parse!(SparkSnapshot),
         _ => return Err(SnapshotError::invalid("unsupported snapshot plugin")),
     })
 }

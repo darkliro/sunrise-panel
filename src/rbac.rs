@@ -503,9 +503,11 @@ pub fn action_permission(kind: ActionKind) -> Option<Permission> {
             Permission::PanelFilesWrite
         }
         ActionKind::FileDelete => Permission::PanelFilesDelete,
-        ActionKind::BackupCreate | ActionKind::BackupRestore | ActionKind::BackupDelete => {
-            Permission::PanelBackupExecute
-        }
+        ActionKind::BackupCreate
+        | ActionKind::BackupRestore
+        | ActionKind::BackupDelete
+        | ActionKind::BackupPin
+        | ActionKind::BackupUnpin => Permission::PanelBackupExecute,
         ActionKind::CronUpsert | ActionKind::CronDelete | ActionKind::CronRunNow => {
             Permission::PanelCronManage
         }
@@ -604,7 +606,9 @@ pub fn base_action_policy(kind: ActionKind) -> ActionPolicy {
         | ActionKind::FileDelete
         | ActionKind::FileRename
         | ActionKind::FileUploadCommit => (DangerLevel::Destructive, true, true),
-        ActionKind::BackupCreate => (DangerLevel::Low, false, false),
+        ActionKind::BackupCreate | ActionKind::BackupPin | ActionKind::BackupUnpin => {
+            (DangerLevel::Low, false, false)
+        }
         ActionKind::BackupRestore | ActionKind::BackupDelete => {
             (DangerLevel::Destructive, true, true)
         }

@@ -211,7 +211,12 @@ pub struct CatalogEntryView {
     pub version: String,
     pub sha256: String,
     pub api: String,
+    pub category: String,
+    pub categories: Vec<String>,
+    pub description: String,
+    pub panel_snapshot: bool,
     pub installed: bool,
+    pub installed_servers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -559,6 +564,8 @@ struct CatalogPluginRaw {
     #[serde(default)]
     categories: Vec<String>,
     #[serde(default)]
+    description: String,
+    #[serde(default)]
     panel_snapshot: bool,
 }
 
@@ -586,6 +593,7 @@ pub struct CatalogPlugin {
     pub official: bool,
     pub category: String,
     pub categories: Vec<String>,
+    pub description: String,
     pub panel_snapshot: bool,
 }
 
@@ -928,6 +936,7 @@ impl PinnedCatalog {
                     categories: meta
                         .map(|m| m.categories.iter().map(|c| (*c).to_string()).collect())
                         .unwrap_or_default(),
+                    description: meta.map(|m| m.description.to_string()).unwrap_or_default(),
                     panel_snapshot: meta.is_some_and(|m| m.panel_snapshot),
                 }
             })
@@ -951,7 +960,8 @@ impl PinnedCatalog {
             if id.is_empty() {
                 return Err(ModsError::invalid("catalog plugin id is empty"));
             }
-            let canonical = canonical_mod_id(&id);
+            let canonical = validate_mod_id(&id)
+                .map_err(|_| ModsError::invalid(format!("catalog plugin id is unsafe: {id}")))?;
             if !seen.insert(canonical.clone()) {
                 return Err(ModsError::invalid(format!(
                     "duplicate catalog plugin id: {id}"
@@ -962,6 +972,30 @@ impl PinnedCatalog {
                     "catalog plugin {id} has invalid sha256"
                 )));
             }
+            let meta = crate::plugin_catalog::lookup(&id);
+            let category = if p.category.trim().is_empty() {
+                meta.map(|m| m.category.to_string()).unwrap_or_default()
+            } else {
+                p.category.trim().to_string()
+            };
+            let categories = if p.categories.is_empty() {
+                meta.map(|m| m.categories.iter().map(|c| (*c).to_string()).collect())
+                    .unwrap_or_else(|| {
+                        if category.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![category.clone()]
+                        }
+                    })
+            } else {
+                p.categories
+            };
+            let description = if p.description.trim().is_empty() {
+                meta.map(|m| m.description.to_string()).unwrap_or_default()
+            } else {
+                p.description.trim().to_string()
+            };
+            let panel_snapshot = p.panel_snapshot || meta.is_some_and(|m| m.panel_snapshot);
             plugins.push(CatalogPlugin {
                 id,
                 canonical_id: canonical,
@@ -987,9 +1021,10 @@ impl PinnedCatalog {
                 download_url: None,
                 mod_id: None,
                 official: false,
-                category: p.category,
-                categories: p.categories,
-                panel_snapshot: p.panel_snapshot,
+                category,
+                categories,
+                description,
+                panel_snapshot,
             });
         }
         Ok(Self {
@@ -1215,14 +1250,28 @@ impl ModsManager {
         self.catalog
             .plugins
             .iter()
-            .map(|p| CatalogEntryView {
-                id: p.id.clone(),
-                canonical_id: p.canonical_id.clone(),
-                name: p.name.clone(),
-                version: p.version.clone(),
-                sha256: p.sha256.clone(),
-                api: p.api.clone(),
-                installed: installed.contains(&p.canonical_id),
+            .map(|p| {
+                let mut installed_servers: Vec<String> = self
+                    .servers
+                    .iter()
+                    .filter(|(_, s)| s.mods.contains_key(&p.canonical_id))
+                    .map(|(sid, _)| sid.clone())
+                    .collect();
+                installed_servers.sort();
+                CatalogEntryView {
+                    id: p.id.clone(),
+                    canonical_id: p.canonical_id.clone(),
+                    name: p.name.clone(),
+                    version: p.version.clone(),
+                    sha256: p.sha256.clone(),
+                    api: p.api.clone(),
+                    category: p.category.clone(),
+                    categories: p.categories.clone(),
+                    description: p.description.clone(),
+                    panel_snapshot: p.panel_snapshot,
+                    installed: installed.contains(&p.canonical_id),
+                    installed_servers,
+                }
             })
             .collect()
     }
@@ -1279,30 +1328,67 @@ impl ModsManager {
             }
             return Ok(bytes.to_vec());
         }
+        let safe_id = validate_mod_id(&plugin.id)?;
+        let safe_version = if plugin.version.trim().is_empty() {
+            "0".to_string()
+        } else {
+            validate_mod_id(&plugin.version)?
+        };
         let dir = self.cache_dir();
+        match fs::symlink_metadata(&dir) {
+            Ok(md) if md.file_type().is_symlink() || !md.is_dir() => {
+                return Err(ModsError::conflict(
+                    "mod cache directory must be a real directory",
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                fs::create_dir_all(&dir).map_err(|e| ModsError::internal(e.to_string()))?;
+            }
+        }
+        let canonical_dir =
+            fs::canonicalize(&dir).map_err(|e| ModsError::internal(e.to_string()))?;
         let candidates = [
             format!("{}.smod", requested_sha.to_ascii_lowercase()),
-            format!("{}.smod", plugin.id),
-            format!("{}-{}.smod", plugin.id, plugin.version),
+            format!("{}.smod", safe_id),
+            format!("{}-{}.smod", safe_id, safe_version),
             format!("{}.smod", plugin.canonical_id),
-            format!("{}-{}.smod", plugin.canonical_id, plugin.version),
+            format!("{}-{}.smod", plugin.canonical_id, safe_version),
         ];
         for name in &candidates {
-            let path = dir.join(name);
-            if path.is_file() {
-                let meta = fs::metadata(&path).map_err(|e| ModsError::internal(e.to_string()))?;
-                if meta.len() > archive::MAX_COMPRESSED_BYTES {
-                    return Err(ModsError::too_large(
-                        "catalog artifact exceeds compressed cap",
-                    ));
-                }
-                let bytes = fs::read(&path).map_err(|e| ModsError::internal(e.to_string()))?;
-                let actual = sha256_hex(&bytes);
-                if actual != requested_sha.to_ascii_lowercase() {
-                    return Err(ModsError::invalid("catalog artifact sha256 mismatch"));
-                }
-                return Ok(bytes);
+            if name.contains('/') || name.contains('\\') || name.contains("..") {
+                return Err(ModsError::invalid("unsafe catalog artifact cache name"));
             }
+            let path = dir.join(name);
+            let Ok(md) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if md.file_type().is_symlink() || !md.file_type().is_file() {
+                return Err(ModsError::conflict(
+                    "catalog artifact cache entry must be a regular file",
+                ));
+            }
+            let canonical_path =
+                fs::canonicalize(&path).map_err(|e| ModsError::internal(e.to_string()))?;
+            if !canonical_path.starts_with(&canonical_dir) {
+                return Err(ModsError::invalid(
+                    "catalog artifact escaped the mod cache directory",
+                ));
+            }
+            let meta =
+                fs::metadata(&canonical_path).map_err(|e| ModsError::internal(e.to_string()))?;
+            if meta.len() > archive::MAX_COMPRESSED_BYTES {
+                return Err(ModsError::too_large(
+                    "catalog artifact exceeds compressed cap",
+                ));
+            }
+            let bytes =
+                fs::read(&canonical_path).map_err(|e| ModsError::internal(e.to_string()))?;
+            let actual = sha256_hex(&bytes);
+            if actual != requested_sha.to_ascii_lowercase() {
+                return Err(ModsError::invalid("catalog artifact sha256 mismatch"));
+            }
+            return Ok(bytes);
         }
         Err(ModsError::not_found(
             "catalog artifact bytes not available in local mod cache",

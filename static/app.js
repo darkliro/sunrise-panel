@@ -335,7 +335,9 @@
       case "file_rename": return String(input.path || "") + "->" + String(input.new_path || "");
       case "backup_create": return String(input.server_id || "");
       case "backup_restore":
-      case "backup_delete": return String(input.backup_id || "");
+      case "backup_delete":
+      case "backup_pin":
+      case "backup_unpin": return String(input.backup_id || "");
       case "cron_upsert": return String(input.job_id || input.name || "");
       case "cron_delete":
       case "cron_run_now": return String(input.job_id || "");

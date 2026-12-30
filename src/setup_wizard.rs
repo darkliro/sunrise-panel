@@ -4982,6 +4982,7 @@ pub fn merge_official_catalog(catalog: &mut PinnedCatalog, official: &OfficialCa
             official: true,
             category: project.categories.first().cloned().unwrap_or_default(),
             categories: project.categories.clone(),
+            description: project.summary.clone(),
             panel_snapshot: false,
         });
     }
