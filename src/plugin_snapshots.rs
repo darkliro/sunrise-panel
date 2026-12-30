@@ -1,4 +1,4 @@
-//! Bounded, fail-closed plugin snapshot ingestion for the 17 gameplay/social plugins.
+//! Bounded, fail-closed plugin snapshot ingestion for the 20 snapshot-capable plugins.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -503,6 +503,51 @@ struct TicketsSnapshot {
     revision: u64,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WebmapSnapshot {
+    plugin: String,
+    worlds: usize,
+    tiles: usize,
+    dirty_tiles: usize,
+    markers: usize,
+    players_total: usize,
+    players_visible: usize,
+    total_tile_marks: u64,
+    total_dirty_flushes: u64,
+    revision: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AnticheatSnapshot {
+    plugin: String,
+    monitored_players: usize,
+    total_violations: u64,
+    movement_violations: u64,
+    combat_violations: u64,
+    total_decays: u64,
+    warnings_issued: u64,
+    kicks_issued: u64,
+    bans_issued: u64,
+    alerts_enabled: bool,
+    pending_alerts: usize,
+    revision: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CustomItemsSnapshot {
+    plugin: String,
+    items: usize,
+    blocks: usize,
+    recipes: usize,
+    pack_files: usize,
+    pack_digest: String,
+    total_reloads: u64,
+    revision: u64,
+}
+
 fn typed_payload(plugin_id: &str, value: &Value) -> Result<Value, SnapshotError> {
     macro_rules! parse {
         ($ty:ty) => {{
@@ -531,6 +576,9 @@ fn typed_payload(plugin_id: &str, value: &Value) -> Result<Value, SnapshotError>
         "sunrise-holograms" => parse!(HologramsSnapshot),
         "sunrise-npcs" => parse!(NpcsSnapshot),
         "sunrise-tickets" => parse!(TicketsSnapshot),
+        "sunrise-webmap" => parse!(WebmapSnapshot),
+        "sunrise-anticheat" => parse!(AnticheatSnapshot),
+        "sunrise-customitems" => parse!(CustomItemsSnapshot),
         _ => return Err(SnapshotError::invalid("unsupported snapshot plugin")),
     })
 }

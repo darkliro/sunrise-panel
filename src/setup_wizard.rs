@@ -2400,7 +2400,7 @@ async fn step2_handler(
             let Some(id) = canonical_index.get(&canonical) else {
                 return Err(WizardError::bad_request(
                     "unknown_plugin",
-                    format!("plugin {raw} is not in the pinned 40-plugin catalog"),
+                    format!("plugin {raw} is not in the pinned 43-plugin catalog"),
                 ));
             };
             selected.insert(id.clone());

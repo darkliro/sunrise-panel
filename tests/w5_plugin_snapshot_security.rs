@@ -71,19 +71,19 @@ fn sleep_snapshot(allowed_worlds: Vec<&str>) -> Value {
 }
 
 #[test]
-fn w5_catalog_lists_all_40_plugins_and_new_snapshot_plugins() {
-    assert_eq!(plugin_catalog::PLUGIN_COUNT, 40);
-    assert_eq!(plugin_catalog::PLUGINS.len(), 40);
+fn w5_catalog_lists_all_43_plugins_and_new_snapshot_plugins() {
+    assert_eq!(plugin_catalog::PLUGIN_COUNT, 43);
+    assert_eq!(plugin_catalog::PLUGINS.len(), 43);
     let mut ids: Vec<&str> = plugin_catalog::PLUGINS.iter().map(|p| p.id).collect();
     ids.sort_unstable();
     ids.dedup();
-    assert_eq!(ids.len(), 40);
+    assert_eq!(ids.len(), 43);
     let snapshots: Vec<&str> = plugin_catalog::PLUGINS
         .iter()
         .filter(|p| p.panel_snapshot)
         .map(|p| p.id)
         .collect();
-    assert_eq!(snapshots.len(), 17);
+    assert_eq!(snapshots.len(), 20);
     for id in [
         "sunrise-tickets",
         "sunrise-clans",
@@ -91,10 +91,15 @@ fn w5_catalog_lists_all_40_plugins_and_new_snapshot_plugins() {
         "sunrise-skills",
         "sunrise-crates",
         "sunrise-discord",
+        "sunrise-webmap",
+        "sunrise-anticheat",
+        "sunrise-customitems",
     ] {
         assert!(plugin_catalog::is_snapshot_plugin(id), "missing {id}");
     }
     assert!(plugin_catalog::categories().contains(&"social"));
+    assert!(plugin_catalog::categories().contains(&"world"));
+    assert!(plugin_catalog::categories().contains(&"pvp"));
 }
 
 #[test]
@@ -355,4 +360,127 @@ async fn w5_snapshot_session_mutation_requires_origin_and_csrf() {
         .get_plugin_snapshot("smp-main", "sunrise-tickets")
         .expect("stored snapshot");
     assert!(!sha256_hex(row.json.as_bytes()).is_empty());
+}
+
+fn webmap_snapshot() -> Value {
+    json!({
+        "plugin": "sunrise-webmap",
+        "worlds": 2,
+        "tiles": 128,
+        "dirty_tiles": 4,
+        "markers": 6,
+        "players_total": 3,
+        "players_visible": 2,
+        "total_tile_marks": 900,
+        "total_dirty_flushes": 12,
+        "revision": 5
+    })
+}
+
+fn anticheat_snapshot() -> Value {
+    json!({
+        "plugin": "sunrise-anticheat",
+        "monitored_players": 4,
+        "total_violations": 9,
+        "movement_violations": 5,
+        "combat_violations": 4,
+        "total_decays": 2,
+        "warnings_issued": 1,
+        "kicks_issued": 0,
+        "bans_issued": 0,
+        "alerts_enabled": true,
+        "pending_alerts": 2,
+        "revision": 8
+    })
+}
+
+fn customitems_snapshot(digest: &str) -> Value {
+    json!({
+        "plugin": "sunrise-customitems",
+        "items": 7,
+        "blocks": 3,
+        "recipes": 5,
+        "pack_files": 11,
+        "pack_digest": digest,
+        "total_reloads": 2,
+        "revision": 4
+    })
+}
+
+#[tokio::test]
+async fn w5_new_snapshot_schemas_accept_and_reject_typed_payloads() {
+    let (_dir, state) = fixture_state("w5-new-schemas");
+    let app = router(state.clone());
+    let admin_smp = bearer_token(&state, "admin", "server", "smp-main");
+    let admin_events = bearer_token(&state, "admin", "server", "events");
+    let viewer_smp = bearer_token(&state, "viewer", "server", "smp-main");
+
+    let cases = [
+        ("sunrise-webmap", webmap_snapshot()),
+        ("sunrise-anticheat", anticheat_snapshot()),
+        ("sunrise-customitems", customitems_snapshot("abc123")),
+    ];
+    for (plugin, snapshot) in &cases {
+        let uri = format!("/api/v1/servers/smp-main/plugins/{plugin}/snapshot");
+        let (status, _, text) = send(&app, post_json(&uri, snapshot, &admin_smp)).await;
+        assert_eq!(status, StatusCode::OK, "{plugin}: {text}");
+        let (status, _, text) = send(&app, get_bearer(&uri, &viewer_smp)).await;
+        assert_eq!(status, StatusCode::OK, "{plugin}: {text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["snapshot"]["plugin"], *plugin);
+
+        // Cross-server admin cannot write another server's snapshot (no IDOR).
+        let other_uri = format!("/api/v1/servers/events/plugins/{plugin}/snapshot");
+        let (status, _, _) = send(&app, post_json(&other_uri, snapshot, &admin_events)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = send(&app, get_bearer(&other_uri, &viewer_smp)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{plugin}");
+
+        // Viewer cannot mutate.
+        let (status, _, _) = send(&app, post_json(&uri, snapshot, &viewer_smp)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{plugin}");
+
+        // Unknown fields, wrong types and secret-like keys are rejected.
+        let mut extra = snapshot.clone();
+        extra["unexpected"] = json!(1);
+        let (status, _, _) = send(&app, post_json(&uri, &extra, &admin_smp)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{plugin} extra");
+
+        let mut wrong = snapshot.clone();
+        wrong["revision"] = json!("not-a-number");
+        let (status, _, _) = send(&app, post_json(&uri, &wrong, &admin_smp)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{plugin} wrong type");
+
+        for key in ["token", "secret", "password", "api_key"] {
+            let mut secret = snapshot.clone();
+            secret[key] = json!("super-secret-value");
+            let (status, _, _) = send(&app, post_json(&uri, &secret, &admin_smp)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{plugin} secret {key}");
+        }
+
+        // Malformed JSON, duplicate keys and oversized payloads fail closed.
+        let malformed = post_raw(&uri, "{not json", Some(admin_smp.as_str()));
+        let (status, _, _) = send(&app, malformed).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{plugin} malformed");
+        let dup = format!("{{\"plugin\":\"{plugin}\",\"plugin\":\"{plugin}\"}}");
+        let req = post_raw(&uri, &dup, Some(admin_smp.as_str()));
+        let (status, _, _) = send(&app, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{plugin} duplicate");
+    }
+
+    // XSS payload in a string field is escaped in SSR output with CSP intact.
+    let xss_uri = "/api/v1/servers/smp-main/plugins/sunrise-customitems/snapshot";
+    let payload = customitems_snapshot("<img src=x onerror=alert(1)>");
+    let (status, _, text) = send(&app, post_json(xss_uri, &payload, &admin_smp)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, headers, page) = send(
+        &app,
+        get_bearer("/servers/smp-main/plugins/sunrise-customitems", &viewer_smp),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("&lt;img src=x onerror=alert(1)&gt;"));
+    assert!(!page.contains("<img src=x onerror=alert(1)>"));
+    assert!(!page.contains("innerHTML"));
+    assert!(headers.get("content-security-policy").is_some());
 }

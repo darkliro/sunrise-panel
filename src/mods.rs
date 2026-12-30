@@ -601,7 +601,7 @@ pub struct PinnedCatalog {
     pub plugins: Vec<CatalogPlugin>,
 }
 
-const BUILTIN_CATALOG: [(&str, &str, &str, &str, &str); 40] = [
+const BUILTIN_CATALOG: [(&str, &str, &str, &str, &str); 43] = [
     (
         "sunrise-coreprotect",
         "Sunrise CoreProtect",
@@ -880,6 +880,27 @@ const BUILTIN_CATALOG: [(&str, &str, &str, &str, &str); 40] = [
         "Sunrise Tickets",
         "0.1.0",
         "a25b802e30b7578c43f161bd8066c2a490711fc3e3026a2fcf6201bf8dfaca33",
+        "0.2",
+    ),
+    (
+        "sunrise-webmap",
+        "Sunrise Webmap",
+        "0.1.0",
+        "e0c6b62c4396f068296f0f2ba0ae4a20135df8725a485aa380c4299aaff7d00c",
+        "0.2",
+    ),
+    (
+        "sunrise-anticheat",
+        "Sunrise AntiCheat",
+        "0.1.0",
+        "ee7d842f9bb89ff306e1b5ae3001a30ed51e7a88242376e3020f6197085bb1f5",
+        "0.2",
+    ),
+    (
+        "sunrise-customitems",
+        "Sunrise CustomItems",
+        "0.1.0",
+        "b06f4832772b8c2470174d7522a10a07f9fd8520d4f0cf62b6ebc3f9aaf11330",
         "0.2",
     ),
 ];

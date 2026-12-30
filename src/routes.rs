@@ -4286,7 +4286,7 @@ async fn plugins_page(
         out
     };
     let content = format!(
-        "<header class=\"page-head\"><h1>40-plugin catalog</h1><p class=\"muted\">Pinned catalog SHA-256 availability matrix with categories, panel snapshot metadata and per-server .smod install state. Unknown/absent plugins are shown honestly.</p></header>\
+        "<header class=\"page-head\"><h1>43-plugin catalog</h1><p class=\"muted\">Pinned catalog SHA-256 availability matrix with categories, panel snapshot metadata and per-server .smod install state. Unknown/absent plugins are shown honestly.</p></header>\
 <section class=\"card\"><div class=\"card-head\"><h2>Pinned catalog</h2></div>\
 <form class=\"catalog-filter\" method=\"get\" action=\"/plugins\">\
 <input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"Search plugins\" aria-label=\"Search plugins\">\
@@ -4822,7 +4822,7 @@ fn catalog_browser_section(
     );
     let source_label = match source {
         CatalogSource::Live => "live index",
-        CatalogSource::Embedded => "embedded 40-plugin fallback",
+        CatalogSource::Embedded => "embedded 43-plugin fallback",
     };
     let mut category_options = String::from("<option value=\"\">All categories</option>");
     let selected_cat = query.category.as_deref().unwrap_or("");

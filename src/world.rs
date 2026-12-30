@@ -553,7 +553,7 @@ pub fn fixture_panels(server_id: &str, now_ms: u64) -> Vec<PanelDescriptor> {
     vec![tps_panel, audit_panel]
 }
 
-pub const PLUGIN_CATALOG: [(&str, &str); 40] = [
+pub const PLUGIN_CATALOG: [(&str, &str); 43] = [
     (
         "sunrise-coreprotect",
         "Clean-room block, container & entity logging with rollback, restore & preview, SDK 8.2 provenance and raw NBT (CoreProtect-compatible)",
@@ -713,5 +713,17 @@ pub const PLUGIN_CATALOG: [(&str, &str); 40] = [
     (
         "sunrise-tickets",
         "In-game support tickets with staff triage priority, status workflow and panel snapshot export",
+    ),
+    (
+        "sunrise-webmap",
+        "Per-world tile index, named markers, vanish-aware player pins and /webmap with panel export",
+    ),
+    (
+        "sunrise-anticheat",
+        "Deterministic movement and combat checks with VL decay, staff alerts, progressive actions and /ac",
+    ),
+    (
+        "sunrise-customitems",
+        "Namespaced custom item and block registry with recipes, deterministic pack manifest SHA-256 and /citem",
     ),
 ];

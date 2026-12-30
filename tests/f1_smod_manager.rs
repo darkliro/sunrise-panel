@@ -1048,8 +1048,8 @@ async fn f1_ssr_routes_plugins_and_mods_are_rbac_gated() {
 
     let (status, _, plugins) = send(&app, get_with_bearer("/plugins", &viewer_net)).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(plugins.contains("40-plugin catalog"));
-    assert_eq!(plugins.matches("<tr><td><code>sunrise-").count(), 40);
+    assert!(plugins.contains("43-plugin catalog"));
+    assert_eq!(plugins.matches("<tr><td><code>sunrise-").count(), 43);
     // Server-scoped viewer does not cover the network catalog.
     let (status, _, _) = send(&app, get_with_bearer("/plugins", &viewer_events)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);

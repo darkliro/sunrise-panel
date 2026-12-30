@@ -1,4 +1,4 @@
-//! Shared 40-plugin catalog metadata used by the panel and setup wizard.
+//! Shared 43-plugin catalog metadata used by the panel and setup wizard.
 
 #[derive(Debug, Clone, Copy)]
 pub struct PluginMetadata {
@@ -10,7 +10,7 @@ pub struct PluginMetadata {
     pub panel_snapshot: bool,
 }
 
-pub const PLUGIN_COUNT: usize = 40;
+pub const PLUGIN_COUNT: usize = 43;
 
 pub const PLUGINS: [PluginMetadata; PLUGIN_COUNT] = [
     PluginMetadata {
@@ -331,6 +331,30 @@ pub const PLUGINS: [PluginMetadata; PLUGIN_COUNT] = [
         category: "management",
         categories: &["management", "moderation"],
         description: "In-game support tickets with staff triage priority, status workflow and panel snapshot export",
+        panel_snapshot: true,
+    },
+    PluginMetadata {
+        id: "sunrise-webmap",
+        name: "Sunrise Webmap",
+        category: "world",
+        categories: &["world", "ui"],
+        description: "Per-world tile index, named markers, vanish-aware player pins and /webmap with panel export",
+        panel_snapshot: true,
+    },
+    PluginMetadata {
+        id: "sunrise-anticheat",
+        name: "Sunrise AntiCheat",
+        category: "moderation",
+        categories: &["moderation", "pvp"],
+        description: "Deterministic movement and combat checks with VL decay, staff alerts, progressive actions and /ac",
+        panel_snapshot: true,
+    },
+    PluginMetadata {
+        id: "sunrise-customitems",
+        name: "Sunrise CustomItems",
+        category: "gameplay",
+        categories: &["gameplay", "building"],
+        description: "Namespaced custom item and block registry with recipes, deterministic pack manifest SHA-256 and /citem",
         panel_snapshot: true,
     },
 ];

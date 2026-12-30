@@ -47,9 +47,9 @@ plugin ticks, chat, economy and world saves are unaffected.
 | `/servers/{server_id}/chunks/{cx}/{cz}` | **ChunkReport** breakdown reconciling with census totals |
 | `/servers/{server_id}/players/{player_id}` | **Player 360** + read-only **InventoryGrid** (inventory, ender chest, armor, modded 256-slot, offline snapshot with evidence SHA; zero edit controls) |
 | `/servers/{server_id}/panels`, `/panels`, `/panels/{panel_id}` | **Plugin Panels** viewer for `PanelDescriptor` snapshots (all 9 widget variants, validation status, quarantine diagnostics) |
-| `/servers/{server_id}/plugins/{plugin_id}` | **Plugin Snapshot** viewer for bounded validated snapshots of the 17 new gameplay/social plugins |
+| `/servers/{server_id}/plugins/{plugin_id}` | **Plugin Snapshot** viewer for bounded validated snapshots of the 20 snapshot-capable plugins |
 | `/audit`, `/audit/{event_id}` | **Audit Log** hash-chained timeline (+ chain verification status) |
-| `/plugins` | 40-plugin availability catalog with categories, panel-snapshot badges and search/filter |
+| `/plugins` | 43-plugin availability catalog with categories, panel-snapshot badges and search/filter |
 | `/api/v1/*`, `/api/v1/stream`, `/api/v1/servers/{id}/logs/stream` | JSON APIs and SSE streams (global metrics every 1 s, per-server log tail, max 8 concurrent SSE sessions) |
 | `/manifest.webmanifest`, `/sw.js`, `/static/*` | PWA shell only; service worker caches static assets, never API/authenticated data |
 
@@ -84,7 +84,7 @@ sunrise-panel setup [--bind 127.0.0.1:8137] [--output DIR] [--offline-catalog DI
 ### Guided setup wizard (`sunrise-panel setup` / `sunrise-setup`)
 
 A loopback-only (`127.0.0.1` / `[::1]`) five-step SSR + JSON wizard with no shell execution and
-`#![forbid(unsafe_code)]`: (1) profile & mode, (2) pinned 40-plugin catalog + Datapacks/Resource Packs toggles,
+`#![forbid(unsafe_code)]`: (1) profile & mode, (2) pinned 43-plugin catalog + Datapacks/Resource Packs toggles,
 (3) new world / validated map ZIP import / read-only Paper scan against the certified importers, (4)
 configuration + `panel.toml`, (5) deterministic atomic provisioning with rollback (no overwrite): sectioned
 `server.toml` (`[server]`, `[world]`, `[properties]`, `[engine]`) alongside lossless `server.properties`,
