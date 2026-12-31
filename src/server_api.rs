@@ -1,9 +1,11 @@
 //! Loopback-only client for a configured `sunrise-server` control API.
 //!
 //! The upstream origin is fixed by trusted `panel.toml` config to
-//! `http://127.0.0.1:<port>`; request paths are constrained to `/api/v1/*`,
-//! redirects are never followed, responses are bounded, and the bearer token
-//! loaded from `.sunrise/api.json` is never logged or exposed in errors.
+//! `http://127.0.0.1:<port>`, or auto-discovered from
+//! `<server_dir>/.sunrise/api.json` (strict loopback address only); request
+//! paths are constrained to `/api/v1/*`, redirects are never followed,
+//! responses are bounded, and the bearer token is never logged or exposed in
+//! errors.
 
 use std::fmt;
 use std::io::{Read, Write};
@@ -21,6 +23,7 @@ pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_HEADER_BYTES: usize = 32 * 1024;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_API_FILE_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct UpstreamResponse {
@@ -28,6 +31,32 @@ pub struct UpstreamResponse {
     pub content_type: Option<String>,
     pub body: Vec<u8>,
 }
+
+/// Parsed contents of `<server_dir>/.sunrise/api.json`.
+#[derive(Clone)]
+pub struct DiscoveredApi {
+    pub address: SocketAddr,
+    pub pid: u32,
+    pub token: String,
+}
+
+impl fmt::Debug for DiscoveredApi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscoveredApi")
+            .field("address", &self.address)
+            .field("pid", &self.pid)
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
+
+impl DiscoveredApi {
+    pub fn is_pid_alive(&self) -> bool {
+        pid_is_alive(self.pid)
+    }
+}
+
+pub type ApiDiscovery = DiscoveredApi;
 
 pub struct LoopbackClient {
     addr: SocketAddr,
@@ -48,13 +77,17 @@ impl fmt::Debug for LoopbackClient {
 }
 
 impl LoopbackClient {
+    /// Build a client from trusted server config. When `api_url` is absent,
+    /// fall back to the loopback address from `<dir>/.sunrise/api.json`; the
+    /// token still comes from `api_token_file` or the discovered JSON.
     pub fn from_server(server: &ServerConfig) -> Result<Self, String> {
-        let url = server
-            .api_url
-            .as_deref()
-            .ok_or_else(|| "server has no configured api_url".to_string())?;
-        let addr = parse_loopback_api_url(url)?;
         let token_file = server.api_token_file.as_deref().map(PathBuf::from);
+        let discovered = match server.api_url.as_deref() {
+            Some(url) => Some(parse_loopback_api_url(url)?),
+            None => discover_api(Path::new(&server.dir))?.map(|d| d.address),
+        };
+        let addr = discovered
+            .ok_or_else(|| "server has no configured api_url or .sunrise/api.json".to_string())?;
         let token = read_api_token(Path::new(&server.dir), token_file.as_deref())?;
         Ok(Self {
             addr,
@@ -62,6 +95,10 @@ impl LoopbackClient {
             timeout: IO_TIMEOUT,
             max_bytes: MAX_RESPONSE_BYTES,
         })
+    }
+
+    pub fn from_discovery(discovered: &DiscoveredApi) -> Result<Self, String> {
+        Self::from_loopback_token(discovered.address, discovered.token.clone())
     }
 
     pub fn from_loopback_token(addr: SocketAddr, token: String) -> Result<Self, String> {
@@ -262,9 +299,165 @@ fn validate_bearer_token(token: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Strictly parse the `127.0.0.1:<port>` authority used by `api.json`.
+pub fn parse_loopback_address(raw: &str) -> Result<SocketAddr, String> {
+    let rest = raw
+        .strip_prefix("127.0.0.1:")
+        .ok_or_else(|| "api address must be exactly 127.0.0.1:<port>".to_string())?;
+    if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+        return Err("api address must be exactly 127.0.0.1:<port>".into());
+    }
+    let port: u16 = rest
+        .parse()
+        .map_err(|_| "api address port must be 1..=65535".to_string())?;
+    if port == 0 {
+        return Err("api address port must be 1..=65535".into());
+    }
+    Ok(SocketAddr::from(([127, 0, 0, 1], port)))
+}
+
+/// Whether `pid` currently names a live (non-zombie) process.
+pub fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let proc_dir = Path::new("/proc").join(pid.to_string());
+        if !std::fs::metadata(&proc_dir).is_ok_and(|md| md.is_dir()) {
+            return false;
+        }
+        match std::fs::read_to_string(proc_dir.join("stat")) {
+            Ok(stat) => {
+                let state = stat
+                    .rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().next());
+                !matches!(state, Some("Z") | Some("X") | Some("x"))
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
+            Ok(()) | Err(nix::errno::Errno::EPERM) => true,
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+pub fn pid_alive(pid: u32) -> bool {
+    pid_is_alive(pid)
+}
+
+/// Parse `<server_dir>/.sunrise/api.json` securely. Returns `Ok(None)` when
+/// the file does not exist; rejects symlinks, directory escapes, non-regular
+/// or non-0600 files, non-loopback addresses and malformed tokens.
+pub fn discover_api(server_dir: &Path) -> Result<Option<DiscoveredApi>, String> {
+    if !server_dir.is_absolute() {
+        return Err("server dir must be absolute".into());
+    }
+    reject_symlink_components(server_dir)?;
+    let server_dir_canon = match std::fs::canonicalize(server_dir) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("canonicalize server dir: {e}")),
+    };
+    let path = server_dir_canon.join(".sunrise").join("api.json");
+    reject_symlink_components(&path)?;
+    let md = match std::fs::symlink_metadata(&path) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("api file not accessible: {e}")),
+    };
+    if md.file_type().is_symlink() || !md.is_file() {
+        return Err("refusing symlink or non-regular api file".into());
+    }
+    if md.len() > MAX_API_FILE_BYTES {
+        return Err("api file exceeds 64 KiB cap".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = md.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return Err(format!("api file mode must be 0600, found {mode:04o}"));
+        }
+    }
+    let canonical =
+        std::fs::canonicalize(&path).map_err(|e| format!("canonicalize api file: {e}"))?;
+    if !canonical.starts_with(&server_dir_canon) {
+        return Err("api file escapes server directory".into());
+    }
+    let raw = std::fs::read(&canonical).map_err(|e| format!("read api file: {e}"))?;
+    let text = String::from_utf8(raw).map_err(|_| "api file is not UTF-8 JSON".to_string())?;
+    let value: Value =
+        serde_json::from_str(&text).map_err(|e| format!("parse api file JSON: {e}"))?;
+    let address = value
+        .get("address")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "api file JSON is missing address".to_string())?;
+    let address = parse_loopback_address(address)?;
+    let pid = value
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > 0)
+        .ok_or_else(|| "api file JSON is missing a valid pid".to_string())?;
+    let token = value
+        .get("token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "api file JSON is missing token".to_string())?
+        .to_string();
+    validate_bearer_token(&token)?;
+    Ok(Some(DiscoveredApi {
+        address,
+        pid,
+        token,
+    }))
+}
+
+/// Same as [`discover_api`], but only returns a running server: the recorded
+/// pid must still be alive (stale files fail closed to `Ok(None)`).
+pub fn discover_running_api(server_dir: &Path) -> Result<Option<DiscoveredApi>, String> {
+    match discover_api(server_dir)? {
+        Some(discovered) if discovered.is_pid_alive() => Ok(Some(discovered)),
+        _ => Ok(None),
+    }
+}
+
+fn parse_token_text(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("token file is empty".into());
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(map)) => {
+            if let Some(token) = map.get("token") {
+                let token = token
+                    .as_str()
+                    .ok_or_else(|| "token file JSON token is not a string".to_string())?;
+                return Ok(token.to_string());
+            }
+            Err("token file JSON is missing token".into())
+        }
+        Ok(_) => Err("token file JSON must be an object with token".into()),
+        // Backwards-compatible raw text token file.
+        Err(_) => Ok(trimmed.to_string()),
+    }
+}
+
 /// Read the upstream bearer token from `api_token_file` or
-/// `<server_dir>/.sunrise/api.json`. Rejects symlinks, escapes and non-0600
-/// files on Unix; errors never include the token or raw file contents.
+/// `<server_dir>/.sunrise/api.json`. JSON files use their `"token"` field;
+/// plain-text token files are still accepted. Rejects symlinks, escapes and
+/// non-0600 files on Unix; errors never include the token or raw file contents.
 pub fn read_api_token(server_dir: &Path, token_file: Option<&Path>) -> Result<String, String> {
     if !server_dir.is_absolute() {
         return Err("server dir must be absolute".into());
@@ -286,7 +479,7 @@ pub fn read_api_token(server_dir: &Path, token_file: Option<&Path>) -> Result<St
         if md.file_type().is_symlink() || !md.is_file() {
             return Err("refusing symlink or non-regular token file".into());
         }
-        if md.len() > 64 * 1024 {
+        if md.len() > MAX_API_FILE_BYTES {
             return Err("token file exceeds 64 KiB cap".into());
         }
         #[cfg(unix)]
@@ -308,14 +501,8 @@ pub fn read_api_token(server_dir: &Path, token_file: Option<&Path>) -> Result<St
         validate_token_file(&raw)?
     };
     let raw = std::fs::read(&canonical).map_err(|e| format!("read token file: {e}"))?;
-    let text = String::from_utf8(raw).map_err(|_| "token file is not UTF-8 JSON".to_string())?;
-    let value: Value =
-        serde_json::from_str(&text).map_err(|e| format!("parse token file JSON: {e}"))?;
-    let token = value
-        .get("token")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "token file JSON is missing token".to_string())?
-        .to_string();
+    let text = String::from_utf8(raw).map_err(|_| "token file is not UTF-8".to_string())?;
+    let token = parse_token_text(&text)?;
     validate_bearer_token(&token)?;
     Ok(token)
 }

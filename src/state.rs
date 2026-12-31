@@ -166,6 +166,11 @@ impl AppState {
             if servers.iter().any(|s| s.server_id == configured.id) {
                 continue;
             }
+            let discovered_running =
+                crate::server_api::discover_running_api(Path::new(&configured.dir))
+                    .ok()
+                    .flatten()
+                    .is_some();
             servers.push(ServerInfo {
                 server_id: configured.id.clone(),
                 node_id: if fixtures {
@@ -174,7 +179,11 @@ impl AppState {
                     "local".into()
                 },
                 label: configured.name.clone(),
-                status: "stopped".into(),
+                status: if discovered_running {
+                    "running".into()
+                } else {
+                    "stopped".into()
+                },
                 version: "sunrise-server".into(),
                 online_players: 0,
                 max_players: 0,
@@ -685,6 +694,12 @@ impl AppState {
             return std::path::PathBuf::from(&configured.dir);
         }
         self.server_data_root().join(id)
+    }
+
+    /// Query live status/infos from the configured or auto-discovered
+    /// `sunrise-server` API without ever exposing its bearer token.
+    pub fn live_server_status(&self, id: &str) -> Result<serde_json::Value, String> {
+        self.supervisor.live_status(id)
     }
 
     pub fn server_config_root(&self, id: &str) -> std::path::PathBuf {

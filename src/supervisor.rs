@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::server_api::{DiscoveredApi, LoopbackClient, discover_running_api};
 use crate::store::{Store, now_ms};
 use crate::wire::LifecycleOp;
 
@@ -405,10 +406,46 @@ impl ProcessSupervisor {
         }
     }
 
+    /// Discover a running `sunrise-server` from `<dir>/.sunrise/api.json`
+    /// even when it was not spawned by this supervisor. Invalid, stale or
+    /// non-loopback discovery files fail closed to `Ok(None)`.
+    pub fn discover_api(&self, server_id: &str) -> Result<Option<DiscoveredApi>, String> {
+        let Some(configured) = self.configured_servers.get(server_id) else {
+            return Ok(None);
+        };
+        discover_running_api(Path::new(&configured.dir))
+    }
+
+    fn external_discovery(&self, server_id: &str) -> Option<DiscoveredApi> {
+        if self.simulated(server_id) {
+            return None;
+        }
+        self.discover_api(server_id).ok().flatten()
+    }
+
+    /// Build the loopback API client for a configured server, including an
+    /// externally running server discovered via `.sunrise/api.json`.
+    pub fn api_client(&self, server_id: &str) -> Result<LoopbackClient, String> {
+        let configured = self
+            .configured_servers
+            .get(server_id)
+            .ok_or_else(|| format!("unknown configured server {server_id}"))?;
+        LoopbackClient::from_server(configured)
+    }
+
+    /// Query the live `/api/v1/status` payload using `http://127.0.0.1:<port>`
+    /// and the discovered or configured bearer token.
+    pub fn live_status(&self, server_id: &str) -> Result<serde_json::Value, String> {
+        self.api_client(server_id)?.status()
+    }
+
     pub fn state(&self, server_id: &str) -> ProcessState {
         let slot = self.slot(server_id);
         let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
         Self::refresh_slot(&mut guard);
+        if guard.state == ProcessState::Stopped && self.external_discovery(server_id).is_some() {
+            return ProcessState::Running;
+        }
         guard.state
     }
 
@@ -421,10 +458,12 @@ impl ProcessSupervisor {
         let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
         Self::refresh_slot(&mut guard);
         if guard.state == ProcessState::Running {
-            guard.pid
-        } else {
-            None
+            return guard.pid;
         }
+        if guard.state == ProcessState::Stopped {
+            return self.external_discovery(server_id).map(|d| d.pid);
+        }
+        guard.pid
     }
 
     pub fn ring_lines(&self, server_id: &str, limit: usize) -> Vec<ConsoleLine> {
@@ -458,12 +497,17 @@ impl ProcessSupervisor {
         Self::validate_safe_id(server_id)?;
         match op {
             LifecycleOp::Start => {
+                if self.external_discovery(server_id).is_some() {
+                    return Err(SupervisorError::conflict("server is already running"));
+                }
                 self.resolve_binary(server_id)?;
                 self.canonical_cwd(server_id)?;
                 let slot = self.slot(server_id);
                 let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
                 Self::refresh_slot(&mut guard);
-                if guard.state != ProcessState::Stopped {
+                if guard.state != ProcessState::Stopped
+                    || self.external_discovery(server_id).is_some()
+                {
                     return Err(SupervisorError::conflict("server is already running"));
                 }
             }
@@ -521,12 +565,15 @@ impl ProcessSupervisor {
             guard.state = ProcessState::Running;
             return Ok(());
         }
+        if self.external_discovery(server_id).is_some() {
+            return Err(SupervisorError::conflict("server is already running"));
+        }
         let binary = self.resolve_binary(server_id)?;
         let cwd = self.canonical_cwd(server_id)?;
         let slot = self.slot(server_id);
         let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
         Self::refresh_slot(&mut guard);
-        if guard.state != ProcessState::Stopped {
+        if guard.state != ProcessState::Stopped || self.external_discovery(server_id).is_some() {
             return Err(SupervisorError::conflict("server is already running"));
         }
         guard.state = ProcessState::Starting;
