@@ -691,8 +691,8 @@ fn build_chrome(
     });
 
     let servers_list: Vec<(String, String)> = state
-        .servers
-        .iter()
+        .servers()
+        .into_iter()
         .filter(|s| can_read_server(principal, s))
         .map(|s| {
             (
@@ -705,7 +705,7 @@ fn build_chrome(
     if let Some(server_id) = current_server {
         if state
             .server(server_id)
-            .is_some_and(|s| can_read_server(principal, s))
+            .is_some_and(|s| can_read_server(principal, &s))
         {
             subnav.push(html::NavItem {
                 key: "overview",
@@ -2868,10 +2868,9 @@ async fn flight_board(
         .cloned()
         .collect();
     let servers: Vec<crate::state::ServerInfo> = state
-        .servers
-        .iter()
+        .servers()
+        .into_iter()
         .filter(|s| can_read_server(&principal, s))
-        .cloned()
         .collect();
     let mut strip = String::from("<div class=\"status-strip\">");
     for node in &nodes {
@@ -3100,8 +3099,8 @@ async fn servers_index(
     let now = now_ms();
     let mut rows = String::new();
     for s in state
-        .servers
-        .iter()
+        .servers()
+        .into_iter()
         .filter(|s| can_read_server(&principal, s))
     {
         let latest = state.latest_metric(&s.server_id);
@@ -3145,8 +3144,8 @@ async fn servers_index(
 <section class=\"card\"><div class=\"card-head\"><h2>Fleet</h2><span class=\"muted\">{} visible server(s)</span></div>\
 <div class=\"table-scroll\"><table class=\"data-table\"><thead><tr><th scope=\"col\">Server</th><th scope=\"col\">Status</th><th scope=\"col\">Node</th><th scope=\"col\">Version</th><th scope=\"col\">Players</th><th scope=\"col\">Live metrics</th><th scope=\"col\">Actions</th></tr></thead><tbody>{rows}</tbody></table></div></section>",
         state
-            .servers
-            .iter()
+            .servers()
+            .into_iter()
             .filter(|s| can_read_server(&principal, s))
             .count()
     );
@@ -3191,8 +3190,8 @@ async fn nodes_index(
             })
             .unwrap_or_else(|| "no host snapshot yet".into());
         let server_links: String = state
-            .servers
-            .iter()
+            .servers()
+            .into_iter()
             .filter(|s| s.node_id == n.node_id && can_read_server(&principal, s))
             .map(|s| {
                 format!(
@@ -3251,9 +3250,8 @@ async fn node_detail(
     } else {
         Vec::new()
     };
-    let servers: String = state
-        .servers
-        .iter()
+    let servers: String = state.servers()
+        .into_iter()
         .filter(|s| s.node_id == node_id && can_read_server(&principal, s))
         .map(|s| {
             format!(
@@ -3298,7 +3296,7 @@ async fn server_detail(
     let Some(server) = state.server(&server_id) else {
         return not_found_page(&state, &identity, &format!("unknown server {server_id}"));
     };
-    if !can_read_server(&principal, server) {
+    if !can_read_server(&principal, &server) {
         return forbidden_page(&state, &identity, "forbidden: server scope denied");
     }
     let now = now_ms();
@@ -3355,7 +3353,7 @@ async fn server_detail(
             .push_str("<span class=\"muted\">No additional views available in your scope.</span>");
     }
     let lifecycle = lifecycle_controls(&state, &principal, &server_id);
-    let invite = invite_friends_card(&state, &principal, &server_id, server).await;
+    let invite = invite_friends_card(&state, &principal, &server_id, &server).await;
     let plugin_snapshots_html = if can_at_server(
         &state,
         &principal,
@@ -3433,6 +3431,7 @@ async fn console_page(
     if !can_at_server(&state, &principal, Permission::PanelLogsRead, &server_id) {
         return forbidden_page(&state, &identity, "panel.logs.read is required");
     }
+    state.sync_live_logs(&server_id);
     let logs = state.store.logs_after(&server_id, 0, 200);
     let last_seq = logs.iter().map(|l| l.seq).max().unwrap_or(0);
     let mut lines = String::new();
@@ -6979,8 +6978,8 @@ fn has_any_permission(state: &AppState, principal: &Principal, permission: Permi
         return true;
     }
     state
-        .servers
-        .iter()
+        .servers()
+        .into_iter()
         .any(|s| can_at_server(state, principal, permission, &s.server_id))
 }
 
@@ -7418,8 +7417,8 @@ async fn anticheat_page(
     }
     let now = now_ms();
     let allowed: Vec<String> = state
-        .servers
-        .iter()
+        .servers()
+        .into_iter()
         .filter(|s| {
             can_at_server(
                 &state,
@@ -7988,8 +7987,8 @@ async fn api_anticheat(
         );
     }
     let allowed: Vec<String> = state
-        .servers
-        .iter()
+        .servers()
+        .into_iter()
         .filter(|s| {
             can_at_server(
                 &state,
@@ -8258,7 +8257,7 @@ fn visible_doctor(
             None => match inc.server_id.as_deref() {
                 Some(sid) => state
                     .server(sid)
-                    .is_some_and(|s| can_read_server(principal, s)),
+                    .is_some_and(|s| can_read_server(principal, &s)),
                 None => true,
             },
         })
@@ -8278,7 +8277,7 @@ fn visible_doctor_for_node(
             inc.server_id.as_deref().is_some_and(|sid| {
                 state
                     .server(sid)
-                    .is_some_and(|s| s.node_id == node_id && can_read_server(principal, s))
+                    .is_some_and(|s| s.node_id == node_id && can_read_server(principal, &s))
             })
         })
         .cloned()
@@ -8413,8 +8412,8 @@ async fn api_fleet(
         .filter(|n| can_read_node(&principal, &n.node_id))
         .collect();
     let servers: Vec<serde_json::Value> = state
-        .servers
-        .iter()
+        .servers()
+        .into_iter()
         .filter(|s| can_read_server(&principal, s))
         .map(|s| {
             json!({
@@ -8499,8 +8498,8 @@ async fn api_flight(
 ) -> Json<serde_json::Value> {
     let now = now_ms();
     let servers: Vec<serde_json::Value> = state
-        .servers
-        .iter()
+        .servers()
+        .into_iter()
         .filter(|s| can_read_server(&principal, s))
         .map(|s| {
             json!({
@@ -8738,6 +8737,7 @@ type LogStreamState = (
     VecDeque<LogRecord>,
     SseGuard,
     u64,
+    bool,
 );
 
 async fn api_log_stream(
@@ -8762,6 +8762,7 @@ async fn api_log_stream(
         Ok(g) => g,
         Err(res) => return res,
     };
+    state.sync_live_logs(&server_id);
     let mut interval = tokio::time::interval(Duration::from_millis(500));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let init: LogStreamState = (
@@ -8772,8 +8773,26 @@ async fn api_log_stream(
         VecDeque::new(),
         guard,
         0,
+        false,
     );
     let stream = stream::unfold(init, |mut st| async move {
+        if !st.7 {
+            st.7 = true;
+            let initial = st.0.store.logs_after(&st.1, st.2, 200);
+            st.4.extend(initial);
+            if let Some(rec) = st.4.pop_front() {
+                st.2 = rec.seq;
+                let data = serde_json::to_string(&rec).unwrap_or_else(|_| "{}".into());
+                let event = Event::default()
+                    .event("log")
+                    .id(rec.seq.to_string())
+                    .data(data);
+                return Some((Ok::<Event, Infallible>(event), st));
+            }
+            let event =
+                Event::default().comment(format!("connected rss_kib={}", host::current_rss_kib()));
+            return Some((Ok(event), st));
+        }
         loop {
             if let Some(rec) = st.4.pop_front() {
                 st.2 = rec.seq;
@@ -8827,8 +8846,8 @@ async fn api_event_stream(
     let stream = stream::unfold(init, |(state, mut interval, guard, principal)| async move {
         interval.tick().await;
         let servers: Vec<serde_json::Value> = state
-            .servers
-            .iter()
+            .servers()
+            .into_iter()
             .filter(|s| can_read_server(&principal, s))
             .map(|s| {
                 let m = state.latest_metric(&s.server_id);

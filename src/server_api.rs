@@ -77,18 +77,28 @@ impl fmt::Debug for LoopbackClient {
 }
 
 impl LoopbackClient {
-    /// Build a client from trusted server config. When `api_url` is absent,
-    /// fall back to the loopback address from `<dir>/.sunrise/api.json`; the
-    /// token still comes from `api_token_file` or the discovered JSON.
+    /// Build a client from trusted server config. A live `<dir>/.sunrise/api.json`
+    /// wins over the configured `api_url` because the control API binds an
+    /// ephemeral loopback port; the token comes from `api_token_file` when set,
+    /// otherwise from the discovered JSON.
     pub fn from_server(server: &ServerConfig) -> Result<Self, String> {
+        let dir = Path::new(&server.dir);
         let token_file = server.api_token_file.as_deref().map(PathBuf::from);
-        let discovered = match server.api_url.as_deref() {
-            Some(url) => Some(parse_loopback_api_url(url)?),
-            None => discover_api(Path::new(&server.dir))?.map(|d| d.address),
+        let running = discover_running_api(dir).ok().flatten();
+        let addr = if let Some(found) = &running {
+            found.address
+        } else if let Some(url) = server.api_url.as_deref() {
+            parse_loopback_api_url(url)?
+        } else {
+            discover_api(dir)?.map(|d| d.address).ok_or_else(|| {
+                "server has no configured api_url or .sunrise/api.json".to_string()
+            })?
         };
-        let addr = discovered
-            .ok_or_else(|| "server has no configured api_url or .sunrise/api.json".to_string())?;
-        let token = read_api_token(Path::new(&server.dir), token_file.as_deref())?;
+        let token = match (&token_file, &running) {
+            (Some(_), _) => read_api_token(dir, token_file.as_deref())?,
+            (None, Some(found)) => found.token.clone(),
+            (None, None) => read_api_token(dir, None)?,
+        };
         Ok(Self {
             addr,
             token,
@@ -267,6 +277,147 @@ impl LoopbackClient {
     pub fn status(&self) -> Result<Value, String> {
         self.request_json("GET", "/api/v1/status", None)
     }
+
+    pub fn logs_since(&self, since: u64) -> Result<Value, String> {
+        self.request_json("GET", &format!("/api/v1/logs?since={since}"), None)
+    }
+
+    pub fn players(&self) -> Result<Value, String> {
+        self.request_json("GET", "/api/v1/players", None)
+    }
+
+    pub fn command(&self, line: &str) -> Result<Value, String> {
+        self.request_json(
+            "POST",
+            "/api/v1/command",
+            Some(&serde_json::json!({ "line": line })),
+        )
+    }
+}
+
+/// Normalized live view of `GET /api/v1/status` from `sunrise-server`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveStatus {
+    pub phase: String,
+    pub online_players: u32,
+    pub max_players: u32,
+    pub tps: Option<f64>,
+    pub mspt: Option<f64>,
+    pub rss_bytes: Option<u64>,
+    pub engine_pid: Option<u32>,
+    pub version: Option<String>,
+}
+
+/// Parse the real `sunrise-server` status payload:
+/// `sample.game.players`, `sample.game.max_players`, `sample.game.tps`,
+/// `sample.game.mspt.average`, `sample.rss_bytes`, `sample.engine_pid`.
+/// Older/simpler payloads with flat fields are accepted as fallbacks.
+pub fn parse_live_status(value: &Value) -> Option<LiveStatus> {
+    let phase = value.get("phase")?.as_str()?.to_string();
+    let sample = value.get("sample").unwrap_or(&Value::Null);
+    let game = sample.get("game").unwrap_or(&Value::Null);
+    let players = game
+        .get("players")
+        .and_then(|p| p.as_array().map(|a| a.len() as u64).or_else(|| p.as_u64()))
+        .or_else(|| sample.get("players").and_then(Value::as_u64))
+        .or_else(|| value.get("players").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let max_players = game
+        .get("max_players")
+        .and_then(Value::as_u64)
+        .or_else(|| sample.get("max_players").and_then(Value::as_u64))
+        .or_else(|| value.get("max_players").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let tps = game
+        .get("tps")
+        .and_then(Value::as_f64)
+        .or_else(|| sample.get("tps").and_then(Value::as_f64))
+        .or_else(|| value.get("tps").and_then(Value::as_f64));
+    let mspt = game
+        .get("mspt")
+        .and_then(|m| {
+            m.get("average")
+                .and_then(Value::as_f64)
+                .or_else(|| m.as_f64())
+        })
+        .or_else(|| sample.get("mspt").and_then(Value::as_f64))
+        .or_else(|| value.get("mspt").and_then(Value::as_f64));
+    let rss_bytes = sample
+        .get("rss_bytes")
+        .and_then(Value::as_u64)
+        .or_else(|| value.get("rss_bytes").and_then(Value::as_u64));
+    let engine_pid = sample
+        .get("pid")
+        .and_then(Value::as_u64)
+        .or_else(|| value.get("engine_pid").and_then(Value::as_u64))
+        .and_then(|p| u32::try_from(p).ok());
+    let version = value
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    Some(LiveStatus {
+        phase,
+        online_players: u32::try_from(players).unwrap_or(u32::MAX),
+        max_players: u32::try_from(max_players).unwrap_or(u32::MAX),
+        tps,
+        mspt,
+        rss_bytes,
+        engine_pid,
+        version,
+    })
+}
+
+/// Read VmRSS from `/proc/<pid>/status` (Linux only) as a metrics fallback.
+pub fn read_proc_rss_bytes(pid: u32) -> Option<u64> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                return kib.checked_mul(1024);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Read `max-players` from `<dir>/server.properties` as a fallback when the
+/// API payload omits it. Rejects symlinks and paths escaping the server dir.
+pub fn read_server_properties_max_players(server_dir: &Path) -> Option<u32> {
+    if !server_dir.is_absolute() {
+        return None;
+    }
+    reject_symlink_components(server_dir).ok()?;
+    let dir = std::fs::canonicalize(server_dir).ok()?;
+    let path = dir.join("server.properties");
+    reject_symlink_components(&path).ok()?;
+    let md = std::fs::symlink_metadata(&path).ok()?;
+    if md.file_type().is_symlink() || !md.is_file() || md.len() > 1024 * 1024 {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(&path).ok()?;
+    if !canonical.starts_with(&dir) {
+        return None;
+    }
+    let text = std::fs::read_to_string(&canonical).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("max-players=") {
+            return rest.trim().parse::<u32>().ok().filter(|v| *v > 0);
+        }
+    }
+    None
 }
 
 fn find_header_end(raw: &[u8]) -> Option<usize> {

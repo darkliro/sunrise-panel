@@ -4,8 +4,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::auth::FailureLimiter;
 use crate::catalog::CatalogClient;
@@ -56,9 +58,17 @@ pub struct MetricSample {
     pub rss_bytes: u64,
 }
 
+#[derive(Debug, Default)]
+pub struct LogTail {
+    pub offset: u64,
+    pub partial: String,
+}
+
 pub struct Runtime {
     pub metrics: Mutex<HashMap<String, VecDeque<MetricSample>>>,
     pub host: Mutex<HashMap<String, Vec<HostSample>>>,
+    pub log_cursors: Mutex<HashMap<String, u64>>,
+    pub log_tails: Mutex<HashMap<String, LogTail>>,
 }
 
 pub struct AppState {
@@ -66,7 +76,7 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub runtime: Runtime,
     pub nodes: Vec<NodeInfo>,
-    pub servers: Vec<ServerInfo>,
+    pub servers: Mutex<Vec<ServerInfo>>,
     pub players: HashMap<String, Vec<PlayerInfo>>,
     pub censuses: HashMap<String, WorldCensus>,
     pub inventories: HashMap<(String, String), Vec<(String, InventoryGrid)>>,
@@ -194,6 +204,8 @@ impl AppState {
         let runtime = Runtime {
             metrics: Mutex::new(HashMap::new()),
             host: Mutex::new(HashMap::new()),
+            log_cursors: Mutex::new(HashMap::new()),
+            log_tails: Mutex::new(HashMap::new()),
         };
         let catalog = if cfg.catalog_online {
             CatalogClient::new()
@@ -211,7 +223,7 @@ impl AppState {
             store,
             runtime,
             nodes,
-            servers,
+            servers: Mutex::new(servers),
             players: HashMap::new(),
             censuses: HashMap::new(),
             inventories: HashMap::new(),
@@ -280,7 +292,8 @@ impl AppState {
         {
             let mut metrics = state.runtime.metrics.lock().unwrap();
             if fixtures {
-                for s in &state.servers {
+                let servers = state.servers();
+                for s in &servers {
                     if s.node_id == "node-awaiting" {
                         continue;
                     }
@@ -318,7 +331,8 @@ impl AppState {
             let mut censuses = HashMap::new();
             let mut inventories = HashMap::new();
             if fixtures {
-                for s in &state.servers {
+                let servers = state.servers();
+                for s in &servers {
                     if s.server_id == "creative" {
                         continue;
                     }
@@ -408,7 +422,7 @@ impl AppState {
                 state.cfg.resourcepack_external_fetch,
                 &rp_hosts,
             );
-            for server in &state.servers {
+            for server in state.servers() {
                 engine.set_datapack_runtime(&server.server_id, server.status == "running", false);
             }
             let catalog_path = state
@@ -681,8 +695,43 @@ impl AppState {
         out
     }
 
-    pub fn server(&self, id: &str) -> Option<&ServerInfo> {
-        self.servers.iter().find(|s| s.server_id == id)
+    pub fn servers(&self) -> Vec<ServerInfo> {
+        self.servers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn server(&self, id: &str) -> Option<ServerInfo> {
+        self.servers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|s| s.server_id == id)
+            .cloned()
+    }
+
+    fn update_server_live(
+        &self,
+        id: &str,
+        status: &str,
+        online_players: Option<u32>,
+        max_players: Option<u32>,
+        version: Option<&str>,
+    ) {
+        let mut servers = self.servers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(server) = servers.iter_mut().find(|s| s.server_id == id) {
+            server.status = status.to_string();
+            if let Some(v) = online_players {
+                server.online_players = v;
+            }
+            if let Some(v) = max_players {
+                server.max_players = v;
+            }
+            if let Some(v) = version {
+                server.version = format!("sunrise-server {v}");
+            }
+        }
     }
 
     pub fn configured_server(&self, id: &str) -> Option<&crate::config::ServerConfig> {
@@ -895,10 +944,242 @@ impl AppState {
         .is_ok()
     }
 
+    /// Poll every configured live `sunrise-server` control API (or fall back
+    /// to `<dir>/logs/latest.log` and `server.properties`/procfs) so metrics,
+    /// player counts, status and console logs stay fed for both spawned and
+    /// auto-discovered servers.
+    pub fn poll_live_servers(&self) {
+        if self.cfg.fixtures {
+            return;
+        }
+        let targets: Vec<(String, std::path::PathBuf)> = self
+            .cfg
+            .servers
+            .iter()
+            .map(|s| (s.id.clone(), std::path::PathBuf::from(&s.dir)))
+            .collect();
+        let now = now_ms();
+        for (id, dir) in targets {
+            if !self.supervisor.is_running(&id) {
+                self.update_server_live(&id, "stopped", Some(0), None, None);
+                continue;
+            }
+            let client = self
+                .supervisor
+                .api_client(&id)
+                .ok()
+                .map(|c| c.with_limits(Duration::from_millis(1200), 512 * 1024));
+            if let Some(client) = &client
+                && let Ok(value) = client.status()
+                && let Some(live) = crate::server_api::parse_live_status(&value)
+            {
+                let max_players = if live.max_players > 0 {
+                    live.max_players
+                } else {
+                    crate::server_api::read_server_properties_max_players(&dir).unwrap_or(0)
+                };
+                let rss_bytes = live.rss_bytes.or_else(|| {
+                    live.engine_pid
+                        .and_then(crate::server_api::read_proc_rss_bytes)
+                });
+                let status = live.phase.as_str();
+                self.update_server_live(
+                    &id,
+                    status,
+                    Some(live.online_players),
+                    Some(max_players),
+                    live.version.as_deref(),
+                );
+                self.push_live_metric(&id, now, live.tps, live.mspt, rss_bytes);
+            }
+            self.poll_live_logs(&id, &dir, client.as_ref());
+        }
+    }
+
+    /// Pull new log lines for one server right now (used by the console page
+    /// and SSE stream before the next background tick).
+    pub fn sync_live_logs(&self, server_id: &str) {
+        if self.cfg.fixtures {
+            return;
+        }
+        let Some(configured) = self.configured_server(server_id) else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(&configured.dir);
+        let client = if self.supervisor.is_running(server_id) {
+            self.supervisor
+                .api_client(server_id)
+                .ok()
+                .map(|c| c.with_limits(Duration::from_millis(1200), 512 * 1024))
+        } else {
+            None
+        };
+        self.poll_live_logs(server_id, &dir, client.as_ref());
+    }
+
+    fn push_live_metric(
+        &self,
+        server_id: &str,
+        now: u64,
+        tps: Option<f64>,
+        mspt: Option<f64>,
+        rss_bytes: Option<u64>,
+    ) {
+        if tps.is_none() && mspt.is_none() && rss_bytes.is_none() {
+            return;
+        }
+        let mut map = self
+            .runtime
+            .metrics
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dq = map.entry(server_id.to_string()).or_default();
+        let last = dq.back().copied();
+        dq.push_back(MetricSample {
+            t_ms: now,
+            tps: tps.or(last.map(|m| m.tps)).unwrap_or(0.0),
+            mspt: mspt.or(last.map(|m| m.mspt)).unwrap_or(0.0),
+            rss_bytes: rss_bytes.or(last.map(|m| m.rss_bytes)).unwrap_or(0),
+        });
+        if dq.len() > MAX_METRIC_SAMPLES {
+            let excess = dq.len() - MAX_METRIC_SAMPLES;
+            dq.drain(0..excess);
+        }
+    }
+
+    fn append_live_log_line(&self, server_id: &str, line: &str) {
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() {
+            return;
+        }
+        let upper = line.to_ascii_uppercase();
+        let level = if upper.contains("ERROR") || upper.contains("FATAL") {
+            "error"
+        } else if upper.contains("WARN") {
+            "warn"
+        } else {
+            "info"
+        };
+        self.store
+            .append_log(server_id, level, "sunrise-server", line);
+    }
+
+    fn poll_live_logs(
+        &self,
+        server_id: &str,
+        server_dir: &Path,
+        client: Option<&crate::server_api::LoopbackClient>,
+    ) {
+        if let Some(client) = client {
+            let cursor = self
+                .runtime
+                .log_cursors
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(server_id)
+                .copied()
+                .unwrap_or(0);
+            if let Ok(value) = client.logs_since(cursor) {
+                let next = value.get("next").and_then(Value::as_u64).unwrap_or(cursor);
+                let lines: Vec<String> = value
+                    .get("lines")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let skip = if cursor == 0 && lines.len() > 300 {
+                    lines.len() - 300
+                } else {
+                    0
+                };
+                for line in &lines[skip..] {
+                    self.append_live_log_line(server_id, line);
+                }
+                self.runtime
+                    .log_cursors
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(server_id.to_string(), next);
+                return;
+            }
+        }
+        self.tail_latest_log(server_id, server_dir);
+    }
+
+    fn tail_latest_log(&self, server_id: &str, server_dir: &Path) {
+        if !server_dir.is_absolute()
+            || crate::config::reject_symlink_components(server_dir).is_err()
+        {
+            return;
+        }
+        let Ok(dir_canon) = std::fs::canonicalize(server_dir) else {
+            return;
+        };
+        let path = dir_canon.join("logs").join("latest.log");
+        if crate::config::reject_symlink_components(&path).is_err() {
+            return;
+        }
+        let Ok(md) = std::fs::symlink_metadata(&path) else {
+            return;
+        };
+        if md.file_type().is_symlink() || !md.is_file() || md.len() > 4 * 1024 * 1024 {
+            return;
+        }
+        let Ok(canon) = std::fs::canonicalize(&path) else {
+            return;
+        };
+        if !canon.starts_with(&dir_canon) {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(&canon) else {
+            return;
+        };
+        let len = bytes.len() as u64;
+        let (lines, first) = {
+            let mut map = self
+                .runtime
+                .log_tails
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let tail = map.entry(server_id.to_string()).or_default();
+            if len < tail.offset {
+                tail.offset = 0;
+                tail.partial.clear();
+            }
+            let first = tail.offset == 0;
+            let start = tail.offset as usize;
+            if start < bytes.len() {
+                tail.partial
+                    .push_str(&String::from_utf8_lossy(&bytes[start..]));
+            }
+            tail.offset = len;
+            let mut lines = Vec::new();
+            while let Some(pos) = tail.partial.find('\n') {
+                let line = tail.partial[..pos].trim_end_matches('\r').to_string();
+                tail.partial.drain(..=pos);
+                lines.push(line);
+            }
+            (lines, first)
+        };
+        let skip = if first && lines.len() > 300 {
+            lines.len() - 300
+        } else {
+            0
+        };
+        for line in &lines[skip..] {
+            self.append_live_log_line(server_id, line);
+        }
+    }
+
     pub fn background_tick(&self) {
         let now = now_ms();
         let seq = self.tick_seq.fetch_add(1, Ordering::Relaxed);
         self.supervisor.refresh_all();
+        self.poll_live_servers();
         let _ = self.advance_rolling_runs();
         let host_targets: Vec<(String, bool)> = self
             .nodes
@@ -942,7 +1223,8 @@ impl AppState {
         }
         if self.cfg.fixtures {
             if let Ok(mut map) = self.runtime.metrics.lock() {
-                for s in &self.servers {
+                let servers = self.servers();
+                for s in &servers {
                     if s.node_id == "node-awaiting" {
                         continue;
                     }
@@ -983,9 +1265,7 @@ impl AppState {
     }
 
     pub fn nodes_for_server(&self, server_id: &str) -> Vec<&NodeInfo> {
-        self.servers
-            .iter()
-            .find(|s| s.server_id == server_id)
+        self.server(server_id)
             .and_then(|s| self.node(&s.node_id))
             .into_iter()
             .collect()

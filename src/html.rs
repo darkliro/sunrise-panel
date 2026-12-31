@@ -1426,7 +1426,7 @@ pub fn render_rolling_restarts(runs: &[RollingRestartRun], now_ms: u64) -> Strin
 
 pub fn nav_defaults(state: &AppState) -> (Option<String>, Option<String>) {
     (
-        state.servers.first().map(|s| s.server_id.clone()),
+        state.servers().first().map(|s| s.server_id.clone()),
         state.nodes.first().map(|n| n.node_id.clone()),
     )
 }

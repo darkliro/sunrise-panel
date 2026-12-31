@@ -1241,11 +1241,155 @@ impl ModsManager {
         })
     }
 
+    fn resolve_disk_mod_id(&self, stem: &str) -> String {
+        let canonical = canonical_mod_id(stem);
+        if self
+            .catalog
+            .plugins
+            .iter()
+            .any(|p| p.canonical_id == canonical)
+        {
+            return canonical;
+        }
+        let mut candidates: Vec<&CatalogPlugin> = self.catalog.plugins.iter().collect();
+        candidates.sort_by_key(|p| std::cmp::Reverse(p.canonical_id.len()));
+        for plugin in candidates {
+            let Some(rest) = canonical.strip_prefix(&plugin.canonical_id) else {
+                continue;
+            };
+            let Some(rest) = rest.strip_prefix('-') else {
+                continue;
+            };
+            let version_like = rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+                || rest
+                    .strip_prefix('v')
+                    .and_then(|r| r.chars().next())
+                    .is_some_and(|c| c.is_ascii_digit());
+            if version_like {
+                return plugin.canonical_id.clone();
+            }
+        }
+        canonical
+    }
+
+    /// `.smod` files physically installed in `<server_dir>/sunrise-mods` or
+    /// `<server_dir>/mods`, mapped to catalog ids. Symlinks and escaping paths
+    /// are skipped; the registry remains authoritative when present.
+    pub fn disk_installed_smods(&self, server_id: &str) -> Vec<ModRecord> {
+        let Some(server_dir) = self.server_dirs.get(server_id) else {
+            return Vec::new();
+        };
+        let Ok(server_canon) = fs::canonicalize(server_dir) else {
+            return Vec::new();
+        };
+        let mut records: BTreeMap<String, ModRecord> = BTreeMap::new();
+        for sub in ["sunrise-mods", "mods"] {
+            let dir = server_canon.join(sub);
+            let Ok(md) = fs::symlink_metadata(&dir) else {
+                continue;
+            };
+            if md.file_type().is_symlink() || !md.is_dir() {
+                continue;
+            }
+            let Ok(dir_canon) = fs::canonicalize(&dir) else {
+                continue;
+            };
+            if !dir_canon.starts_with(&server_canon) {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&dir_canon) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(md) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if md.file_type().is_symlink() || !md.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.to_ascii_lowercase().ends_with(".smod") || name.len() <= 5 {
+                    continue;
+                }
+                let stem = &name[..name.len() - 5];
+                let Ok(validated) = validate_mod_id(stem) else {
+                    continue;
+                };
+                let mod_id = self.resolve_disk_mod_id(&validated);
+                if records.contains_key(&mod_id) {
+                    continue;
+                }
+                let Ok(canon) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if !canon.starts_with(&dir_canon) {
+                    continue;
+                }
+                let catalog = self
+                    .catalog
+                    .plugins
+                    .iter()
+                    .find(|p| p.canonical_id == mod_id);
+                let mtime = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                records.insert(
+                    mod_id.clone(),
+                    ModRecord {
+                        mod_id: mod_id.clone(),
+                        manifest_id: mod_id.clone(),
+                        name: catalog
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| mod_id.clone()),
+                        version: catalog
+                            .map(|p| p.version.clone())
+                            .unwrap_or_else(|| "installed".into()),
+                        api: catalog
+                            .map(|p| p.api.clone())
+                            .unwrap_or_else(|| SUPPORTED_API.into()),
+                        side: "server".into(),
+                        capabilities: Vec::new(),
+                        provenance: if catalog.is_some() {
+                            ModProvenance::Catalog
+                        } else {
+                            ModProvenance::Untrusted
+                        },
+                        archive_sha256: catalog.map(|p| p.sha256.clone()).unwrap_or_default(),
+                        native_artifact: "disk".into(),
+                        enabled: true,
+                        installed_at_ms: mtime,
+                        updated_at_ms: mtime,
+                    },
+                );
+            }
+        }
+        records.into_values().collect()
+    }
+
     pub fn catalog_entries(&self) -> Vec<CatalogEntryView> {
         let installed: HashSet<String> = self
             .servers
             .values()
             .flat_map(|s| s.mods.keys().cloned())
+            .collect();
+        let disk: HashMap<String, HashSet<String>> = self
+            .server_dirs
+            .keys()
+            .map(|sid| {
+                (
+                    sid.clone(),
+                    self.disk_installed_smods(sid)
+                        .into_iter()
+                        .map(|m| m.mod_id)
+                        .collect(),
+                )
+            })
             .collect();
         self.catalog
             .plugins
@@ -1257,7 +1401,13 @@ impl ModsManager {
                     .filter(|(_, s)| s.mods.contains_key(&p.canonical_id))
                     .map(|(sid, _)| sid.clone())
                     .collect();
+                for (sid, ids) in &disk {
+                    if ids.contains(&p.canonical_id) && !installed_servers.contains(sid) {
+                        installed_servers.push(sid.clone());
+                    }
+                }
                 installed_servers.sort();
+                let disk_installed = disk.values().any(|ids| ids.contains(&p.canonical_id));
                 CatalogEntryView {
                     id: p.id.clone(),
                     canonical_id: p.canonical_id.clone(),
@@ -1269,7 +1419,7 @@ impl ModsManager {
                     categories: p.categories.clone(),
                     description: p.description.clone(),
                     panel_snapshot: p.panel_snapshot,
-                    installed: installed.contains(&p.canonical_id),
+                    installed: installed.contains(&p.canonical_id) || disk_installed,
                     installed_servers,
                 }
             })
@@ -1397,9 +1547,18 @@ impl ModsManager {
 
     pub fn global_installed(&self) -> Vec<(String, ModRecord)> {
         let mut out = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
         for (server_id, state) in &self.servers {
             for record in state.mods.values() {
+                seen.insert((server_id.clone(), record.mod_id.clone()));
                 out.push((server_id.clone(), record.clone()));
+            }
+        }
+        for server_id in self.server_dirs.keys() {
+            for record in self.disk_installed_smods(server_id) {
+                if seen.insert((server_id.clone(), record.mod_id.clone())) {
+                    out.push((server_id.clone(), record));
+                }
             }
         }
         out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.mod_id.cmp(&b.1.mod_id)));
@@ -1444,7 +1603,13 @@ impl ModsManager {
 
     pub fn server_view(&self, server_id: &str) -> ServerModsView {
         let state = self.state(server_id);
-        let installed: Vec<ModRecord> = state.mods.values().cloned().collect();
+        let mut installed: Vec<ModRecord> = state.mods.values().cloned().collect();
+        for disk in self.disk_installed_smods(server_id) {
+            if !installed.iter().any(|m| m.mod_id == disk.mod_id) {
+                installed.push(disk);
+            }
+        }
+        installed.sort_by(|a, b| a.mod_id.cmp(&b.mod_id));
         let desired: Vec<AppliedMod> = state.desired_active().into_values().collect();
         let applied: Vec<AppliedMod> = state.applied.values().cloned().collect();
         let last_rollout = self

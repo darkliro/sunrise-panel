@@ -545,12 +545,16 @@ impl ProcessSupervisor {
         let slot = self.slot(server_id);
         let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
         Self::refresh_slot(&mut guard);
-        if guard.state != ProcessState::Running {
-            return Err(SupervisorError::conflict(
-                "server is not running; console command rejected",
-            ));
+        if guard.state == ProcessState::Running {
+            return Ok(());
         }
-        Ok(())
+        drop(guard);
+        if self.external_discovery(server_id).is_some() {
+            return Ok(());
+        }
+        Err(SupervisorError::conflict(
+            "server is not running; console command rejected",
+        ))
     }
 
     pub fn start(&self, server_id: &str) -> Result<(), SupervisorError> {
@@ -814,10 +818,34 @@ impl ProcessSupervisor {
         let slot = self.slot(server_id);
         let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
         Self::refresh_slot(&mut guard);
-        if guard.state != ProcessState::Running {
-            return Err(SupervisorError::conflict("server is not running"));
+        if guard.state == ProcessState::Running {
+            return write_stdin_line(&mut guard, command);
         }
-        write_stdin_line(&mut guard, command)
+        drop(guard);
+        let Some(discovered) = self.external_discovery(server_id) else {
+            return Err(SupervisorError::conflict("server is not running"));
+        };
+        let client = LoopbackClient::from_discovery(&discovered)
+            .map_err(|e| SupervisorError::io(format!("server API client: {e}")))?;
+        let reply = client
+            .command(command)
+            .map_err(|e| SupervisorError::io(format!("server API command: {e}")))?;
+        if let Some(lines) = reply.get("lines").and_then(|v| v.as_array()) {
+            let slot = self.slot(server_id);
+            let guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+            let mut ring = guard.ring.lock().unwrap_or_else(|p| p.into_inner());
+            for line in lines.iter().filter_map(|l| l.as_str()) {
+                let level = if line.contains("WARN") {
+                    "warn"
+                } else if line.contains("ERROR") || line.contains("FATAL") {
+                    "error"
+                } else {
+                    "info"
+                };
+                ring.push("stdout", level, line.to_string());
+            }
+        }
+        Ok(())
     }
 
     pub fn send_command(&self, server_id: &str, command: &str) -> Result<(), SupervisorError> {
